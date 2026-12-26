@@ -74,6 +74,8 @@ def create_login(name, login_type="windows", password_profile=None, instance_nam
         if login_type == "windows":
             sql = f"CREATE LOGIN {login_id} FROM WINDOWS WITH DEFAULT_DATABASE = {quote_identifier(default_database)}"
         elif login_type == "sql":
+            if check_expiration and not check_policy:
+                raise ValueError("check_expiration=True requires check_policy=True")
             profile = password_profile or name
             password = (
                 __pillar__.get("win_mssql", {})
