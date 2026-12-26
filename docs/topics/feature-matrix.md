@@ -18,24 +18,24 @@ declaring each row complete.
 | SqlAgentOperator | `win_mssql_agent_operator.present/absent` | Planned |
 | SQL Agent Jobs / Steps / Schedules | `win_mssql_agent_job.*`, `win_mssql_agent_schedule.*` | Planned |
 | SqlAlias | `win_mssql_alias.present/absent` | Planned |
-| SqlConfiguration | `win_mssql_configuration.managed` | Planned |
+| SqlConfiguration | `win_mssql_configuration.managed` | Initial implementation |
 | SqlDatabase | `win_mssql_database.present/absent/managed` | Initial implementation |
 | SqlDatabaseDefaultLocation | `win_mssql_database_default_location.managed` | Planned |
 | SqlDatabaseMail | `win_mssql_database_mail.managed` | Planned |
 | SqlDatabaseObjectPermission | `win_mssql_database_object_permission.*` | Planned |
 | SqlDatabasePermission | `win_mssql_database_permission.*` | Planned |
-| SqlDatabaseRole | `win_mssql_database_role.member_present/member_absent` | Initial membership states |
-| SqlDatabaseUser | `win_mssql_security.database_users/database_user_info/create_database_user/drop_database_user` | Execution API partial |
+| SqlDatabaseRole | `win_mssql_database_role.present/absent/member_present/member_absent` | Initial implementation |
+| SqlDatabaseUser | `win_mssql_database_user.present/absent`; `win_mssql_security.*` | Initial implementation |
 | SqlEndpoint | `win_mssql_endpoint.*` | Planned |
 | SqlEndpointPermission | `win_mssql_endpoint_permission.*` | Planned |
 | SqlLogin | `win_mssql_login.present/absent/enabled/disabled`; `win_mssql_security.*` | Initial implementation |
-| SqlMaxDop | `win_mssql_maxdop.managed` | Planned |
-| SqlMemory | `win_mssql_memory.managed` | Planned |
+| SqlMaxDop | `win_mssql_maxdop.managed` | Initial implementation |
+| SqlMemory | `win_mssql_memory.managed` | Initial implementation |
 | SqlProtocol | `win_mssql_protocol.managed` | Planned |
 | SqlProtocolTcpIp | `win_mssql_protocol_tcpip.managed` | Planned |
 | SqlRS / SqlRSSetup | `win_mssql_reporting.*` | Planned |
 | SqlReplication | `win_mssql_replication.*` | Planned |
-| SqlRole | `win_mssql_role.*` | Planned |
+| SqlRole | `win_mssql_role.present/absent/member_present/member_absent` | Initial implementation |
 | SqlScript | `win_mssql.execute` | Initial implementation |
 | SqlScriptQuery | `win_mssql.query` | Initial implementation |
 | SqlSecureConnection | `win_mssql_secure_connection.managed` | Planned |
