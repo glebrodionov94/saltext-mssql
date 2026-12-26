@@ -227,3 +227,111 @@ def set_database_role_member(role, member, database, add=True, instance_name="MS
             conn.close()
     except Exception as exc:
         return {"result": False, "error": str(exc)}
+
+
+def server_role_list(instance_name="MSSQLSERVER"):
+    """List fixed and user-defined server roles."""
+    try:
+        rows = _query("""
+            SELECT name, is_fixed_role, create_date, modify_date
+            FROM sys.server_principals WHERE type = 'R' ORDER BY name
+        """, instance_name=instance_name)["rows"]
+        return {"result": True, "roles": rows}
+    except Exception as exc:
+        return {"result": False, "error": str(exc)}
+
+def server_role_membership(role, member, instance_name="MSSQLSERVER"):
+    """Check server-role membership."""
+    try:
+        rows = _query("""
+            SELECT 1 AS is_member
+            FROM sys.server_role_members AS rm
+            JOIN sys.server_principals AS r ON rm.role_principal_id = r.principal_id
+            JOIN sys.server_principals AS m ON rm.member_principal_id = m.principal_id
+            WHERE r.name = ? AND m.name = ?
+        """, (role, member), instance_name)["rows"]
+        return {"result": True, "is_member": bool(rows), "role": role, "member": member}
+    except Exception as exc:
+        return {"result": False, "error": str(exc)}
+
+def set_server_role_member(role, member, add=True, instance_name="MSSQLSERVER", confirm=False):
+    """Add or remove a login from a server role."""
+    if confirm is not True:
+        return {"result": False, "error": "Changing server-role membership requires confirm=True"}
+    try:
+        action = "ADD" if add else "DROP"
+        sql = f"ALTER SERVER ROLE {quote_identifier(role)} {action} MEMBER {quote_identifier(member)}"
+        result = _run(sql, instance_name, confirm=True)
+        return {"result": True, "role": role, "member": member, "added": bool(add), **result}
+    except Exception as exc:
+        return {"result": False, "error": str(exc)}
+
+def database_role_list(database, instance_name="MSSQLSERVER"):
+    """List database roles in a local database."""
+    try:
+        rows = _query("""
+            SELECT name, type_desc, is_fixed_role, create_date, modify_date
+            FROM sys.database_principals
+            WHERE type = 'R' ORDER BY name
+        """, instance_name=instance_name, database=database)["rows"]
+        return {"result": True, "database": database, "roles": rows}
+    except Exception as exc:
+        return {"result": False, "error": str(exc)}
+
+def create_database_role(name, database, owner=None, instance_name="MSSQLSERVER", confirm=False):
+    """Create a user-defined database role."""
+    if confirm is not True:
+        return {"result": False, "error": "Creating a database role requires confirm=True"}
+    try:
+        sql = f"CREATE ROLE {quote_identifier(name)}"
+        if owner:
+            sql += f" AUTHORIZATION {quote_identifier(owner)}"
+        conn = connect(instance_name, __pillar__, 15, database)
+        try:
+            cursor = conn.cursor()
+            try:
+                cursor.execute(sql)
+                return {"result": True, "database": database, "role": name}
+            finally:
+                cursor.close()
+        finally:
+            conn.close()
+    except Exception as exc:
+        return {"result": False, "error": str(exc)}
+
+def drop_database_role(name, database, instance_name="MSSQLSERVER", confirm=False):
+    """Drop a database role with explicit confirmation."""
+    if confirm is not True:
+        return {"result": False, "error": "Dropping a database role requires confirm=True"}
+    try:
+        conn = connect(instance_name, __pillar__, 15, database)
+        try:
+            cursor = conn.cursor()
+            try:
+                cursor.execute(f"DROP ROLE {quote_identifier(name)}")
+                return {"result": True, "database": database, "role": name}
+            finally:
+                cursor.close()
+        finally:
+            conn.close()
+    except Exception as exc:
+        return {"result": False, "error": str(exc)}
+
+def map_database_user(name, login_name, database, instance_name="MSSQLSERVER", confirm=False):
+    """Remap an existing database user to a server login."""
+    if confirm is not True:
+        return {"result": False, "error": "Remapping a database user requires confirm=True"}
+    try:
+        sql = f"ALTER USER {quote_identifier(name)} WITH LOGIN = {quote_identifier(login_name)}"
+        conn = connect(instance_name, __pillar__, 15, database)
+        try:
+            cursor = conn.cursor()
+            try:
+                cursor.execute(sql)
+                return {"result": True, "database": database, "user": name, "login": login_name}
+            finally:
+                cursor.close()
+        finally:
+            conn.close()
+    except Exception as exc:
+        return {"result": False, "error": str(exc)}
