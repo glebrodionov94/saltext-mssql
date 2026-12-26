@@ -2,6 +2,11 @@
 
 Windows-only Salt Extension for local Microsoft SQL Server management.
 
+> **Development status:** under active development. The current branch contains
+> an initial functional core, not a production-ready 1.0.0 release. Use the
+> [feature matrix](docs/topics/feature-matrix.md) to track completed and pending
+> SqlServerDsc porting work.
+
 `saltext-mssql` manages an already-installed SQL Server Database Engine from
 the Salt Minion running on the same Windows host. The Salt Master orchestrates
 Minions and aggregates results; it never connects to SQL Server directly.
