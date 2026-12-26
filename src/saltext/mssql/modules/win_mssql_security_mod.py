@@ -337,3 +337,27 @@ def map_database_user(name, login_name, database, instance_name="MSSQLSERVER", c
             conn.close()
     except Exception as exc:
         return {"result": False, "error": str(exc)}
+
+
+def create_server_role(name, owner=None, instance_name="MSSQLSERVER", confirm=False):
+    """Create a user-defined server role."""
+    if confirm is not True:
+        return {"result": False, "error": "Creating a server role requires confirm=True"}
+    try:
+        sql = f"CREATE SERVER ROLE {quote_identifier(name)}"
+        if owner:
+            sql += f" AUTHORIZATION {quote_identifier(owner)}"
+        result = _run(sql, instance_name, confirm=True)
+        return {"result": True, "role": name, **result}
+    except Exception as exc:
+        return {"result": False, "error": str(exc)}
+
+def drop_server_role(name, instance_name="MSSQLSERVER", confirm=False):
+    """Drop a user-defined server role with explicit confirmation."""
+    if confirm is not True:
+        return {"result": False, "error": "Dropping a server role requires confirm=True"}
+    try:
+        result = _run(f"DROP SERVER ROLE {quote_identifier(name)}", instance_name, confirm=True)
+        return {"result": True, "role": name, **result}
+    except Exception as exc:
+        return {"result": False, "error": str(exc)}
