@@ -1,6 +1,7 @@
 """Unit tests for the win_mssql_database state module."""
 from __future__ import annotations
 import saltext.mssql.states.win_mssql_database_mod as state
+from saltext.mssql.utils._sql import quote_identifier
 
 def test_present_is_idempotent_when_database_matches(monkeypatch):
     monkeypatch.setattr(state, "__salt__", {
@@ -33,4 +34,4 @@ def test_absent_requires_explicit_allow_drop(monkeypatch):
     assert "allow_drop=True" in result["comment"]
 
 def test_quote_identifier_escapes_closing_bracket():
-    assert state.quote_identifier("odd]name") == "[odd]]name]"
+    assert quote_identifier("odd]name") == "[odd]]name]"
