@@ -78,6 +78,11 @@ jobs:
 
           cp -a "$tmp_dir/generated/." .
 
+          # The bootstrap token has contents:write but not the separate
+          # GitHub Actions workflow permission. Keep the bootstrap workflow
+          # and add Copier-generated workflows later through the Contents API.
+          find .github/workflows -type f ! -name '00-bootstrap-copier.yml' -delete
+
       - name: Commit generated Copier project
         shell: bash
         run: |
