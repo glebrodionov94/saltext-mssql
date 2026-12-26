@@ -16,6 +16,7 @@ Windows-only Salt Extension for local Microsoft SQL Server management
   topics/configuration
   topics/agent
   topics/agent-jobs
+  topics/always-on
 
 .. toctree::
   :maxdepth: 2

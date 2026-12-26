@@ -7,12 +7,12 @@ declaring each row complete.
 
 | Upstream resource family | Planned Salt API | Status |
 |---|---|---|
-| SqlAG | `win_mssql_ag.present/absent`, `win_mssql.ag_status` | Planned |
-| SqlAGDatabase | `win_mssql_ag_database.present/absent` | Planned |
-| SqlAGListener | `win_mssql_ag_listener.present/absent` | Planned |
-| SqlAGReplica | `win_mssql_ag_replica.present/absent` | Planned |
-| SqlAlwaysOnService | `win_mssql.always_on` | Planned |
-| SqlWaitForAG | `win_mssql.wait_for_ag` | Planned |
+| SqlAG | `win_mssql_ag.present/absent/joined`, `win_mssql.ag_status` | [Initial implementation](always-on.md) |
+| SqlAGDatabase | `win_mssql_ag_database.present/absent/joined` | [Initial implementation](always-on.md) |
+| SqlAGListener | `win_mssql_ag_listener.present/absent` | [Initial implementation](always-on.md) |
+| SqlAGReplica | `win_mssql_ag_replica.present/absent` | [Initial implementation](always-on.md) |
+| SqlAlwaysOnService | `win_mssql_always_on.managed`, `win_mssql.always_on` | [Initial implementation](always-on.md) |
+| SqlWaitForAG | `win_mssql_ag.ready`, `win_mssql.wait_for_ag` | [Initial implementation](always-on.md) |
 | SqlAgentAlert | `win_mssql_agent_alert.present/absent` | Initial implementation (severity and message ID) |
 | SqlAgentFailsafe | `win_mssql_agent_failsafe.managed` | [Initial implementation](agent.md#fail-safe-operator) |
 | SqlAgentOperator | `win_mssql_agent_operator.present/absent` | Initial implementation |
@@ -27,7 +27,7 @@ declaring each row complete.
 | SqlDatabasePermission | `win_mssql_database_permission.managed` | [Initial implementation](permissions.md) |
 | SqlDatabaseRole | `win_mssql_database_role.present/absent/member_present/member_absent` | Initial implementation |
 | SqlDatabaseUser | `win_mssql_database_user.present/absent`; `win_mssql_security.*` | Initial implementation |
-| SqlEndpoint | `win_mssql_endpoint.*` | Planned |
+| SqlEndpoint | `win_mssql_endpoint.present/absent` | [Initial implementation](always-on.md) |
 | SqlEndpointPermission | `win_mssql_endpoint_permission.present/absent` | [Initial implementation](permissions.md) |
 | SqlLogin | `win_mssql_login.present/absent/enabled/disabled`; `win_mssql_security.*` | Initial implementation |
 | SqlMaxDop | `win_mssql_maxdop.managed` | Initial implementation |

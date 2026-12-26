@@ -66,6 +66,7 @@ and endpoint policies.
 
 See [SQL Agent notifications](docs/topics/agent.md) for operators, fail-safe duty and alerts.
 The [SQL Agent jobs guide](docs/topics/agent-jobs.md) shows a T-SQL step with a weekly schedule.
+See [Always On](docs/topics/always-on.md) for a staged two-replica WSFC deployment.
 
 States are designed to be idempotent and support Salt test mode. Destructive
 operations such as database deletion require explicit opt-in.

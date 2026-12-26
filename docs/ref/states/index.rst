@@ -9,12 +9,17 @@ _____________
 .. autosummary::
     :toctree:
 
+    win_mssql_ag_database_mod
+    win_mssql_ag_listener_mod
+    win_mssql_ag_mod
+    win_mssql_ag_replica_mod
     win_mssql_agent_alert_mod
     win_mssql_agent_failsafe_mod
     win_mssql_agent_job_mod
     win_mssql_agent_notification_mod
     win_mssql_agent_operator_mod
     win_mssql_agent_schedule_mod
+    win_mssql_always_on_mod
     win_mssql_backup_mod
     win_mssql_configuration_mod
     win_mssql_database_mod
@@ -22,6 +27,7 @@ _____________
     win_mssql_database_permission_mod
     win_mssql_database_role_mod
     win_mssql_database_user_mod
+    win_mssql_endpoint_mod
     win_mssql_endpoint_permission_mod
     win_mssql_login_mod
     win_mssql_maxdop_mod

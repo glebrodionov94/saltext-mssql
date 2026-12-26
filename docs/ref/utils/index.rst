@@ -11,8 +11,13 @@ _________
 
     _agent_plans
     _agent_state
+    _availability
     _connection
     _discovery
+    _endpoint
+    _ha
+    _ha_service
+    _ha_state
     _permission_state
     _permissions
     _platform
