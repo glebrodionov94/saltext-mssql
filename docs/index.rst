@@ -13,6 +13,7 @@ Windows-only Salt Extension for local Microsoft SQL Server management
   topics/feature-matrix
   topics/security
   topics/configuration
+  topics/agent
 
 .. toctree::
   :maxdepth: 2

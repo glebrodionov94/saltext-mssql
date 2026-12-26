@@ -61,6 +61,8 @@ erp_database:
     - compatibility_level: 160
 ```
 
+See [SQL Agent notifications](docs/topics/agent.md) for a complete operator, event alert and email subscription example.
+
 States are designed to be idempotent and support Salt test mode. Destructive
 operations such as database deletion require explicit opt-in.
 
