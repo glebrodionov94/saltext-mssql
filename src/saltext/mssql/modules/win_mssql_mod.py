@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from typing import Any
 
@@ -12,7 +13,7 @@ from saltext.mssql.utils import _ha_service
 from saltext.mssql.utils._connection import connect
 from saltext.mssql.utils._discovery import discover_instances, installed_odbc_drivers
 from saltext.mssql.utils._platform import is_windows
-from saltext.mssql.utils._sql import execute_query
+from saltext.mssql.utils._sql import execute_query, iter_rows as _iter_rows
 
 log = logging.getLogger(__name__)
 __virtualname__ = "win_mssql"
@@ -80,6 +81,10 @@ def server_info(instance_name="MSSQLSERVER"):
 
         salt-call --local win_mssql.server_info
     """
+    return _server_info(instance_name, __pillar__)
+
+
+def _server_info(instance_name, pillar, drivers=None):
     sql = """
         SELECT CAST(SERVERPROPERTY('MachineName') AS nvarchar(128)) AS machine_name,
                CAST(SERVERPROPERTY('ServerName') AS nvarchar(128)) AS server_name,
@@ -93,63 +98,113 @@ def server_info(instance_name="MSSQLSERVER"):
                @@VERSION AS version_string
     """
     try:
-        rows = _query(sql, instance_name=instance_name)["rows"]
+        with closing(connect(instance_name, pillar, 5, "master", drivers=drivers)) as conn:
+            conn.timeout = 5
+            rows = execute_query(conn, sql)["rows"]
         return {"result": True, "instance_name": instance_name, "server": rows[0] if rows else {}}
     except Exception as exc:
         return _error(exc)
 
-def database_list(instance_name="MSSQLSERVER"):
-    """
-    List local databases and primary state properties.
 
-    CLI Example:
+_DATABASE_COLUMNS = """
+    d.name, d.state_desc AS state, d.recovery_model_desc AS recovery_model,
+    d.compatibility_level, d.collation_name, d.user_access_desc AS user_access,
+    d.is_read_only, d.create_date
+"""
+_FILE_FIELDS = ("logical_name", "file_type", "physical_name", "size_mb", "growth", "is_percent_growth")
+
+
+def _database_details(instance_name, name=None):
+    """Fold one ordered catalog join into one entry per visible database."""
+    sql = f"""
+        SELECT {_DATABASE_COLUMNS}, SUSER_SNAME(d.owner_sid) AS owner, d.database_id,
+               f.file_id, f.name AS logical_name, f.type_desc AS file_type, f.physical_name,
+               f.size / 128 AS size_mb, f.growth, f.is_percent_growth
+        FROM sys.databases AS d
+        LEFT JOIN sys.master_files AS f ON f.database_id = d.database_id
+    """
+    params = ()
+    if name is not None:
+        sql += " WHERE d.name = ?"
+        params = (name,)
+    sql += " ORDER BY d.name, f.file_id"
+
+    databases = []
+    previous_id = None
+    with closing(connect(instance_name, __pillar__, 5, "master")) as conn:
+        with closing(conn.cursor()) as cursor:
+            cursor.execute(sql, params)
+            columns = [field[0] for field in cursor.description]
+            for row in _iter_rows(cursor, columns):
+                database_id = row.pop("database_id")
+                file_id = row.pop("file_id")
+                file_data = {key: row.pop(key) for key in _FILE_FIELDS}
+                if database_id != previous_id:
+                    previous_id = database_id
+                    row["files"] = []
+                    databases.append(row)
+                if file_id is not None:
+                    databases[-1]["files"].append(file_data)
+    return databases
+
+
+def database_list(instance_name="MSSQLSERVER", detailed=False):
+    """
+    List local databases in name order. Set detailed=True to include owners
+    and files for every visible database in a single SQL statement.
+
+    CLI Examples:
 
     .. code-block:: bash
 
         salt-call --local win_mssql.database_list
-    """
-    sql = """
-        SELECT name, state_desc AS state, recovery_model_desc AS recovery_model,
-               compatibility_level, collation_name, user_access_desc AS user_access,
-               is_read_only, create_date
-        FROM sys.databases ORDER BY name
+        salt-call --local win_mssql.database_list instance_name=ERP detailed=True
     """
     try:
-        return {"result": True, "instance_name": instance_name,
-                "databases": _query(sql, instance_name=instance_name)["rows"]}
+        if type(detailed) is not bool:
+            raise ValueError("detailed must be a boolean")
+        if detailed:
+            databases = _database_details(instance_name)
+        else:
+            sql = f"SELECT {_DATABASE_COLUMNS} FROM sys.databases AS d ORDER BY d.name"
+            databases = _query(sql, instance_name=instance_name)["rows"]
+        return {"result": True, "instance_name": instance_name, "databases": databases}
     except Exception as exc:
         return _error(exc)
 
-def database_info(name, instance_name="MSSQLSERVER"):
-    """
-    Return properties and file layout for one local database.
 
-    CLI Example:
+def database_info(name, instance_name="MSSQLSERVER", include_files=True):
+    """
+    Return properties and file layout for one local database. Pass
+    include_files=False to skip the file catalog and omit the files key.
+
+    CLI Examples:
 
     .. code-block:: bash
 
         salt-call --local win_mssql.database_info master
-    """
-    sql = """
-        SELECT name, state_desc AS state, recovery_model_desc AS recovery_model,
-               compatibility_level, collation_name, user_access_desc AS user_access,
-               is_read_only, create_date, SUSER_SNAME(owner_sid) AS owner
-        FROM sys.databases WHERE name = ?
-    """
-    files_sql = """
-        SELECT name AS logical_name, type_desc AS file_type, physical_name,
-               size * 8 / 1024 AS size_mb, growth, is_percent_growth
-        FROM sys.master_files WHERE database_id = DB_ID(?) ORDER BY file_id
+        salt-call --local win_mssql.database_info ERP include_files=False
     """
     try:
-        rows = _query(sql, (name,), instance_name=instance_name)["rows"]
-        if not rows:
-            return {"result": True, "exists": False, "name": name, "instance_name": instance_name}
-        files = _query(files_sql, (name,), instance_name=instance_name)["rows"]
-        return {"result": True, "exists": True, "name": name, "instance_name": instance_name,
-                "database": rows[0], "files": files}
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("name must be a non-empty database name")
+        if type(include_files) is not bool:
+            raise ValueError("include_files must be a boolean")
+        if include_files:
+            rows = _database_details(instance_name, name)
+        else:
+            sql = f"""SELECT {_DATABASE_COLUMNS}, SUSER_SNAME(d.owner_sid) AS owner
+                      FROM sys.databases AS d WHERE d.name = ?"""
+            rows = _query(sql, (name,), instance_name=instance_name)["rows"]
+        result = {"result": True, "exists": bool(rows), "name": name, "instance_name": instance_name}
+        if rows:
+            result["database"] = rows[0]
+            if include_files:
+                result["files"] = rows[0].pop("files")
+        return result
     except Exception as exc:
         return _error(exc)
+
 
 def backup_history(database_name=None, instance_name="MSSQLSERVER", limit=100):
     """
@@ -280,24 +335,39 @@ def execute(statement, parameters=None, instance_name="MSSQLSERVER", database="m
     except Exception as exc:
         return _error(exc)
 
-def inventory():
+def inventory(max_workers=4):
     """
-    Collect a compact inventory from all locally discovered instances.
+    Query up to four local instances concurrently in discovery order.
+    Use max_workers=1 for sequential polling. Each probe owns its connection.
 
-    CLI Example:
+    CLI Examples:
 
     .. code-block:: bash
 
         salt-call --local win_mssql.inventory
+        salt-call --local win_mssql.inventory max_workers=2
     """
+    if type(max_workers) is not int or not 1 <= max_workers <= 4:
+        return {"result": False, "error": "max_workers must be an integer from 1 to 4"}
     result = discover()
-    if not result.get("result"):
+    if not result.get("result") or not result["instances"]:
         return result
-    instances = []
-    for item in result["instances"]:
-        info = server_info(item["name"])
-        instances.append({**item, "server_info": info.get("server"), "error": info.get("error")})
-    return {"result": True, "instances": instances, "odbc_drivers": result["odbc_drivers"]}
+
+    # Resolve Salt loader context on the calling thread, never in the workers.
+    pillar = {"win_mssql": __pillar__.get("win_mssql", {})}
+    drivers = result["odbc_drivers"]
+    items = result["instances"]
+
+    def inspect_instance(item):
+        info = _server_info(item["name"], pillar, drivers)
+        return {**item, "server_info": info.get("server"), "error": info.get("error")}
+
+    if len(items) == 1 or max_workers == 1:
+        instances = [inspect_instance(item) for item in items]
+    else:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
+            instances = list(pool.map(inspect_instance, items))
+    return {"result": True, "instances": instances, "odbc_drivers": drivers}
 
 
 def always_on(instance_name="MSSQLSERVER", enabled=None, allow_disable=False, confirm=False, test=False):

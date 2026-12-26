@@ -50,6 +50,32 @@ salt-call --local win_mssql.inventory
 
 See [installation](docs/topics/installation.md) and [architecture](docs/topics/architecture.md).
 
+## Database inventory
+
+Use a single Salt call per Minion to retrieve all visible databases with
+their owners and files. For example, on an instance named ERP, run
+
+```powershell
+salt-call win_mssql.database_list instance_name=ERP detailed=True --out=json
+```
+
+The default list skips the file catalog. The detailed list adds `owner`
+and a nested `files` array to each database. Both modes use one connection
+and one SQL statement regardless of database count. With restricted metadata
+visibility, `files` can be empty. File sizes are in whole MiB.
+
+For a single database, `win_mssql.database_info` retains its separate
+`database` and `files` keys. Pass `include_files=False` to omit the file
+lookup and the `files` key. For a full inventory, replace loops over
+`database_info` with the detailed list above.
+
+To inspect server versions on a multi-instance host, run
+`salt-call win_mssql.inventory max_workers=4`. Discovery runs once per
+invocation. Up to four local probes run concurrently with independent
+connections and five-second login and statement timeouts. Results stay in
+discovery order and include per-instance errors. Set `max_workers=1` for
+sequential polling.
+
 ## Example
 
 ```yaml
