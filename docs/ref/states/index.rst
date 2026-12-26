@@ -39,6 +39,8 @@ _____________
     win_mssql_permission_mod
     win_mssql_protocol_mod
     win_mssql_protocol_tcpip_mod
+    win_mssql_replication_mod
+    win_mssql_reporting_mod
     win_mssql_role_mod
     win_mssql_secure_connection_mod
     win_mssql_service_account_mod

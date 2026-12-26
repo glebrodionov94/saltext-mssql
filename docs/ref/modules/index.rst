@@ -18,5 +18,7 @@ _________________
     win_mssql_instance_mod
     win_mssql_mod
     win_mssql_permission_mod
+    win_mssql_replication_mod
+    win_mssql_reporting_mod
     win_mssql_security_mod
     win_mssql_windows_mod

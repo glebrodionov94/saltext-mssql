@@ -1,0 +1,186 @@
+# Replication distribution and reporting
+
+Run each stage on the Windows Minion that hosts the service. Apply prerequisites
+before previewing dependent stages. Use `test=True` to see changes. Direct
+execution writes require `confirm=True`. These states never restart Windows
+or a service automatically.
+
+## Local replication distribution
+
+This initial port of SqlReplication manages a single dedicated local
+Distributor, its distribution database and the local Publisher registration.
+Publications, articles, subscriptions and remote Distributors are outside scope.
+The Publisher uses Windows authentication.
+
+Prepare a distribution-capable SQL Server instance with replication components,
+SQL Agent and an existing local snapshot directory. Grant the relevant agent
+identities access to the directory. Run the state with SQL sysadmin permissions.
+The Minion checks the SQL version, edition, local server registration and the
+replication component probe before planning changes.
+
+```yaml
+erp_distribution:
+  win_mssql_replication.present:
+    - name: ERP
+    - database: distribution
+    - working_directory: 'D:\Replication\Snapshots'
+```
+
+Here `ERP` is the SQL instance name. Use `MSSQLSERVER` for the default instance.
+The module calls the native procedures in dependency order. SQL Server
+generates the distributor administrator password by default. To supply it
+during initial registration only, set `admin_link_profile: erp` and provide
+a protected Minion Pillar profile.
+
+```sls
+win_mssql:
+  security:
+    replication:
+      erp:
+        password: 'sdb://vault/secret/sql/distributor'
+```
+
+A repeat run preserves the password. A changed snapshot path updates the
+Publisher registration without moving files. The module refuses a different
+distribution database, a preexisting ordinary database with the same name,
+remote or shared distribution and SQL-authenticated Publisher registrations.
+
+The native procedures commit independently. When a later step fails, the
+result lists completed procedures. Inspect the topology before retrying.
+A fresh plan starts from the actual metadata. The module never uses a forced
+dependency bypass.
+
+**Removal drops the distribution database and its files.** Back it up and
+remove replication dependencies first. Use `win_mssql_replication.absent`
+with the same instance and exact database name and explicit `allow_drop: true`.
+Remove only a dedicated local configuration that you have verified is unused.
+
+```powershell
+salt-call --local win_mssql_replication.info instance_name=ERP database=distribution
+```
+
+## Standalone Report Server installation
+
+Supported products are SQL Server Reporting Services (`SSRS`) and Power BI
+Report Server (`PBIRS`). Use local Windows PowerShell 5.1 and administrator
+rights. This setup state installs a missing report server only. It never
+installs the SQL Server Database Engine, upgrades editions, repairs or removes
+an installation.
+
+Stage the corresponding Microsoft executable on a fixed local drive. Use the
+original filename, SQLServerReportingServices.exe or PowerBIReportServer.exe.
+Replace the placeholder with a SHA-256 digest obtained from a trusted source.
+The provider verifies the file hash, product metadata and Microsoft
+Authenticode signature before launching setup. Select Developer or Evaluation
+under the applicable terms. Set the license flag only after accepting them.
+
+```yaml
+install_report_server:
+  win_mssql_reporting.installed:
+    - name: SSRS
+    - media_path: 'D:\Media\SQLServerReportingServices.exe'
+    - sha256: 'REPLACE_WITH_APPROVED_SHA256'
+    - edition: Developer
+    - accept_license: true
+```
+
+Setup runs quietly with automatic restarts suppressed. Exit code 3010 reports
+a pending Windows reboot. An existing installation is detected by service
+and registry metadata. No media or license check runs when it is already present.
+Start the installed service and verify the WMI provider before continuing.
+
+## Native-mode web applications
+
+The state targets a unique local v14 or later WMI provider. Specify only
+the directories and URL prefixes to manage. The following example reserves
+loopback HTTP endpoints for a lab.
+
+```yaml
+local_reporting_web:
+  win_mssql_reporting.managed:
+    - name: SSRS
+    - report_server_directory: ReportServer
+    - reports_directory: Reports
+    - report_server_urls:
+      - 'http://localhost:8080'
+    - reports_urls:
+      - 'http://localhost:8080'
+```
+
+Reservations are additive. Existing URLs are preserved. Wildcard hosts
+require `allow_wildcard: true`. Renaming a virtual directory with existing
+reservations requires separate maintenance. For HTTPS, provision the
+certificate and bindings for both applications first. The state checks the
+application and port before enabling enforcement. Independently validate the
+certificate, hostnames and end-to-end connectivity. Disabling enforcement
+requires `allow_disable: true`.
+
+```yaml
+secure_reporting_web:
+  win_mssql_reporting.managed:
+    - name: PBIRS
+    - report_server_directory: ReportServer
+    - reports_directory: Reports
+    - report_server_urls:
+      - 'https://reports.example.org:443'
+    - reports_urls:
+      - 'https://reports.example.org:443'
+    - use_ssl: true
+```
+
+## Fresh local catalog
+
+Use this stage for a new report server with no catalog connection. Provide
+a local standalone SQL Server Standard or Enterprise engine, including a
+compatible Developer edition, and SQL sysadmin permissions. Confirm exact
+compatibility with the report server release. The service identity must
+already be configured.
+
+```yaml
+report_catalog:
+  win_mssql_reporting.catalog_present:
+    - name: SSRS
+    - instance_name: MSSQLSERVER
+    - database: ReportServer
+```
+
+The provider generates the database creation and service rights scripts locally.
+The Minion executes them over the local ODBC connection, verifies ReportServer
+and ReportServerTempDB, then binds the service using its Windows identity.
+Preview generates the scripts without executing them. Existing databases and
+alternate bindings are never adopted or overwritten. A matching catalog pair
+and service-identity binding requires no change. Scale-out and migration are
+outside scope.
+
+Catalog batches and WMI operations commit independently. A failure can leave
+a partially configured server. Review completed steps and recover the affected
+databases before retrying. No automatic cleanup drops a partially created catalog.
+Schedule a controlled report service restart after configuration. Check
+`configuration.initialized` and verify the portal after restart. A verified
+binding alone does not establish service readiness.
+
+```powershell
+salt-call --local win_mssql_reporting.info SSRS
+salt-call --local win_mssql_reporting.info SSRS configuration=True
+```
+
+## Windows integration checks
+
+Run `python -m unittest tests.integration.states.test_win_mssql_distribution_reporting`.
+These tests parse PowerShell on Windows and optionally inspect real providers
+without executing SQL changes, starting an installer or writing WMI settings.
+
+| Environment variables | Check |
+| --- | --- |
+| `SALTEXT_MSSQL_DIST_TEST_INSTANCE`, `SALTEXT_MSSQL_DIST_TEST_FOLDER` | Read distribution metadata and preview the desired directory. |
+| `SALTEXT_MSSQL_RS_TEST_PRODUCT` | Read a running SSRS or PBIRS configuration and preview a portal directory. |
+| `SALTEXT_MSSQL_RS_TEST_MEDIA`, `SALTEXT_MSSQL_RS_TEST_SHA256` | Validate signed SSRS media on a separate clean host. |
+| `SALTEXT_MSSQL_RS_TEST_PRODUCT`, `SALTEXT_MSSQL_RS_TEST_FRESH_ENGINE` | Generate scripts for a new catalog on a fresh instance. |
+
+## References
+
+- [SqlServerDsc resources](https://github.com/dsccommunity/SqlServerDsc/tree/e7eef6a22ee8ed56ef55cb9d316322c1e84d8c21/source/DSCResources)
+- [SqlRSSetup](https://github.com/dsccommunity/SqlServerDsc/blob/e7eef6a22ee8ed56ef55cb9d316322c1e84d8c21/source/Classes/020.SqlRSSetup.ps1)
+- [SQL Server distribution procedures](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-adddistributor-transact-sql)
+- [Publisher registration](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-adddistpublisher-transact-sql)
+- [Report server WMI database binding](https://learn.microsoft.com/en-us/sql/reporting-services/wmi-provider-library-reference/configurationsetting-method-setdatabaseconnection)

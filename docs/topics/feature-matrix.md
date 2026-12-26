@@ -35,8 +35,9 @@ declaring each row complete.
 | SqlPermission | `win_mssql_permission.managed` | [Initial implementation](permissions.md) |
 | SqlProtocol | `win_mssql_protocol.managed` | Initial implementation |
 | SqlProtocolTcpIp | `win_mssql_protocol_tcpip.managed` | Initial implementation |
-| SqlRS / SqlRSSetup | `win_mssql_reporting.*` | Planned |
-| SqlReplication | `win_mssql_replication.*` | Planned |
+| SqlRS | `win_mssql_reporting.managed/catalog_present` | [Initial implementation](distribution-reporting.md) (native web settings and fresh local catalog) |
+| SqlRSSetup | `win_mssql_reporting.installed` | [Initial implementation](distribution-reporting.md) (standalone Developer and Evaluation installation) |
+| SqlReplication | `win_mssql_replication.present/absent` | [Initial implementation](distribution-reporting.md) (dedicated local distribution) |
 | SqlRole | `win_mssql_role.present/absent/member_present/member_absent` | Initial implementation |
 | SqlScript | `win_mssql.execute` | Initial implementation |
 | SqlScriptQuery | `win_mssql.query` | Initial implementation |

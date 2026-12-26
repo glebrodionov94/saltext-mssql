@@ -24,6 +24,9 @@ _________
     _permission_state
     _permissions
     _platform
+    _replication
+    _reporting
+    _reporting_provider
     _sql
     _startup
     _types
