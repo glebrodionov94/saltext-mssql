@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import re
 import subprocess
+import time
 from saltext.mssql.utils._discovery import discover_instances
 from saltext.mssql.utils._platform import is_windows, require_windows
 
@@ -130,14 +131,48 @@ def service_control(instance_name="MSSQLSERVER", action="restart", confirm=False
         return {"result": False, "error": "action must be start, stop, or restart"}
     try:
         service = _instance(instance_name)["service_name"]
-        commands = [["sc.exe", "stop", service], ["sc.exe", "start", service]] if action == "restart" else [["sc.exe", action, service]]
+        deadline = time.monotonic() + max(5, int(timeout))
         outputs = []
-        for command in commands:
-            result = subprocess.run(command, capture_output=True, text=True, encoding="mbcs",
-                                    errors="replace", timeout=timeout, check=False)
-            outputs.append((result.stdout + result.stderr).strip())
-            if result.returncode != 0 and "1062" not in outputs[-1] and "already" not in outputs[-1].lower():
-                return {"result": False, "service": service, "output": outputs}
+
+        def run_sc(command):
+            result = subprocess.run(
+                ["sc.exe", command, service], capture_output=True, text=True,
+                encoding="mbcs", errors="replace", timeout=max(5, int(timeout)), check=False,
+            )
+            output = (result.stdout + result.stderr).strip()
+            outputs.append(output)
+            if result.returncode != 0:
+                state = service_status(instance_name).get("state")
+                expected = "running" if command == "start" else "stopped"
+                if state != expected:
+                    raise RuntimeError(output or f"sc.exe {command} failed")
+
+        def wait_for(expected):
+            while time.monotonic() < deadline:
+                state = service_status(instance_name)
+                if state.get("result") and state.get("state") == expected:
+                    return
+                time.sleep(1)
+            raise TimeoutError(f"SQL Server service did not reach state {expected!r} within timeout")
+
+        state = service_status(instance_name)
+        if not state.get("result"):
+            return state
+        current = state.get("state")
+        if action == "restart":
+            if current != "stopped":
+                run_sc("stop")
+                wait_for("stopped")
+            run_sc("start")
+            wait_for("running")
+        elif action == "start":
+            if current != "running":
+                run_sc("start")
+                wait_for("running")
+        elif action == "stop":
+            if current != "stopped":
+                run_sc("stop")
+                wait_for("stopped")
         return {"result": True, "service": service, "action": action, "output": outputs}
     except Exception as exc:
         return {"result": False, "error": str(exc)}
