@@ -1,0 +1,204 @@
+"""Local SQL client aliases, default directories and persistent service trace flags."""
+
+import ntpath
+from contextlib import closing
+
+from saltext.mssql.utils import _instance_registry as _registry
+from saltext.mssql.utils import _startup
+from saltext.mssql.utils._connection import connect
+from saltext.mssql.utils._discovery import discover_instances
+from saltext.mssql.utils._platform import is_windows
+from saltext.mssql.utils._sql import execute_query
+
+__virtualname__ = "win_mssql_instance"
+
+
+def __virtual__():
+    if not is_windows():
+        return False, "win_mssql_instance requires a Windows Minion"
+    return __virtualname__
+
+
+def _instance(name):
+    matches = [item for item in discover_instances() if item["name"].casefold() == name.casefold()]
+    if len(matches) != 1:
+        raise ValueError("Specify a discovered local SQL instance")
+    with closing(connect(name, __pillar__, 10, "master")) as conn:
+        rows = execute_query(
+            conn,
+            """SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS int) AS major,
+                      CAST(SERVERPROPERTY('EngineEdition') AS int) AS engine,
+                      CAST(SERVERPROPERTY('IsClustered') AS int) AS clustered,
+                      ISNULL(CAST(SERVERPROPERTY('InstanceName') AS nvarchar(128)),
+                             N'MSSQLSERVER') AS instance_name""",
+        )["rows"]
+    if len(rows) != 1 or rows[0]["instance_name"].casefold() != name.casefold():
+        raise ValueError("ODBC and local service instance names differ")
+    caps = rows[0]
+    if (caps["major"] or 0) < 11 or caps["engine"] not in (2, 3, 4) or caps["clustered"] != 0:
+        raise ValueError("Requires a standalone SQL Server 2012 or later instance")
+    return matches[0]
+
+
+def _guard(confirm, test):
+    if type(test) is not bool or not (test or confirm is True):
+        raise ValueError("Use test=True or confirm=True")
+
+
+def _finish(changes, test, restart=False):
+    if not changes:
+        comment = "Configuration already matches"
+    elif test:
+        comment = "Would change local configuration"
+    else:
+        comment = "Verified local configuration"
+    result = {"result": None if changes and test else True, "changes": changes, "comment": comment}
+    if changes and restart:
+        result["restart_required"] = True
+        result["comment"] += ". Schedule a SQL Server restart to activate the change"
+    return result
+
+
+def _failure(exc):
+    return {"result": False, "changes": {}, "error": str(exc)}
+
+
+def alias_info(name):
+    """
+    Return SQL client alias values by local registry view.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_instance.alias_info ERP
+    """
+    try:
+        values = {view: _registry.read(key) for view, key in _registry.alias_keys(name).items()}
+        return {"result": True, "views": values}
+    except Exception as exc:
+        return _failure(exc)
+
+
+def manage_alias(
+    name, server_name=None, protocol="TCP", tcp_port=None, use_dynamic_tcp_port=False,
+    ensure="present", allow_drop=False, confirm=False, test=False,
+):
+    """
+    Manage only the local client registry. Never connect to the alias target.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_instance.manage_alias ERP server_name=SQL01 test=True
+    """
+    try:
+        _guard(confirm, test)
+        keys = _registry.alias_keys(name)
+        if ensure == "present":
+            new = _registry.alias_target(server_name, protocol, tcp_port, use_dynamic_tcp_port)
+        elif ensure == "absent" and allow_drop is True:
+            new = None
+        else:
+            raise ValueError("Use present or absent with allow_drop=True")
+        changes = {}
+        for label, key in keys.items():
+            old = _registry.read(key)
+            if old is not None and not old.upper().startswith(("DBMSSOCN,", "DBNMPNTW,")):
+                raise ValueError("Unrecognized client alias format")
+            if old != new and (not old or not new or old.casefold() != new.casefold()):
+                changes[label] = {"old": old, "new": new}
+        _registry.check_access(keys, changes)
+        if not test:
+            _registry.apply(keys, changes)
+        return _finish(changes, test)
+    except Exception as exc:
+        return _failure(exc)
+
+
+def location_info(location_type, instance_name="MSSQLSERVER"):
+    """
+    Return the configured directory override. An absent value means inherited defaults.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_instance.location_info Data
+    """
+    try:
+        key = _registry.location_key(_instance(instance_name), location_type)
+        return {"result": True, "path": _registry.read(key)}
+    except Exception as exc:
+        return _failure(exc)
+
+
+def manage_location(location_type, path, instance_name="MSSQLSERVER", confirm=False, test=False):
+    r"""
+    Set an existing default directory without moving files or restarting the service.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_instance.manage_location Log 'D:\SQL\Logs' test=True
+    """
+    try:
+        _guard(confirm, test)
+        path = _registry.directory(path)
+        key = _registry.location_key(_instance(instance_name), location_type)
+        old = _registry.read(key)
+        changes = {}
+        if not old or ntpath.normcase(ntpath.normpath(old)) != ntpath.normcase(path):
+            changes[key[1]] = {"old": old, "new": path}
+            keys = {key[1]: key}
+            _registry.check_access(keys, changes)
+            if not test:
+                _registry.apply(keys, changes)
+        return _finish(changes, test, restart=key[1] != "BackupDirectory")
+    except Exception as exc:
+        return _failure(exc)
+
+
+def trace_flags(instance_name="MSSQLSERVER"):
+    """
+    Read startup trace flags from the local service WMI provider.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_instance.trace_flags
+    """
+    try:
+        raw = _startup.parameters(_instance(instance_name)["service_name"])
+        return {"result": True, "flags": _startup.flags(raw)}
+    except Exception as exc:
+        return _failure(exc)
+
+
+def manage_trace_flags(
+    instance_name="MSSQLSERVER", flags=None, include=None, exclude=None, clear_all=False,
+    allow_remove=False, confirm=False, test=False,
+):
+    """
+    Reconcile a list of startup trace flags, preserving other startup options.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_instance.manage_trace_flags include='[3226]' test=True
+    """
+    try:
+        _guard(confirm, test)
+        service = _instance(instance_name)["service_name"]
+        old = _startup.parameters(service)
+        new, changes = _startup.plan(old, flags, include, exclude, clear_all, allow_remove)
+        if changes and not test:
+            if _startup.parameters(service, old, new) != new:
+                raise RuntimeError("Verify the WMI startup parameters before restarting SQL Server")
+        return _finish(changes, test, restart=True)
+    except Exception as exc:
+        return _failure(exc)

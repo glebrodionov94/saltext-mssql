@@ -14,6 +14,7 @@ Windows-only Salt Extension for local Microsoft SQL Server management
   topics/security
   topics/permissions
   topics/configuration
+  topics/instance-settings
   topics/agent
   topics/agent-jobs
   topics/always-on

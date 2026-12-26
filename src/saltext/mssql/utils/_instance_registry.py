@@ -1,0 +1,167 @@
+"""Local SQL client aliases and default directories. Only touch named REG_SZ values."""
+
+import ntpath
+import os
+import re
+from contextlib import contextmanager
+
+from saltext.mssql.utils._platform import require_windows
+
+_ALIASES = r"SOFTWARE\Microsoft\MSSQLServer\Client\ConnectTo"
+_NAMES = {"data": "DefaultData", "log": "DefaultLog", "backup": "BackupDirectory"}
+_SERVER = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*(?:\\[a-zA-Z0-9_$-]+)?")
+
+
+def alias_keys(name):
+    if not isinstance(name, str) or not _SERVER.fullmatch(name) or len(name) > 128:
+        raise ValueError("Invalid SQL client alias")
+    host = name.partition("\\")[0].lower().rstrip(".")
+    if host in ("localhost", "localhost.localdomain") or host.startswith("127."):
+        raise ValueError("Reserved local connection alias")
+    machine = os.environ.get("PROCESSOR_ARCHITEW6432") or os.environ.get("PROCESSOR_ARCHITECTURE", "")
+    views = ("64", "32") if machine.upper().endswith("64") else ("32",)
+    return {view: (_ALIASES, name, view) for view in views}
+
+
+def alias_target(server_name, protocol, tcp_port, use_dynamic_tcp_port):
+    if not isinstance(server_name, str) or not _SERVER.fullmatch(server_name) or len(server_name) > 255:
+        raise ValueError("Specify a server host or host\\instance")
+    if type(use_dynamic_tcp_port) is not bool:
+        raise ValueError("use_dynamic_tcp_port must be a boolean")
+    host, _, instance = server_name.partition("\\")
+    if str(protocol).upper() == "NP":
+        if tcp_port is not None or use_dynamic_tcp_port:
+            raise ValueError("TCP port options are incompatible with named pipes")
+        prefix = "MSSQL$" + instance + "\\" if instance else ""
+        return rf"DBNMPNTW,\\{host}\PIPE\{prefix}sql\query"
+    if str(protocol).upper() != "TCP":
+        raise ValueError("protocol must be TCP or NP")
+    if use_dynamic_tcp_port:
+        if tcp_port is not None:
+            raise ValueError("Omit tcp_port for dynamic TCP")
+        return f"DBMSSOCN,{server_name}"
+    port = 1433 if tcp_port is None else tcp_port
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("tcp_port must be an integer from 1 to 65535")
+    return f"DBMSSOCN,{server_name},{port}"
+
+
+def location_key(instance, location_type):
+    kind = str(location_type).lower()
+    if kind not in _NAMES:
+        raise ValueError("location_type must be Data, Log or Backup")
+    ident = instance["instance_id"]
+    if not re.fullmatch(r"MSSQL[0-9]+[.][^\\/\x00]+", ident, re.IGNORECASE):
+        raise ValueError("Invalid SQL Server registry instance ID")
+    return (rf"SOFTWARE\Microsoft\Microsoft SQL Server\{ident}\MSSQLServer", _NAMES[kind], "64")
+
+
+def directory(path):
+    if not isinstance(path, str) or not re.fullmatch(r'[A-Za-z]:[\\/][^:*?"<>|\x00-\x1f]*', path):
+        raise ValueError("An absolute local Windows directory is required")
+    parts = re.split(r"[\\/]", path[3:])
+    if any(part.endswith((" ", ".")) for part in parts):
+        raise ValueError("Ambiguous directory component")
+    path = ntpath.normpath(path)
+    if not os.path.isdir(path):
+        raise ValueError("Create the target directory and set SQL Server service permissions first")
+    return path
+
+
+@contextmanager
+def _key(spec, write=False, create=False):
+    require_windows()
+    import winreg
+
+    path, _, view = spec
+    access = winreg.KEY_QUERY_VALUE | (winreg.KEY_WOW64_64KEY if view == "64" else winreg.KEY_WOW64_32KEY)
+    if write:
+        access |= winreg.KEY_SET_VALUE
+    opener = winreg.CreateKeyEx if create else winreg.OpenKey
+    with opener(winreg.HKEY_LOCAL_MACHINE, path, 0, access) as key:
+        yield key
+
+
+def _value(key, name):
+    import winreg
+
+    try:
+        value, kind = winreg.QueryValueEx(key, name)
+    except FileNotFoundError:
+        return None
+    if kind != winreg.REG_SZ:
+        raise ValueError("Refusing to overwrite an unexpected registry value type")
+    return value
+
+
+def read(spec):
+    try:
+        with _key(spec) as key:
+            return _value(key, spec[1])
+    except FileNotFoundError:
+        if spec[0] == _ALIASES:
+            return None
+        raise
+
+
+def replace(spec, old, new):
+    """Check the previous value again on the handle used to write."""
+    require_windows()
+    import winreg
+
+    create = spec[0] == _ALIASES and old is None and new is not None
+    with _key(spec, write=True, create=create) as key:
+        if _value(key, spec[1]) != old:
+            raise RuntimeError("Registry value changed during planning")
+        if new is None:
+            winreg.DeleteValue(key, spec[1])
+        else:
+            winreg.SetValueEx(key, spec[1], 0, winreg.REG_SZ, new)
+
+
+def check_access(keys, changes):
+    """Check all targeted views before the first write, including during preview."""
+    for label in changes:
+        spec = keys[label]
+        try:
+            with _key(spec, write=True):
+                pass
+        except FileNotFoundError:
+            if spec[0] != _ALIASES or changes[label]["old"] is not None:
+                raise
+            import winreg
+
+            view = winreg.KEY_WOW64_64KEY if spec[2] == "64" else winreg.KEY_WOW64_32KEY
+            parent = ntpath.dirname(spec[0])
+            while parent:
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, parent, 0,
+                                        winreg.KEY_CREATE_SUB_KEY | view):
+                        break
+                except FileNotFoundError:
+                    parent = ntpath.dirname(parent)
+            else:
+                raise PermissionError("Unable to create the SQL client alias registry key") from None
+
+
+def apply(keys, changes):
+    written = []
+    try:
+        for label, change in changes.items():
+            replace(keys[label], change["old"], change["new"])
+            written.append(label)
+            if read(keys[label]) != change["new"]:
+                raise RuntimeError("Registry verification failed")
+    except Exception as exc:
+        failed = []
+        for label in reversed(written):
+            change = changes[label]
+            try:
+                replace(keys[label], change["new"], change["old"])
+                if read(keys[label]) != change["old"]:
+                    failed.append(label)
+            except Exception:
+                failed.append(label)
+        if failed:
+            raise RuntimeError(f"Check registry values after incomplete rollback: {failed}") from exc
+        raise

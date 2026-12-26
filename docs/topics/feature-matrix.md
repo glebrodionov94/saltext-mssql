@@ -18,11 +18,11 @@ declaring each row complete.
 | SqlAgentOperator | `win_mssql_agent_operator.present/absent` | Initial implementation |
 | [SQL Agent email subscriptions](agent.md) | `win_mssql_agent_notification.email_present/email_absent` | Initial implementation (extension) |
 | SQL Agent Jobs / Steps / Schedules | `win_mssql_agent_job.*`, `win_mssql_agent_schedule.*` | [Initial implementation](agent-jobs.md) (local jobs, T-SQL, daily and weekly schedules) |
-| SqlAlias | `win_mssql_alias.present/absent` | Planned |
+| SqlAlias | `win_mssql_alias.present/absent` | [Initial implementation](instance-settings.md) |
 | SqlConfiguration | `win_mssql_configuration.managed` | Initial implementation |
 | SqlDatabase | `win_mssql_database.present/absent/managed` | Initial implementation |
-| SqlDatabaseDefaultLocation | `win_mssql_database_default_location.managed` | Planned |
-| SqlDatabaseMail | `win_mssql_database_mail.managed` | Planned |
+| SqlDatabaseDefaultLocation | `win_mssql_database_default_location.managed` | [Initial implementation](instance-settings.md) |
+| SqlDatabaseMail | `win_mssql_database_mail.managed/absent` | [Initial implementation](instance-settings.md) |
 | SqlDatabaseObjectPermission | `win_mssql_database_object_permission.managed` | [Initial implementation](permissions.md) |
 | SqlDatabasePermission | `win_mssql_database_permission.managed` | [Initial implementation](permissions.md) |
 | SqlDatabaseRole | `win_mssql_database_role.present/absent/member_present/member_absent` | Initial implementation |
@@ -44,7 +44,7 @@ declaring each row complete.
 | SqlServiceAccount | `win_mssql_service_account.managed` | Planned; requires SQL Configuration Manager/WMI semantics |
 | SqlSetup | Excluded: installs SQL Server Database Engine | Excluded by design |
 | Windows service status/control | `win_mssql_windows.service_status/service_control`, `win_mssql_service.running/stopped` | Initial implementation |
-| SqlTraceFlag | `win_mssql_trace_flag.*` | Planned |
+| SqlTraceFlag | `win_mssql_trace_flag.managed` | [Initial implementation](instance-settings.md) |
 | SqlWindowsFirewall | `win_mssql_firewall.*` | Planned |
 | Backup / Restore helpers | `win_mssql_backup.backup_database/restore_database/verify_backup/credential_*` | Initial implementation |
 | Native S3 connector | `win_mssql_backup.capabilities/create_s3_credential/backup_database/restore_database` | Initial capability-gated implementation |
