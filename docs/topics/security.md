@@ -25,11 +25,11 @@ win_mssql:
     MSSQLSERVER:
       authentication: sql
       username: salt_mssql
-      password: __SDB__vault:secret:sql/salt_mssql
+      password: sdb://vault/secret/sql/salt_mssql
   security:
     sql_logins:
       reporting_app:
-        password: __SDB__vault:secret:sql/reporting_app
+        password: sdb://vault/secret/sql/reporting_app
 ```
 
 The execution module never returns password values. SQL login creation reads
