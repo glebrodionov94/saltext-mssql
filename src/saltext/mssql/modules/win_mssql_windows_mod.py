@@ -22,17 +22,12 @@ def _instance(instance_name):
     raise ValueError(f"Local SQL Server instance {instance_name!r} was not discovered")
 
 def _protocol_path(instance_name, protocol):
-    import winreg
-    item = _instance(instance_name)
-    root = (
-        r"SOFTWARE\Microsoft\Microsoft SQL Server\"
-        + item["instance_id"]
-        + r"\MSSQLServer\SuperSocketNetLib\"
-    )
+    instance_id = _instance(instance_name)["instance_id"]
+    root = rf"SOFTWARE\Microsoft\Microsoft SQL Server\{instance_id}\MSSQLServer\SuperSocketNetLib"
     names = {"tcp": "Tcp", "named_pipes": "Np", "shared_memory": "Sm"}
     if protocol not in names:
         raise ValueError("protocol must be tcp, named_pipes, or shared_memory")
-    return root + names[protocol]
+    return root + "\\" + names[protocol]
 
 def protocol_info(instance_name="MSSQLSERVER"):
     """Read local SQL Server network protocol registry settings."""
