@@ -65,7 +65,7 @@ jobs:
             --data "loaders=[beacon, grain, module, returner, runner, state]" \
             --data "salt_version=3006" \
             --data "max_salt_version=3008" \
-            --data "python_requires=3.10" \
+            --data "python_requires=3.11" \
             --data "os_support=[Windows]" \
             --data "test_containers=false" \
             --data "typing=true" \
