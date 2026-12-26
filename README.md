@@ -1,106 +1,66 @@
-# Salt Extension for Microsoft SQL Server
+# saltext-mssql
 
-Windows-only Salt Extension for local Microsoft SQL Server management
+Windows-only Salt Extension for local Microsoft SQL Server management.
 
-## Security
+`saltext-mssql` manages an already-installed SQL Server Database Engine from
+the Salt Minion running on the same Windows host. The Salt Master orchestrates
+Minions and aggregates results; it never connects to SQL Server directly.
 
-If you discover a security vulnerability, please refer
-to [Salt's security guide][security].
+## Scope
 
-## User Documentation
+- Local SQL Server discovery, inventory, configuration, and diagnostics.
+- Databases, files, logins, users, roles, permissions, and endpoints.
+- Always On Availability Groups, replicas, listeners, and replication.
+- SQL Server Agent jobs, schedules, alerts, operators, and history.
+- Backup, restore, verification, and backup history.
+- SQL Server Reporting Services / Power BI Report Server configuration where supported.
+- Salt Execution Modules, States, Beacons, Grains, Runners, Returners, and orchestration.
 
-For setup and usage instructions, please refer to the
-module docstrings (for now, documentation is coming!).
+The complete porting contract is tracked in
+[the SqlServerDsc feature matrix](docs/topics/feature-matrix.md).
 
-## Contributing
+## Restrictions
 
-The saltext-mssql project welcomes contributions from anyone!
+- Does not install, upgrade, patch, repair, or uninstall SQL Server Database Engine.
+- Does not manage remote SQL Server instances.
+- Does not use PowerShell DSC or SqlServerDsc at runtime.
+- Does not use PowerShell Remoting.
+- Does not use third-party S3 clients, SDKs, command-line tools, or uploaders.
+- S3 backup/restore uses only the native SQL Server S3-compatible connector when supported by the installed version and edition.
 
-The [Salt Extensions guide][salt-extensions-guide] provides comprehensive instructions on all aspects
-of Salt extension development, including [writing tests][writing-tests], [running tests][running-tests],
-[writing documentation][writing-docs] and [rendering the docs][rendering-docs].
+## Requirements
 
-### Quickstart
+- Windows Minion on the same host as SQL Server.
+- Salt 3006–3008 and Python 3.11+.
+- Microsoft ODBC Driver 18 for SQL Server (preferred) or Driver 17.
+- SQL permissions appropriate to the operations being performed.
 
-To get started contributing, first clone this repository (or your fork):
+## Installation
 
-```bash
-# Clone the repo
-git clone --origin upstream git@github.com:glebrodionov94/saltext-mssql.git
-
-# Change to the repo dir
-cd saltext-mssql
+```powershell
+py -m pip install saltext.mssql
+salt-call --local win_mssql.discover
+salt-call --local win_mssql.inventory
 ```
 
-#### Automatic
-If you have installed [direnv][direnv], copying the included `.envrc.example` to `.envrc` and
-allowing it to run ensures a proper development environment is present and the virtual environment is active.
+See [installation](docs/topics/installation.md) and [architecture](docs/topics/architecture.md).
 
-Without `direnv`, you can still run the automation explicitly:
+## Example
 
-```bash
-make dev  # or python3 tools/initialize.py
-source .venv/bin/activate
+```yaml
+erp_database:
+  win_mssql_database.present:
+    - name: ERP
+    - instance_name: MSSQLSERVER
+    - recovery_model: FULL
+    - compatibility_level: 160
 ```
 
-#### Manual
-Please follow the [first steps][first-steps], skipping the repository initialization and first commit.
+States are designed to be idempotent and support Salt test mode. Destructive
+operations such as database deletion require explicit opt-in.
 
-### Pull request
+## Development
 
-Always make changes in a feature branch:
-
-```bash
-git switch -c my-feature-branch
-```
-
-Please ensure you include a [news fragment](https://salt-extensions.github.io/salt-extension-copier/topics/documenting/changelog.html#procedure)
-describing your changes. This is a requirement for all user-facing changes (bug fixes, new features),
-with the exception of documentation changes.
-
-To [submit a Pull Request][submitting-pr], you'll need a fork of this repository in
-your own GitHub account. If you followed the instructions above,
-set your fork as the `origin` remote now:
-
-```bash
-git remote add origin git@github.com:<your_fork>.git
-```
-
-Ensure you followed the [first steps][first-steps] and commit your changes, fixing any
-failing `pre-commit` hooks. Then push the feature branch to your fork and submit a PR.
-
-### Ways to contribute
-
-Contributions come in many forms, and they’re all valuable! Here are some ways you can help
-without writing code:
-
-* **Documentation**: Especially examples showing how to use this project
-  to solve specific problems.
-* **Triaging issues**: Help manage [issues][issues] and participate in [discussions][discussions].
-* **Reviewing [Pull Requests][PRs]**: We especially appreciate reviews using [Conventional Comments][comments].
-
-You can also contribute by:
-
-* Writing blog posts
-* Sharing your experiences using Salt + Microsoft SQL Server
-  on social media
-* Giving talks at conferences
-* Publishing videos
-* Engaging in IRC, Discord or email groups
-
-Any of these things are super valuable to our community, and we sincerely
-appreciate every contribution!
-
-[security]: https://github.com/saltstack/salt/blob/master/SECURITY.md
-[salt-extensions-guide]: https://salt-extensions.github.io/salt-extension-copier/
-[writing-tests]: https://salt-extensions.github.io/salt-extension-copier/topics/testing/writing.html
-[running-tests]: https://salt-extensions.github.io/salt-extension-copier/topics/testing/running.html
-[writing-docs]: https://salt-extensions.github.io/salt-extension-copier/topics/documenting/writing.html
-[rendering-docs]: https://salt-extensions.github.io/salt-extension-copier/topics/documenting/building.html
-[first-steps]: https://salt-extensions.github.io/salt-extension-copier/topics/creation.html#initialize-the-python-virtual-environment
-[submitting-pr]: https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/creating-a-pull-request-from-a-fork
-[direnv]: https://direnv.net
-[issues]: https://github.com/glebrodionov94/saltext-mssql/issues
-[PRs]: https://github.com/glebrodionov94/saltext-mssql/pulls
-[discussions]: https://github.com/glebrodionov94/saltext-mssql/discussions
-[comments]: https://conventionalcomments.org/
+This repository is generated and maintained with the official
+[salt-extension-copier](https://github.com/salt-extensions/salt-extension-copier)
+template. Keep `.copier-answers.yml` and use Copier for template updates.

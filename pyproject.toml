@@ -39,6 +39,7 @@ requires-python = ">= 3.11"
 dynamic = ["version"]
 dependencies = [
     "salt>=3006",
+    "pyodbc>=5.2,<6",
 ]
 
 [project.readme]
