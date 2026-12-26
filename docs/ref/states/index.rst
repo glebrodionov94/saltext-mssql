@@ -18,11 +18,15 @@ _____________
     win_mssql_backup_mod
     win_mssql_configuration_mod
     win_mssql_database_mod
+    win_mssql_database_object_permission_mod
+    win_mssql_database_permission_mod
     win_mssql_database_role_mod
     win_mssql_database_user_mod
+    win_mssql_endpoint_permission_mod
     win_mssql_login_mod
     win_mssql_maxdop_mod
     win_mssql_memory_mod
+    win_mssql_permission_mod
     win_mssql_protocol_mod
     win_mssql_protocol_tcpip_mod
     win_mssql_role_mod

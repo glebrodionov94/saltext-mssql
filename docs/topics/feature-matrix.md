@@ -23,15 +23,16 @@ declaring each row complete.
 | SqlDatabase | `win_mssql_database.present/absent/managed` | Initial implementation |
 | SqlDatabaseDefaultLocation | `win_mssql_database_default_location.managed` | Planned |
 | SqlDatabaseMail | `win_mssql_database_mail.managed` | Planned |
-| SqlDatabaseObjectPermission | `win_mssql_database_object_permission.*` | Planned |
-| SqlDatabasePermission | `win_mssql_database_permission.*` | Planned |
+| SqlDatabaseObjectPermission | `win_mssql_database_object_permission.managed` | [Initial implementation](permissions.md) |
+| SqlDatabasePermission | `win_mssql_database_permission.managed` | [Initial implementation](permissions.md) |
 | SqlDatabaseRole | `win_mssql_database_role.present/absent/member_present/member_absent` | Initial implementation |
 | SqlDatabaseUser | `win_mssql_database_user.present/absent`; `win_mssql_security.*` | Initial implementation |
 | SqlEndpoint | `win_mssql_endpoint.*` | Planned |
-| SqlEndpointPermission | `win_mssql_endpoint_permission.*` | Planned |
+| SqlEndpointPermission | `win_mssql_endpoint_permission.present/absent` | [Initial implementation](permissions.md) |
 | SqlLogin | `win_mssql_login.present/absent/enabled/disabled`; `win_mssql_security.*` | Initial implementation |
 | SqlMaxDop | `win_mssql_maxdop.managed` | Initial implementation |
 | SqlMemory | `win_mssql_memory.managed` | Initial implementation |
+| SqlPermission | `win_mssql_permission.managed` | [Initial implementation](permissions.md) |
 | SqlProtocol | `win_mssql_protocol.managed` | Initial implementation |
 | SqlProtocolTcpIp | `win_mssql_protocol_tcpip.managed` | Initial implementation |
 | SqlRS / SqlRSSetup | `win_mssql_reporting.*` | Planned |

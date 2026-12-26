@@ -13,6 +13,8 @@ _________
     _agent_state
     _connection
     _discovery
+    _permission_state
+    _permissions
     _platform
     _sql
     _types

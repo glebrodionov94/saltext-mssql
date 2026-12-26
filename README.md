@@ -61,6 +61,9 @@ erp_database:
     - compatibility_level: 160
 ```
 
+See [direct permissions](docs/topics/permissions.md) for server, database, schema, object
+and endpoint policies.
+
 See [SQL Agent notifications](docs/topics/agent.md) for operators, fail-safe duty and alerts.
 The [SQL Agent jobs guide](docs/topics/agent-jobs.md) shows a T-SQL step with a weekly schedule.
 

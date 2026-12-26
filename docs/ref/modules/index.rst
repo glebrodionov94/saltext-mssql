@@ -13,5 +13,6 @@ _________________
     win_mssql_backup_mod
     win_mssql_configuration_mod
     win_mssql_mod
+    win_mssql_permission_mod
     win_mssql_security_mod
     win_mssql_windows_mod

@@ -12,6 +12,7 @@ Windows-only Salt Extension for local Microsoft SQL Server management
   topics/architecture
   topics/feature-matrix
   topics/security
+  topics/permissions
   topics/configuration
   topics/agent
   topics/agent-jobs
