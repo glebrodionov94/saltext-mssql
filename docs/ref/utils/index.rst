@@ -27,3 +27,5 @@ _________
     _sql
     _startup
     _types
+    _windows_provider
+    _windows_settings

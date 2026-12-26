@@ -32,6 +32,7 @@ _____________
     win_mssql_database_user_mod
     win_mssql_endpoint_mod
     win_mssql_endpoint_permission_mod
+    win_mssql_firewall_mod
     win_mssql_login_mod
     win_mssql_maxdop_mod
     win_mssql_memory_mod
@@ -39,5 +40,7 @@ _____________
     win_mssql_protocol_mod
     win_mssql_protocol_tcpip_mod
     win_mssql_role_mod
+    win_mssql_secure_connection_mod
+    win_mssql_service_account_mod
     win_mssql_service_mod
     win_mssql_trace_flag_mod

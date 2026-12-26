@@ -40,12 +40,12 @@ declaring each row complete.
 | SqlRole | `win_mssql_role.present/absent/member_present/member_absent` | Initial implementation |
 | SqlScript | `win_mssql.execute` | Initial implementation |
 | SqlScriptQuery | `win_mssql.query` | Initial implementation |
-| SqlSecureConnection | `win_mssql_secure_connection.managed` | Planned |
-| SqlServiceAccount | `win_mssql_service_account.managed` | Planned; requires SQL Configuration Manager/WMI semantics |
+| SqlSecureConnection | `win_mssql_secure_connection.managed/absent` | [Initial implementation](windows-host.md) |
+| SqlServiceAccount | `win_mssql_service_account.managed` | [Initial implementation](windows-host.md) |
 | SqlSetup | Excluded: installs SQL Server Database Engine | Excluded by design |
 | Windows service status/control | `win_mssql_windows.service_status/service_control`, `win_mssql_service.running/stopped` | Initial implementation |
 | SqlTraceFlag | `win_mssql_trace_flag.managed` | [Initial implementation](instance-settings.md) |
-| SqlWindowsFirewall | `win_mssql_firewall.*` | Planned |
+| SqlWindowsFirewall | `win_mssql_firewall.present/absent` | [Initial implementation](windows-host.md) |
 | Backup / Restore helpers | `win_mssql_backup.backup_database/restore_database/verify_backup/credential_*` | Initial implementation |
 | Native S3 connector | `win_mssql_backup.capabilities/create_s3_credential/backup_database/restore_database` | Initial capability-gated implementation |
 
