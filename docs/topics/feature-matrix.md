@@ -14,10 +14,10 @@ declaring each row complete.
 | SqlAlwaysOnService | `win_mssql.always_on` | Planned |
 | SqlWaitForAG | `win_mssql.wait_for_ag` | Planned |
 | SqlAgentAlert | `win_mssql_agent_alert.present/absent` | Initial implementation (severity and message ID) |
-| SqlAgentFailsafe | `win_mssql_agent_failsafe.managed` | Planned |
+| SqlAgentFailsafe | `win_mssql_agent_failsafe.managed` | [Initial implementation](agent.md#fail-safe-operator) |
 | SqlAgentOperator | `win_mssql_agent_operator.present/absent` | Initial implementation |
 | [SQL Agent email subscriptions](agent.md) | `win_mssql_agent_notification.email_present/email_absent` | Initial implementation (extension) |
-| SQL Agent Jobs / Steps / Schedules | `win_mssql_agent_job.*`, `win_mssql_agent_schedule.*` | Planned |
+| SQL Agent Jobs / Steps / Schedules | `win_mssql_agent_job.*`, `win_mssql_agent_schedule.*` | [Initial implementation](agent-jobs.md) (local jobs, T-SQL, daily and weekly schedules) |
 | SqlAlias | `win_mssql_alias.present/absent` | Planned |
 | SqlConfiguration | `win_mssql_configuration.managed` | Initial implementation |
 | SqlDatabase | `win_mssql_database.present/absent/managed` | Initial implementation |

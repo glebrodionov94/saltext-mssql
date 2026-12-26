@@ -84,7 +84,43 @@ requires sysadmin for some operations, including updating alerts and updating
 or removing notifications. Stored procedures enforce their own permission and
 configuration checks at execution time. Read-only inspection requires no write grants.
 
-## Integration test
+## Fail-safe operator
+
+An instance has one fail-safe assignment. This example uses the operator
+created by `dba_recipient` in the SLS above. The operator must exist.
+
+```yaml
+agent_fallback:
+  win_mssql_agent_failsafe.managed:
+    - name: DBA
+    - notification_method: NotifyEmail
+    - require:
+      - win_mssql_agent_operator: dba_recipient
+```
+
+The [SqlAgentFailsafe](https://github.com/dsccommunity/SqlServerDsc/blob/e7eef6a22ee8ed56ef55cb9d316322c1e84d8c21/source/DSCResources/DSC_SqlAgentFailsafe/DSC_SqlAgentFailsafe.psm1)
+methods are `"None"` (0), `NotifyEmail` (1), `Pager` (2), `NetSend` (4) and
+`NotifyAll` (7). Omitting the method preserves the current mask or defaults to 0
+on first assignment. Select a delivery method explicitly and configure the
+corresponding operator addresses. Replacement requires `allow_replace: true`.
+To clear only the matching assignment, specify the exact operator name,
+`ensure: absent` and `allow_drop: true`. The operator itself remains in place.
+
+```powershell
+salt-call --local win_mssql_agent.failsafe_info
+salt-call --local win_mssql_agent.manage_failsafe DBA notification_method=NotifyEmail test=True
+```
+
+Fail-safe management requires sysadmin. It follows Microsoft's
+[SMO read](https://github.com/microsoft/sqlmanagementobjects/blob/main/src/Microsoft/SqlServer/Management/SqlEnum/xml/agent_alertsystem.xml)
+and [write](https://github.com/microsoft/sqlmanagementobjects/blob/main/src/Microsoft/SqlServer/Management/Smo/AlertSystemBase.cs)
+paths using the internal SQL Server procedures `xp_instance_regread` and
+`sp_MSsetalertinfo`. These interfaces can change between builds. The module
+checks for the setter before writing and reads back the name and mask.
+Registry writes cannot be rolled back in a SQL transaction. Inspect the
+assignment after any verification failure.
+
+## Integration tests
 
 Use an isolated Windows instance with trusted TLS, Windows authentication,
 Agent XPs enabled, and no conflicting alert for severity 17 or message 825.
@@ -96,6 +132,11 @@ the link, checks idempotence and cleans up the objects.
 $env:SALTEXT_MSSQL_AGENT_TEST_INSTANCE = 'DSCSQLTEST'
 python -m pytest -q tests/integration/states/test_win_mssql_agent.py
 ```
+
+The same command exercises a separate disabled [job and schedule](agent-jobs.md)
+lifecycle. The instance-wide fail-safe test additionally requires
+`$env:SALTEXT_MSSQL_TEST_FAILSAFE = '1'`. It skips instances that already
+have a fail-safe operator. Use an isolated test instance only.
 
 ## References
 

@@ -4,6 +4,9 @@
 def apply_agent_state(state_name, function, opts, ensure, allow_drop=False, **kwargs):
     """Use one plan for preview and apply, with explicit opt-in for removal."""
     ret = {"name": state_name, "result": False, "changes": {}, "comment": ""}
+    if ensure not in ("present", "absent"):
+        ret["comment"] = "ensure must be present or absent"
+        return ret
     if ensure == "absent" and allow_drop is not True:
         ret["comment"] = "Removing SQL Agent configuration requires allow_drop=True"
         return ret

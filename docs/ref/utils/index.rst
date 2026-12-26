@@ -9,6 +9,7 @@ _________
 .. autosummary::
     :toctree:
 
+    _agent_plans
     _agent_state
     _connection
     _discovery

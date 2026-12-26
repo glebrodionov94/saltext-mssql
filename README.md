@@ -61,7 +61,8 @@ erp_database:
     - compatibility_level: 160
 ```
 
-See [SQL Agent notifications](docs/topics/agent.md) for a complete operator, event alert and email subscription example.
+See [SQL Agent notifications](docs/topics/agent.md) for operators, fail-safe duty and alerts.
+The [SQL Agent jobs guide](docs/topics/agent-jobs.md) shows a T-SQL step with a weekly schedule.
 
 States are designed to be idempotent and support Salt test mode. Destructive
 operations such as database deletion require explicit opt-in.

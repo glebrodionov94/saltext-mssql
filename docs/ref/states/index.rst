@@ -10,8 +10,11 @@ _____________
     :toctree:
 
     win_mssql_agent_alert_mod
+    win_mssql_agent_failsafe_mod
+    win_mssql_agent_job_mod
     win_mssql_agent_notification_mod
     win_mssql_agent_operator_mod
+    win_mssql_agent_schedule_mod
     win_mssql_backup_mod
     win_mssql_configuration_mod
     win_mssql_database_mod
