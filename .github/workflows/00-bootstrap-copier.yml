@@ -37,6 +37,8 @@ jobs:
 
       - name: Generate project from official template
         shell: bash
+        env:
+          SKIP_INIT_MIGRATE: "1"
         run: |
           set -euo pipefail
 
