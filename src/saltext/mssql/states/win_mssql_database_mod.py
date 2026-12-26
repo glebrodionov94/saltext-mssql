@@ -1,7 +1,7 @@
 """Idempotent Salt states for local SQL Server databases."""
 from __future__ import annotations
 import re
-from saltext.mssql.utils._sql import quote_identifier
+from saltext.mssql.utils._sql import quote_identifier as _quote_identifier
 
 __virtualname__ = "win_mssql_database"
 
@@ -39,7 +39,7 @@ def present(name, instance_name="MSSQLSERVER", recovery_model=None,
         if not current.get("result"):
             ret.update(result=False, comment=current.get("error", "Unable to inspect database"))
             return ret
-        database_id = quote_identifier(name)
+        database_id = _quote_identifier(name)
         if not current.get("exists"):
             changes = {"created": name}
             if __opts__.get("test"):
@@ -51,6 +51,7 @@ def present(name, instance_name="MSSQLSERVER", recovery_model=None,
                 ret.update(result=False, comment=result.get("error", "Database creation failed"))
                 return ret
             ret["changes"] = changes
+            ret["comment"] = f"Created database {name!r}"
             current = __salt__["win_mssql.database_info"](name, instance_name=instance_name)
         db = current.get("database", {})
         statements, changes = [], {}
@@ -64,7 +65,7 @@ def present(name, instance_name="MSSQLSERVER", recovery_model=None,
             ret.update(result=False, comment="Collation cannot be changed in-place; use a migration plan.")
             return ret
         if owner and db.get("owner") != owner:
-            statements.append(f"ALTER AUTHORIZATION ON DATABASE::{database_id} TO {quote_identifier(owner)}")
+            statements.append(f"ALTER AUTHORIZATION ON DATABASE::{database_id} TO {_quote_identifier(owner)}")
             changes["owner"] = {"old": db.get("owner"), "new": owner}
         if not statements:
             if not ret["changes"]:
@@ -106,7 +107,7 @@ def absent(name, instance_name="MSSQLSERVER", allow_drop=False):
             ret.update(result=None, changes=changes, comment=f"Database {name!r} would be dropped")
             return ret
         result = __salt__["win_mssql.execute"](
-            f"DROP DATABASE {quote_identifier(name)}", instance_name=instance_name, confirm=True
+            f"DROP DATABASE {_quote_identifier(name)}", instance_name=instance_name, confirm=True
         )
         if not result.get("result"):
             ret.update(result=False, comment=result.get("error", "Database drop failed"))
