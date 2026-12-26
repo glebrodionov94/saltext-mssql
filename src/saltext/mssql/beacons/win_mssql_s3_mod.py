@@ -61,7 +61,9 @@ def beacon(config):
         key = f"win_mssql_s3:{instance}:{database or '*'}"
         previous = __context__.get(key)
         __context__[key] = status
-        if previous is None or previous == status or (status == "healthy" and not emit_recovery):
+        if previous == status or (previous is None and status == "healthy"):
+            return []
+        if status == "healthy" and not emit_recovery:
             return []
         return [{
             "tag": f"{instance}/{database or '*'}/s3-backup/{status}",
