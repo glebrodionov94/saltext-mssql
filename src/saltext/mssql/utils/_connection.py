@@ -16,7 +16,7 @@ def _local_server(instance_name: str) -> str:
     return "localhost\\" + name
 
 def connect(instance_name: str = "MSSQLSERVER", pillar: Mapping[str, Any] | None = None,
-            timeout: int = 5, database: str = "master"):
+            timeout: int = 5, database: str = "master", *, drivers=None):
     """Connect only to a SQL Server instance on this Minion."""
     require_windows()
     try:
@@ -29,8 +29,13 @@ def connect(instance_name: str = "MSSQLSERVER", pillar: Mapping[str, Any] | None
     cfg = instances.get(instance_name, {}) if isinstance(instances, Mapping) else {}
     if not isinstance(cfg, Mapping):
         cfg = {}
-    available = [str(x) for x in pyodbc.drivers()]
-    driver = cfg.get("driver") or next(
+    # Inventory already enumerated SQL Server drivers for this call. Preserve
+    # explicitly configured drivers whose names do not match that filter.
+    configured = cfg.get("driver")
+    available = drivers
+    if available is None or (configured and configured not in available):
+        available = [str(x) for x in pyodbc.drivers()]
+    driver = configured or next(
         (x for x in ("ODBC Driver 18 for SQL Server", "ODBC Driver 17 for SQL Server") if x in available),
         None,
     )

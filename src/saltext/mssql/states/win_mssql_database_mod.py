@@ -35,7 +35,7 @@ def present(name, instance_name="MSSQLSERVER", recovery_model=None,
                 raise ValueError("compatibility_level must be between 100 and 170")
         if collation is not None and not re.fullmatch(r"[A-Za-z0-9_]+", str(collation)):
             raise ValueError("collation contains unsupported characters")
-        current = __salt__["win_mssql.database_info"](name, instance_name=instance_name)
+        current = __salt__["win_mssql.database_info"](name, instance_name=instance_name, include_files=False)
         if not current.get("result"):
             ret.update(result=False, comment=current.get("error", "Unable to inspect database"))
             return ret
@@ -52,7 +52,7 @@ def present(name, instance_name="MSSQLSERVER", recovery_model=None,
                 return ret
             ret["changes"] = changes
             ret["comment"] = f"Created database {name!r}"
-            current = __salt__["win_mssql.database_info"](name, instance_name=instance_name)
+            current = __salt__["win_mssql.database_info"](name, instance_name=instance_name, include_files=False)
         db = current.get("database", {})
         statements, changes = [], {}
         if recovery_model and db.get("recovery_model", "").upper() != recovery_model:
@@ -92,7 +92,7 @@ def absent(name, instance_name="MSSQLSERVER", allow_drop=False):
     try:
         if name.casefold() in {"master", "model", "msdb", "tempdb"}:
             raise ValueError("System databases cannot be removed by this state")
-        current = __salt__["win_mssql.database_info"](name, instance_name=instance_name)
+        current = __salt__["win_mssql.database_info"](name, instance_name=instance_name, include_files=False)
         if not current.get("result"):
             ret.update(result=False, comment=current.get("error", "Unable to inspect database"))
             return ret

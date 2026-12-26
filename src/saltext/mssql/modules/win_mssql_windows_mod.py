@@ -22,7 +22,10 @@ def _instance(instance_name):
     raise ValueError(f"Local SQL Server instance {instance_name!r} was not discovered")
 
 def _protocol_path(instance_name, protocol):
-    instance_id = _instance(instance_name)["instance_id"]
+    return _protocol_registry_path(_instance(instance_name)["instance_id"], protocol)
+
+
+def _protocol_registry_path(instance_id, protocol):
     root = rf"SOFTWARE\Microsoft\Microsoft SQL Server\{instance_id}\MSSQLServer\SuperSocketNetLib"
     names = {"tcp": "Tcp", "named_pipes": "Np", "shared_memory": "Sm"}
     if protocol not in names:
@@ -36,8 +39,9 @@ def protocol_info(instance_name="MSSQLSERVER"):
     result = {}
     access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
     try:
-        for name, key_name in (("tcp", "Tcp"), ("named_pipes", "Np"), ("shared_memory", "Sm")):
-            path = _protocol_path(instance_name, name)
+        instance_id = _instance(instance_name)["instance_id"]
+        for name in ("tcp", "named_pipes", "shared_memory"):
+            path = _protocol_registry_path(instance_id, name)
             with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0, access) as key:
                 enabled, _ = winreg.QueryValueEx(key, "Enabled")
                 result[name] = {"enabled": bool(enabled)}

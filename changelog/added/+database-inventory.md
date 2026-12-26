@@ -1,0 +1,1 @@
+Fetch all visible database owners and files in one query with `win_mssql.database_list detailed=True`. Skip file reads with `win_mssql.database_info include_files=False` and control local instance inventory concurrency with `max_workers`.

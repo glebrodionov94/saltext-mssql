@@ -10,25 +10,29 @@ def quote_identifier(value: str) -> str:
     return "[" + value.replace("]", "]]") + "]"
 
 def json_safe(value: Any) -> Any:
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
     if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
         return value.isoformat()
     if isinstance(value, decimal.Decimal):
         return float(value)
     if isinstance(value, bytes):
         return value.hex()
-    if isinstance(value, (str, int, float, bool)) or value is None:
-        return value
     return str(value)
+
+
+def iter_rows(cursor, columns):
+    """Normalize rows incrementally without keeping a second, raw result set."""
+    for row in cursor:
+        yield {name: json_safe(value) for name, value in zip(columns, row)}
+
 
 def execute_query(connection, statement: str, parameters=()):
     cursor = connection.cursor()
     try:
         cursor.execute(statement, tuple(parameters))
         columns = [str(c[0]) for c in cursor.description] if cursor.description else []
-        rows = [
-            {name: json_safe(value) for name, value in zip(columns, row)}
-            for row in cursor.fetchall()
-        ] if cursor.description else []
+        rows = list(iter_rows(cursor, columns)) if columns else []
         return {"rows": rows, "columns": columns, "rowcount": int(cursor.rowcount)}
     finally:
         cursor.close()
