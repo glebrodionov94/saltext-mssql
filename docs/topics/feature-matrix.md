@@ -24,11 +24,11 @@ declaring each row complete.
 | SqlDatabaseMail | `win_mssql_database_mail.managed` | Planned |
 | SqlDatabaseObjectPermission | `win_mssql_database_object_permission.*` | Planned |
 | SqlDatabasePermission | `win_mssql_database_permission.*` | Planned |
-| SqlDatabaseRole | `win_mssql_database_role.*` | Planned |
-| SqlDatabaseUser | `win_mssql_database_user.*` | Planned |
+| SqlDatabaseRole | `win_mssql_database_role.member_present/member_absent` | Initial membership states |
+| SqlDatabaseUser | `win_mssql_security.database_users/database_user_info/create_database_user/drop_database_user` | Execution API partial |
 | SqlEndpoint | `win_mssql_endpoint.*` | Planned |
 | SqlEndpointPermission | `win_mssql_endpoint_permission.*` | Planned |
-| SqlLogin | `win_mssql_login.*` | Planned |
+| SqlLogin | `win_mssql_login.present/absent/enabled/disabled`; `win_mssql_security.*` | Initial implementation |
 | SqlMaxDop | `win_mssql_maxdop.managed` | Planned |
 | SqlMemory | `win_mssql_memory.managed` | Planned |
 | SqlProtocol | `win_mssql_protocol.managed` | Planned |
@@ -43,8 +43,8 @@ declaring each row complete.
 | SqlSetup | Excluded: installs SQL Server Database Engine | Excluded by design |
 | SqlTraceFlag | `win_mssql_trace_flag.*` | Planned |
 | SqlWindowsFirewall | `win_mssql_firewall.*` | Planned |
-| Backup / Restore helpers | `win_mssql.backup_*`, `win_mssql_backup.*` | Planned |
-| Native S3 connector | `win_mssql_backup.*` | Capability-gated; planned |
+| Backup / Restore helpers | `win_mssql_backup.backup_database/restore_database/verify_backup/credential_*` | Initial implementation |
+| Native S3 connector | `win_mssql_backup.capabilities/create_s3_credential/backup_database/restore_database` | Initial capability-gated implementation |
 
 ## Completion rule
 
@@ -52,3 +52,15 @@ A row is complete only when execution/state APIs, version and edition
 capability checks, permission requirements, documentation, unit tests, and
 integration tests are present. A placeholder, TODO, or untested wrapper does
 not count as implementation.
+
+
+## Implemented beacons
+
+| Beacon | Current coverage |
+|---|---|
+| `win_mssql_connection` | Local connectivity transitions |
+| `win_mssql_backup` | Full and log backup age transitions |
+| `win_mssql_s3` | S3 backup recency from SQL Server `msdb` history only; no S3 API calls |
+| `win_mssql_agent` | SQL Agent job failure transitions |
+
+Other beacon families remain part of the 1.0.0 scope.
