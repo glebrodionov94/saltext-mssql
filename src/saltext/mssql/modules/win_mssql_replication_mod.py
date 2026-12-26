@@ -1,0 +1,115 @@
+"""Local SQL Server replication Distributor, distribution database and Publisher."""
+
+from contextlib import closing
+
+from saltext.mssql.utils import _replication as _rep
+from saltext.mssql.utils._connection import connect
+from saltext.mssql.utils._platform import is_windows
+
+__virtualname__ = "win_mssql_replication"
+
+
+def __virtual__():
+    if not is_windows():
+        return False, "Replication requires a local Windows Minion"
+    return __virtualname__
+
+
+def info(instance_name="MSSQLSERVER", database="distribution"):
+    """
+    Return credential-free metadata for the local Distributor.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_replication.info
+    """
+    try:
+        _rep.validate(database, None, "absent", True)
+        with closing(connect(instance_name, __pillar__, 15, "master")) as conn:
+            return {"result": True, **_rep.snapshot(conn, _rep.check(conn), database)}
+    except Exception as exc:
+        return {"result": False, "error": str(exc)}
+
+
+def _secret(profile):
+    try:
+        value = __pillar__["win_mssql"]["security"]["replication"][profile]["password"]
+        if value.startswith("sdb://"):
+            value = __salt__["sdb.get"](value)
+        if (not value or value.startswith("sdb://") or "\0" in value
+                or len(value.encode("utf-16-le")) > 256):
+            raise ValueError
+        return value
+    except Exception:
+        raise ValueError("Check the protected replication password profile") from None
+
+
+def _execute(conn, action, arguments, password):
+    params = dict(arguments)
+    if action == "adddistributor" and password is not None:
+        params["password"] = password
+    # Procedure and argument names come from a fixed planner, values are ODBC parameters.
+    bindings = ", ".join(f"@{key} = ?" for key in params)
+    try:
+        with closing(conn.cursor()) as cursor:
+            cursor.execute(
+                f"DECLARE @rc int; EXEC @rc = sys.sp_{action} {bindings}; "
+                "IF @rc <> 0 THROW 50000, 'Replication procedure failed', 1;",
+                tuple(params.values()),
+            )
+            while cursor.nextset():
+                pass
+    except Exception:
+        raise RuntimeError(f"sp_{action} failed. Inspect local replication metadata before retrying") from None
+
+
+def manage(
+    instance_name="MSSQLSERVER", database="distribution", working_directory=None,
+    admin_link_profile=None, ensure="present", allow_drop=False, confirm=False, test=False,
+):
+    """
+    Reconcile a dedicated local Distributor. Removal drops the distribution database.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_replication.manage working_directory=C:/ReplData test=True
+    """
+    completed = []
+    try:
+        if type(test) is not bool or not (test or confirm is True):
+            raise ValueError("Use test=True or confirm=True")
+        path = _rep.validate(database, working_directory, ensure, allow_drop)
+        with closing(connect(instance_name, __pillar__, 15, "master")) as conn:
+            server = _rep.check(conn)
+            current = _rep.snapshot(conn, server, database)
+            steps = _rep.plan(current, database, path, ensure)
+            if not steps:
+                return {"result": True, "changes": {}, "comment": "Local distribution already matches"}
+            password = None
+            if steps[0][0] == "adddistributor" and admin_link_profile is not None:
+                password = _secret(admin_link_profile)
+            changes = {"procedures": ["sp_" + action for action, _ in steps]}
+            if path:
+                changes["working_directory"] = path
+            changes["distribution_database"] = database
+            if test:
+                return {"result": None, "changes": changes, "comment": "Would change local distribution"}
+            for index, (action, params) in enumerate(steps):
+                # Replication procedures commit independently. Never replay a completed procedure.
+                before = _rep.snapshot(conn, server, database)
+                if _rep.plan(before, database, path, ensure) != steps[index:] or before != current:
+                    raise RuntimeError("Distribution configuration changed during planning")
+                _execute(conn, action, params, password)
+                password = None
+                completed.append("sp_" + action)
+                current = _rep.snapshot(conn, server, database)
+                if _rep.plan(current, database, path, ensure) != steps[index + 1:]:
+                    raise RuntimeError("Unexpected distribution state after " + completed[-1])
+            return {"result": True, "changes": changes, "comment": "Verified local distribution"}
+    except Exception as exc:
+        return {"result": False, "changes": {"completed": completed} if completed else {},
+                "error": str(exc)}

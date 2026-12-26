@@ -1,0 +1,150 @@
+# Direct SQL Server permissions
+
+These states manage one principal and one securable per call. They inspect
+explicit rows in `sys.server_permissions` or `sys.database_permissions`.
+A login can still have effective access through a role, ownership or another
+scope after a direct grant is revoked. None of these states adds a role member,
+creates a user or starts an endpoint.
+
+## Examples
+
+The following SLS assumes the principals and targets already exist. Set
+`instance_name` in each state when using a named local instance.
+
+```yaml
+monitor_sql:
+  win_mssql_permission.managed:
+    - name: MonitoringRole
+    - permissions:
+        grant: [ViewServerState]
+
+reporting_database:
+  win_mssql_database_permission.managed:
+    - name: Reports
+    - database: ERP
+    - permissions:
+        grant: [CONNECT]
+        deny: [CREATE TABLE]
+
+reporting_schema:
+  win_mssql_database_object_permission.managed:
+    - name: Reports
+    - database: ERP
+    - schema_name: reporting
+    - object_type: Schema
+    - permissions:
+        grant: [SELECT]
+
+reporting_procedure:
+  win_mssql_database_object_permission.managed:
+    - name: Reports
+    - database: ERP
+    - schema_name: reporting
+    - object_type: StoredProcedure
+    - object_name: RefreshSummary
+    - permissions:
+        grant: [EXECUTE]
+
+mirror_connect:
+  win_mssql_endpoint_permission.present:
+    - name: Hadr_endpoint
+    - principal: 'CONTOSO\sql_service'
+```
+
+Save as `sql_permissions.sls` and review the plan before applying.
+
+```powershell
+salt-call --local state.apply sql_permissions test=True
+salt-call --local state.apply sql_permissions
+salt-call --local state.apply sql_permissions
+salt-call --local win_mssql_permission.info Reports database database=ERP
+salt-call --local win_mssql_permission.info Reports object database=ERP schema_name=reporting object_name=RefreshSummary
+```
+
+The execution function `win_mssql_permission.manage` takes the same arguments
+as `info` plus the policy below. Supply `test=True` to preview or `confirm=True`
+to apply. Scope is one of `server`, `database`, `schema`, `object` or `endpoint`.
+Use separate unquoted names for each identifier, including names with dots.
+For the object state use `Schema` without `object_name`, or specify `Table`,
+`View` or `StoredProcedure` and an object name. The type must match the catalog.
+
+## Policy and removal
+
+| SqlServerDsc concept | Salt behavior |
+|---|---|
+| PermissionToInclude | By default, only entries in `permissions` change. Use `grant`, `deny` and `grant_with_grant` lists. |
+| PermissionToExclude | `exclude` removes only a matching direct state. Excluding a grant leaves a deny in place. |
+| Permission | `exact: true` requires all three lists and `allow_revoke: true`. Any omitted direct permission at this scope is revoked. |
+| Force | `allow_cascade: true` permits changing an existing grant with delegation. SQL Server can revoke downstream grants and denies held by other principals. |
+
+Names can use SQL spelling (`VIEW SERVER STATE`) or the equivalent compact
+spelling (`ViewServerState`). Permission keywords are resolved against
+`sys.fn_builtin_permissions` on the target engine. Unknown or conflicting
+entries fail before any change. An empty policy without exact mode is invalid.
+
+The example below removes a direct UPDATE grant while preserving an existing
+DENY or GRANT WITH GRANT OPTION for UPDATE. Run this as a separate SLS.
+
+```yaml
+remove_reporting_update:
+  win_mssql_database_permission.managed:
+    - name: Reports
+    - database: ERP
+    - exclude:
+        grant: [UPDATE]
+    - allow_revoke: true
+```
+
+Use `permissions: {revoke: [UPDATE]}` with `allow_revoke: true` to remove any
+direct state for UPDATE, including a deny. Removing a deny can restore access.
+Changing a delegated grant to an ordinary grant revokes the grant option only.
+Cascade is disabled by default. A preview shows direct changes only and does
+not enumerate downstream principals.
+
+For an endpoint, `name` is the endpoint and `principal` is a login or server role.
+The endpoint state manages CONNECT only. `present` preserves an existing grant
+with delegation. `absent` requires `allow_revoke: true` to remove a grant and
+leaves a direct deny intact.
+
+## Checks and boundaries
+
+- Use local Windows SQL Server 2012 or later. The module checks the engine and
+  resolves the target and principal before making a change.
+- The Minion needs permission to inspect security metadata. The module checks
+  VIEW ANY DEFINITION for server scopes or VIEW DEFINITION on the database.
+  On SQL Server 2022 and later it checks VIEW ANY SECURITY DEFINITION or
+  VIEW SECURITY DEFINITION respectively.
+- Write preflight accepts CONTROL on the target, CONTROL SERVER at server scope,
+  or ALTER ANY ENDPOINT for endpoints. For additive grants it also recognizes a
+  direct grant option held by the executing principal on the same target.
+  Other delegated authorization paths may fail preflight. SQL Server enforces
+  the final authorization decision.
+- Column permissions are outside the managed set. If an affected permission
+  has a column exception, the state refuses that change. Multiple grantors
+  for a single direct permission also stop the operation.
+- Each changing state verifies the principal, target, direct permission set
+  and column exceptions before committing its transaction. A failure rolls back
+  that state. Earlier successful states are separate transactions.
+
+## Integration tests
+
+Use an isolated Windows test instance with trusted TLS and integrated authentication.
+The database test creates a temporary user without a login, a schema and three
+objects in an existing user database. The optional server and endpoint tests use
+new server roles with no members. Only use an existing test endpoint. The tests
+remove their fixtures during cleanup.
+
+```powershell
+$env:SALTEXT_MSSQL_PERMISSION_TEST_INSTANCE = 'DSCSQLTEST'
+$env:SALTEXT_MSSQL_PERMISSION_TEST_DATABASE = 'SaltTest'
+# Optional server and endpoint cases
+$env:SALTEXT_MSSQL_TEST_SERVER_PERMISSIONS = '1'
+$env:SALTEXT_MSSQL_PERMISSION_TEST_ENDPOINT = 'TestMirror'
+python -m pytest -q tests/integration/states/test_win_mssql_permission.py
+```
+
+## References
+
+- SqlServerDsc [SqlPermission](https://github.com/dsccommunity/SqlServerDsc/blob/e7eef6a22ee8ed56ef55cb9d316322c1e84d8c21/source/Classes/020.SqlPermission.ps1) and [SqlDatabasePermission](https://github.com/dsccommunity/SqlServerDsc/blob/e7eef6a22ee8ed56ef55cb9d316322c1e84d8c21/source/Classes/020.SqlDatabasePermission.ps1)
+- SqlServerDsc [SqlDatabaseObjectPermission](https://github.com/dsccommunity/SqlServerDsc/tree/e7eef6a22ee8ed56ef55cb9d316322c1e84d8c21/source/DSCResources/DSC_SqlDatabaseObjectPermission) and [SqlEndpointPermission](https://github.com/dsccommunity/SqlServerDsc/tree/e7eef6a22ee8ed56ef55cb9d316322c1e84d8c21/source/DSCResources/DSC_SqlEndpointPermission)
+- Microsoft Learn [built-in permissions](https://learn.microsoft.com/en-us/sql/relational-databases/system-functions/sys-fn-builtin-permissions-transact-sql), [database permissions](https://learn.microsoft.com/en-us/sql/relational-databases/system-catalog-views/sys-database-permissions-transact-sql), [server permissions](https://learn.microsoft.com/en-us/sql/relational-databases/system-catalog-views/sys-server-permissions-transact-sql) and [REVOKE](https://learn.microsoft.com/en-us/sql/t-sql/statements/revoke-transact-sql)

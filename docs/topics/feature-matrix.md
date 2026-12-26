@@ -1,0 +1,70 @@
+# SqlServerDsc Porting Matrix
+
+This matrix is the traceability contract for the complete 1.0.0 scope. It maps
+upstream SqlServerDsc resource families to the intended `win_mssql` API.
+Inspect upstream implementation code, schemas, examples, and tests before
+declaring each row complete.
+
+| Upstream resource family | Planned Salt API | Status |
+|---|---|---|
+| SqlAG | `win_mssql_ag.present/absent/joined`, `win_mssql.ag_status` | [Initial implementation](always-on.md) |
+| SqlAGDatabase | `win_mssql_ag_database.present/absent/joined` | [Initial implementation](always-on.md) |
+| SqlAGListener | `win_mssql_ag_listener.present/absent` | [Initial implementation](always-on.md) |
+| SqlAGReplica | `win_mssql_ag_replica.present/absent` | [Initial implementation](always-on.md) |
+| SqlAlwaysOnService | `win_mssql_always_on.managed`, `win_mssql.always_on` | [Initial implementation](always-on.md) |
+| SqlWaitForAG | `win_mssql_ag.ready`, `win_mssql.wait_for_ag` | [Initial implementation](always-on.md) |
+| SqlAgentAlert | `win_mssql_agent_alert.present/absent` | Initial implementation (severity and message ID) |
+| SqlAgentFailsafe | `win_mssql_agent_failsafe.managed` | [Initial implementation](agent.md#fail-safe-operator) |
+| SqlAgentOperator | `win_mssql_agent_operator.present/absent` | Initial implementation |
+| [SQL Agent email subscriptions](agent.md) | `win_mssql_agent_notification.email_present/email_absent` | Initial implementation (extension) |
+| SQL Agent Jobs / Steps / Schedules | `win_mssql_agent_job.*`, `win_mssql_agent_schedule.*` | [Initial implementation](agent-jobs.md) (local jobs, T-SQL, daily and weekly schedules) |
+| SqlAlias | `win_mssql_alias.present/absent` | [Initial implementation](instance-settings.md) |
+| SqlConfiguration | `win_mssql_configuration.managed` | Initial implementation |
+| SqlDatabase | `win_mssql_database.present/absent/managed` | Initial implementation |
+| SqlDatabaseDefaultLocation | `win_mssql_database_default_location.managed` | [Initial implementation](instance-settings.md) |
+| SqlDatabaseMail | `win_mssql_database_mail.managed/absent` | [Initial implementation](instance-settings.md) |
+| SqlDatabaseObjectPermission | `win_mssql_database_object_permission.managed` | [Initial implementation](permissions.md) |
+| SqlDatabasePermission | `win_mssql_database_permission.managed` | [Initial implementation](permissions.md) |
+| SqlDatabaseRole | `win_mssql_database_role.present/absent/member_present/member_absent` | Initial implementation |
+| SqlDatabaseUser | `win_mssql_database_user.present/absent`; `win_mssql_security.*` | Initial implementation |
+| SqlEndpoint | `win_mssql_endpoint.present/absent` | [Initial implementation](always-on.md) |
+| SqlEndpointPermission | `win_mssql_endpoint_permission.present/absent` | [Initial implementation](permissions.md) |
+| SqlLogin | `win_mssql_login.present/absent/enabled/disabled`; `win_mssql_security.*` | Initial implementation |
+| SqlMaxDop | `win_mssql_maxdop.managed` | Initial implementation |
+| SqlMemory | `win_mssql_memory.managed` | Initial implementation |
+| SqlPermission | `win_mssql_permission.managed` | [Initial implementation](permissions.md) |
+| SqlProtocol | `win_mssql_protocol.managed` | Initial implementation |
+| SqlProtocolTcpIp | `win_mssql_protocol_tcpip.managed` | Initial implementation |
+| SqlRS | `win_mssql_reporting.managed/catalog_present` | [Initial implementation](distribution-reporting.md) (native web settings and fresh local catalog) |
+| SqlRSSetup | `win_mssql_reporting.installed` | [Initial implementation](distribution-reporting.md) (standalone Developer and Evaluation installation) |
+| SqlReplication | `win_mssql_replication.present/absent` | [Initial implementation](distribution-reporting.md) (dedicated local distribution) |
+| SqlRole | `win_mssql_role.present/absent/member_present/member_absent` | Initial implementation |
+| SqlScript | `win_mssql.execute` | Initial implementation |
+| SqlScriptQuery | `win_mssql.query` | Initial implementation |
+| SqlSecureConnection | `win_mssql_secure_connection.managed/absent` | [Initial implementation](windows-host.md) |
+| SqlServiceAccount | `win_mssql_service_account.managed` | [Initial implementation](windows-host.md) |
+| SqlSetup | Excluded: installs SQL Server Database Engine | Excluded by design |
+| Windows service status/control | `win_mssql_windows.service_status/service_control`, `win_mssql_service.running/stopped` | Initial implementation |
+| SqlTraceFlag | `win_mssql_trace_flag.managed` | [Initial implementation](instance-settings.md) |
+| SqlWindowsFirewall | `win_mssql_firewall.present/absent` | [Initial implementation](windows-host.md) |
+| Backup / Restore helpers | `win_mssql_backup.backup_database/restore_database/verify_backup/credential_*` | Initial implementation |
+| Native S3 connector | `win_mssql_backup.capabilities/create_s3_credential/backup_database/restore_database` | Initial capability-gated implementation |
+
+## Completion rule
+
+A row is complete only when execution/state APIs, version and edition
+capability checks, permission requirements, documentation, unit tests, and
+integration tests are present. A placeholder, TODO, or untested wrapper does
+not count as implementation.
+
+
+## Implemented beacons
+
+| Beacon | Current coverage |
+|---|---|
+| `win_mssql_connection` | Local connectivity transitions |
+| `win_mssql_backup` | Full and log backup age transitions |
+| `win_mssql_s3` | S3 backup recency from SQL Server `msdb` history only; no S3 API calls |
+| `win_mssql_agent` | SQL Agent job failure transitions |
+
+Other beacon families remain part of the 1.0.0 scope.

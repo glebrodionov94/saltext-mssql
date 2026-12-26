@@ -1,0 +1,251 @@
+"""Reporting state, installer, catalog and provider contracts."""
+
+import json
+import os
+import unittest
+from unittest.mock import patch
+
+from saltext.mssql.modules import win_mssql_reporting_mod as api
+from saltext.mssql.states import win_mssql_reporting_mod as state
+from saltext.mssql.utils import _reporting as rs
+from saltext.mssql.utils import _reporting_provider as provider
+
+_MEDIA = r"D:\Setup\SQLServerReportingServices.exe"
+_HASH = "af" * 32
+_SETUP = dict(media_path=_MEDIA, sha256=_HASH, edition="Developer", accept_license=True)
+_ABSENT = dict(installed=False, admin=True)
+_INSTALLED = dict(installed=True, admin=True, version="16.0.1")
+_URL = "https://reports.example.org:443"
+_ID = r"NT SERVICE\SQLServerReportingServices"
+_GENERATED = dict(creation="CREATE DATABASE [ReportServer]\r\nGO\r\n SELECT 1\nGO\n", rights="SELECT 2")
+_BOUND = dict(database="ReportServer", database_server="SQL01")
+
+
+def read(**kwargs):
+    current = dict(logon_type=2, report_server_ports=[443], reports_ports=[443],
+                   database="", database_server="", initialized=False, identity=_ID,
+                   report_server_directory="", reports_directory="", report_server_urls=[],
+                   reports_urls=[], use_ssl=False)
+    current.update(kwargs)
+    return {"state": current, "admin": True, "revision": "snapshot"}
+
+
+class ReportingTests(unittest.TestCase):
+    def setUp(self):
+        self.opts = {"test": False}
+        self.enterContext(patch.object(api, "__pillar__", {}, create=True))
+        self.enterContext(patch.object(state, "__opts__", self.opts, create=True))
+        mapping = {f"win_mssql_reporting.{n}": getattr(api, n)
+                   for n in ("manage", "install", "create_catalog")}
+        self.enterContext(patch.object(state, "__salt__", mapping, create=True))
+        self.run = self.enterContext(patch.object(provider, "run"))
+        self.isfile = self.enterContext(patch.object(rs.os.path, "isfile", return_value=True))
+        self.enterContext(patch.dict(os.environ, {"COMPUTERNAME": "SQL01"}))
+        self.connect = self.enterContext(patch.object(api, "connect"))
+        self.cursor = self.connect.return_value.cursor.return_value
+        self.cursor.nextset.return_value = False
+        self.query = self.enterContext(patch.object(rs, "execute_query"))
+        self.empty = dict(major=16, engine=3, clustered=0, instance_name="MSSQLSERVER",
+                          machine="SQL01", is_admin=1, catalog_id=None, temp_id=None)
+        self.full = dict(self.empty, catalog_id=8, temp_id=9)
+        self.query.return_value = {"rows": [self.empty]}
+
+    def test_virtual(self):
+        with patch.object(api, "is_windows", return_value=False):
+            self.assertFalse(api.__virtual__()[0])
+        self.assertEqual(state.__virtual__(), state.__virtualname__)
+
+    def test_guards(self):
+        for result in (api.install("SSRS", **_SETUP), api.manage("SSRS", confirm=1),
+                       api.create_catalog("SSRS", test="False"), api.info("bad"),
+                       state.catalog_present("SSRS", database="db;GO"),
+                       state.catalog_present("SSRS", instance_name=r"Other\ERP")):
+            self.assertFalse(result["result"])
+        self.run.assert_not_called()
+        self.connect.assert_not_called()
+
+    def test_info(self):
+        self.run.side_effect = [_INSTALLED, read(**_BOUND)]
+        result = api.info("ssrs", configuration=True)
+        self.assertEqual(result["configuration"]["database"], "ReportServer")
+        self.assertNotIn("revision", str(result))
+
+    def test_installer_preview_validates_media(self):
+        self.opts["test"] = True
+        self.run.side_effect = [_ABSENT, {"validated": True}]
+        result = state.installed("SSRS", **_SETUP)
+        self.assertIsNone(result["result"], result)
+        self.assertEqual(self.run.call_args.args, ("SSRS", "media"))
+        self.assertEqual(self.run.call_args.kwargs["edition"], "Dev")
+        self.assertEqual(self.run.call_args.kwargs["digest"], _HASH)
+
+    def test_install_and_repeat(self):
+        self.run.side_effect = [_ABSENT, {"exit_code": 0}, _INSTALLED, _INSTALLED]
+        result = state.installed("SSRS", **_SETUP)
+        self.assertTrue(result["result"], result)
+        self.assertEqual(self.run.call_args_list[1].args, ("SSRS", "install"))
+        self.isfile.return_value = False
+        self.assertEqual(state.installed("SSRS", **_SETUP)["changes"], {})
+        self.isfile.assert_called_once()
+
+    def test_pbirs_reboot_required(self):
+        self.run.side_effect = [_ABSENT, {"exit_code": 3010}, _INSTALLED]
+        result = state.installed("PBIRS", r"C:\PowerBIReportServer.exe", _HASH, "Evaluation", True)
+        self.assertTrue(result["restart_required"], result)
+        self.assertEqual(self.run.call_args_list[1].kwargs["edition"], "Eval")
+
+    def test_media_rejections(self):
+        self.run.return_value = _ABSENT
+        for changes in (dict(accept_license=1), dict(media_path=r"\\files\SQLServerReportingServices.exe"),
+                        dict(media_path=r"C:\setup.exe"), dict(sha256="invalid"), dict(edition="Paid"),
+                        dict(media_path=r"C:\..\SQLServerReportingServices.exe")):
+            result = state.installed("SSRS", **{**_SETUP, **changes})
+            self.assertFalse(result["result"], result)
+        self.assertTrue(all(call.args[1] == "inventory" for call in self.run.call_args_list))
+
+    def test_install_failure_not_retried(self):
+        self.run.side_effect = [_ABSENT, {"exit_code": 1603}]
+        self.assertIn("1603", state.installed("SSRS", **_SETUP)["comment"])
+        self.assertEqual(self.run.call_count, 2)
+
+    def test_setup_detects_incomplete_registration(self):
+        self.run.side_effect = [_ABSENT, {"exit_code": 0}, _ABSENT]
+        result = state.installed("SSRS", **_SETUP)
+        self.assertFalse(result["result"])
+        self.assertEqual(result["changes"]["completed"], ["setup"])
+
+    def test_directory_url_and_ssl_order(self):
+        options = dict(report_server_directory="ReportServer", reports_directory="Reports",
+                       report_server_urls=[_URL], reports_urls=[_URL], use_ssl=True)
+        values = [read()]
+        changes = {}
+        for key, value in options.items():
+            changes[key] = value
+            values.extend([{"written": True}, read(**changes)])
+        self.run.side_effect = values + [read(**options)]
+        result = state.managed("SSRS", **options)
+        self.assertTrue(result["result"], result)
+        self.assertTrue(result["restart_required"])
+        methods = [op["method"] for op in result["changes"]["operations"]]
+        self.assertEqual(methods, ["SetVirtualDirectory", "SetVirtualDirectory", "ReserveURL",
+                                   "ReserveURL", "SetSecureConnectionLevel"])
+        repeat = state.managed("SSRS", **options)
+        self.assertTrue(repeat["result"], repeat)
+        self.assertEqual(repeat["changes"], {})
+
+    def test_additive_reservations(self):
+        self.run.return_value = read(reports_directory="Reports", reports_urls=[_URL, "http://+:80"])
+        result = state.managed("SSRS", reports_urls=[_URL.upper() + "/"])
+        self.assertTrue(result["result"], result)
+        self.assertEqual(result["changes"], {})
+        self.run.assert_called_once()
+
+    def test_refuse_reserved_rename(self):
+        self.run.return_value = read(reports_directory="Reports", reports_urls=[_URL])
+        result = state.managed("SSRS", reports_directory="New")
+        self.assertFalse(result["result"])
+        self.run.assert_called_once()
+
+    def test_wildcard_requires_opt_in(self):
+        self.opts["test"] = True
+        self.run.return_value = read(reports_directory="Reports")
+        self.assertFalse(state.managed("SSRS", reports_urls=["http://+:80"])["result"])
+        result = state.managed("SSRS", reports_urls=["http://+:80"], allow_wildcard=True)
+        self.assertIsNone(result["result"], result)
+        self.assertTrue(all(c.args[1] == "read" for c in self.run.call_args_list))
+
+    def test_reject_unsafe_urls_and_settings(self):
+        self.run.return_value = read(reports_directory="Reports")
+        for value in ("file://host:80", "http://host", "http://x:80/path", "http://u:p@x:80",
+                      "http://h:70000", "http://host:80?key=1", "http://+:80", "https://h:3\n"):
+            self.assertFalse(state.managed("SSRS", reports_urls=[value])["result"])
+        for options in (dict(reports_directory="../bad"), dict(use_ssl=False), dict(use_ssl=1),
+                        dict(use_ssl=True), dict(report_server_directory="reports"), dict(reports_urls=[])):
+            self.assertFalse(state.managed("SSRS", **options)["result"])
+        self.assertTrue(all(c.args[1] == "read" for c in self.run.call_args_list))
+
+    def test_https_requires_matching_bindings(self):
+        self.run.return_value = read(report_server_urls=[_URL], reports_urls=[_URL], reports_ports=[444])
+        result = state.managed("SSRS", use_ssl=True)
+        self.assertIn("certificate bindings", result["comment"])
+        self.run.assert_called_once()
+
+    def test_existing_catalog_must_use_service_identity(self):
+        self.run.return_value = read(**_BOUND, logon_type=1)
+        self.query.return_value = {"rows": [self.full]}
+        self.assertFalse(state.catalog_present("SSRS")["result"])
+        self.cursor.execute.assert_not_called()
+
+    def test_failed_wmi_write_stops_without_replay(self):
+        self.run.side_effect = [read(), {"written": True}, read(reports_directory="Reports"),
+                                RuntimeError("concurrent change")]
+        result = state.managed("SSRS", reports_directory="Reports", reports_urls=[_URL])
+        self.assertFalse(result["result"])
+        self.assertEqual(len(result["changes"]["completed"]), 1)
+        self.assertEqual(self.run.call_count, 4)
+
+    def test_catalog_preview(self):
+        self.opts["test"] = True
+        self.run.side_effect = [read(), _GENERATED]
+        result = state.catalog_present("SSRS")
+        self.assertIsNone(result["result"], result)
+        self.assertNotIn("CREATE DATABASE", str(result))
+        self.assertEqual(self.run.call_args.args, ("SSRS", "scripts"))
+        self.cursor.execute.assert_not_called()
+
+    def test_catalog_creation_binding_and_repeat(self):
+        self.run.side_effect = [read(), _GENERATED, {"written": True}, read(**_BOUND), read(**_BOUND)]
+        self.query.side_effect = [{"rows": [data]} for data in (self.empty, self.empty, self.full, self.full)]
+        result = state.catalog_present("SSRS")
+        self.assertTrue(result["result"], result)
+        self.assertEqual(self.cursor.execute.call_count, 3)
+        self.assertEqual(self.run.call_args_list[2].args, ("SSRS", "bind"))
+        self.assertEqual(self.run.call_args_list[2].kwargs["server"], "SQL01")
+        repeat = state.catalog_present("SSRS")
+        self.assertTrue(repeat["result"], repeat)
+        self.assertEqual(repeat["changes"], {})
+        self.assertEqual(self.cursor.execute.call_count, 3)
+
+    def test_catalog_protect_existing_and_mismatched_target(self):
+        self.run.return_value = read()
+        for value in (dict(catalog_id=9), dict(temp_id=7), dict(is_admin=0), dict(machine="OTHER"),
+                      dict(engine=4), dict(clustered=1), dict(instance_name="another")):
+            self.query.return_value = {"rows": [dict(self.empty, **value)]}
+            self.assertFalse(state.catalog_present("SSRS")["result"])
+        self.run.return_value = read(database="Another", database_server="SQL01")
+        self.query.return_value = {"rows": [self.full]}
+        self.assertFalse(state.catalog_present("SSRS")["result"])
+        self.cursor.execute.assert_not_called()
+
+    def test_catalog_race(self):
+        self.run.side_effect = [read(), _GENERATED]
+        self.query.side_effect = [{"rows": [self.empty]}, {"rows": [self.full]}]
+        self.assertIn("changed", state.catalog_present("SSRS")["comment"])
+        self.cursor.execute.assert_not_called()
+
+    def test_catalog_partial_failure_stops_before_bind(self):
+        self.run.side_effect = [read(), _GENERATED]
+        self.cursor.execute.side_effect = [None, RuntimeError("private script text")]
+        result = state.catalog_present("SSRS")
+        self.assertFalse(result["result"])
+        self.assertEqual(result["changes"], {"completed": {"creation": 1}})
+        self.assertNotIn("private script", str(result))
+        self.assertEqual(self.run.call_count, 2)
+
+
+class ProviderTests(unittest.TestCase):
+    @patch.object(provider, "require_windows")
+    @patch.dict(os.environ, {"SystemRoot": r"C:\Windows"})
+    @patch.object(provider.subprocess, "run")
+    def test_input_and_errors(self, run, guard):
+        run.return_value.returncode = 0
+        run.return_value.stdout = b'{"error":"media"}'
+        with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+            provider.run("SSRS", "media", path=_MEDIA)
+        args, kwargs = run.call_args
+        self.assertNotIn(_MEDIA, str(args))
+        self.assertEqual(json.loads(kwargs["input"])["path"], _MEDIA)
+        run.return_value.stdout = b"private details"
+        with self.assertRaises(RuntimeError) as error:
+            provider.run("SSRS", "read")
+        self.assertNotIn("private", str(error.exception))

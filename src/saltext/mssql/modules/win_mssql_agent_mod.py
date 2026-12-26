@@ -1,0 +1,620 @@
+"""Manage local SQL Server Agent notifications, jobs, T-SQL steps and schedules."""
+
+from contextlib import closing
+
+from saltext.mssql.utils import _agent_plans as _plans
+from saltext.mssql.utils._agent_plans import _text
+from saltext.mssql.utils._connection import connect
+from saltext.mssql.utils._platform import is_windows
+from saltext.mssql.utils._sql import execute_query
+
+__virtualname__ = "win_mssql_agent"
+
+_CAPABILITIES = """
+    SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS int) AS major,
+           CAST(SERVERPROPERTY('EngineEdition') AS int) AS engine,
+           (SELECT CAST(value_in_use AS int) FROM sys.configurations
+            WHERE name = 'Agent XPs') AS agent_xps
+"""
+_READ = {
+    "operator": """
+        SELECT name, email_address, CAST(enabled AS bit) AS enabled
+        FROM dbo.sysoperators WHERE name = ?
+    """,
+    "alert": """
+        SELECT name, ISNULL(message_id, 0) AS message_id, ISNULL(severity, 0) AS severity,
+               CAST(enabled AS bit) AS enabled
+        FROM dbo.sysalerts WHERE name = ?
+    """,
+    "notification": """
+        SELECT a.name AS alert_name, o.name AS operator_name, n.notification_method
+        FROM dbo.sysalerts AS a CROSS JOIN dbo.sysoperators AS o
+        LEFT JOIN dbo.sysnotifications AS n ON n.alert_id = a.id AND n.operator_id = o.id
+        WHERE a.name = ? AND o.name = ?
+    """,
+}
+
+
+def __virtual__():
+    if not is_windows():
+        return False, "win_mssql_agent requires a Windows Minion"
+    return __virtualname__
+
+
+def _validate(kind, keys, ensure, fields):
+    for key, value in keys.items():
+        _text(value, key, 128)
+    operator = keys["name"] if kind == "operator" else keys.get("operator_name", "")
+    if "%" in operator:
+        raise ValueError("Operator names cannot contain %")
+    if ensure not in ("info", "present", "absent"):
+        raise ValueError("ensure must be present or absent")
+    if ensure != "present" and fields:
+        raise ValueError("Only present accepts resource properties")
+    if "enabled" in fields and not isinstance(fields["enabled"], bool):
+        raise ValueError("enabled must be a boolean")
+    if kind == "operator" and "email_address" in fields:
+        _text(fields["email_address"], "email_address", 100)
+    if kind == "alert" and ensure == "present":
+        if ("severity" in fields) == ("message_id" in fields):
+            raise ValueError("Specify exactly one of severity or message_id")
+        for key, maximum in (("severity", 25), ("message_id", 2147483647)):
+            if key not in fields:
+                # Explicitly reset the old selector when switching alert type.
+                fields[key] = 0
+                continue
+            value = fields[key]
+            if type(value) is not int or not 1 <= value <= maximum:
+                raise ValueError(f"{key} must be an integer from 1 to {maximum}")
+
+
+def _read(conn, kind, keys):
+    rows = execute_query(conn, _READ[kind], tuple(keys.values()))["rows"]
+    if len(rows) > 1:
+        raise RuntimeError(f"Ambiguous SQL Agent {kind} lookup")
+    return rows[0] if rows else None
+
+
+def _plan(kind, current, ensure, fields):
+    """Return the managed fields only. None denotes deletion, {} a possible bare create."""
+    if kind == "notification":
+        old_mask = (current or {}).get("notification_method") or 0
+        new_mask = old_mask | 1 if ensure == "present" else old_mask & ~1
+        return {"notification_method": new_mask} if new_mask else None
+    if kind == "alert" and current and not (current["severity"] or current["message_id"]):
+        raise ValueError("Only SQL Server message and severity alerts can be managed")
+    return fields if ensure == "present" else None
+
+
+def _exists(kind, row):
+    return row is not None and (kind != "notification" or bool(row["notification_method"]))
+
+
+def _diff(kind, current, desired):
+    exists = _exists(kind, current)
+    if desired is None:
+        return {kind: {"old": current, "new": None}} if exists else {}
+    if not exists:
+        return {kind: {"old": None, "new": {"exists": True, **desired}}}
+    return {
+        key: {"old": current[key], "new": value}
+        for key, value in desired.items()
+        if current[key] != value
+    }
+
+
+def _check_write(conn, proc, caps):
+    if caps["agent_xps"] != 1:
+        raise RuntimeError("SQL Server Agent XPs must be enabled before changes")
+    if proc == "master.dbo.sp_MSsetalertinfo":
+        # The fail-safe planner already checked sysadmin and the master procedure.
+        return
+    row = execute_query(
+        conn,
+        """SELECT HAS_PERMS_BY_NAME(?, 'OBJECT', 'EXECUTE') AS can_execute,
+                  IS_SRVROLEMEMBER('sysadmin') AS is_admin""",
+        (proc,),
+    )["rows"][0]
+    if row["can_execute"] != 1:
+        raise PermissionError(f"EXECUTE permission required on msdb.{proc}")
+    if proc in ("dbo.sp_update_alert", "dbo.sp_update_notification", "dbo.sp_delete_notification"):
+        if row["is_admin"] != 1:
+            raise PermissionError(f"sysadmin required for msdb.{proc}")
+
+
+def _execute(conn, proc, arguments):
+    # Procedure and argument names come exclusively from internal constants.
+    bindings = ", ".join(f"@{key} = ?" for key in arguments)
+    sql = f"""
+        SET NOCOUNT ON;
+        DECLARE @rc int;
+        EXEC @rc = {proc} {bindings};
+        IF ISNULL(@rc, 1) <> 0 THROW 50000, 'SQL Agent procedure failed', 1;
+    """
+    with closing(conn.cursor()) as cursor:
+        cursor.execute(sql, tuple(arguments.values()))
+        # ODBC can deliver an error after the initial result.
+        while cursor.nextset():
+            pass
+
+
+def _capabilities(conn):
+    caps = execute_query(conn, _CAPABILITIES)["rows"][0]
+    if (caps["major"] or 0) < 11 or caps["engine"] not in (2, 3):
+        raise RuntimeError("Requires SQL Server 2012+ with Agent support (no Express)")
+    return caps
+
+
+def _run(kind, keys, instance_name, ensure="info", *, confirm=False, test=False, **options):
+    try:
+        fields = {key: value for key, value in options.items() if value is not None}
+        _validate(kind, keys, ensure, fields)
+        if not isinstance(test, bool):
+            raise ValueError("test must be a boolean")
+        if ensure != "info" and not test and confirm is not True:
+            raise ValueError("Changing SQL Server Agent requires confirm=True")
+        with closing(connect(instance_name, __pillar__, 10, "msdb")) as conn:
+            caps = _capabilities(conn)
+            current = _read(conn, kind, keys)
+            exists = _exists(kind, current)
+            if ensure == "info":
+                return {"result": True, "exists": exists, kind: current if exists else None}
+            desired = _plan(kind, current, ensure, fields)
+            changes = _diff(kind, current, desired)
+            if not changes:
+                return {"result": True, "changes": {}, "comment": f"No {kind} changes required"}
+            if kind == "notification" and current is None and not test:
+                raise ValueError("The SQL Agent alert and operator must both exist")
+            action = "update" if exists else "add"
+            if desired is None:
+                action = "delete"
+            proc = f"dbo.sp_{action}_{kind}"
+            _check_write(conn, proc, caps)
+            if test:
+                comment = f"Would {action} {kind}"
+                if kind == "notification" and current is None:
+                    comment += " once both the alert and operator exist"
+                return {"result": None, "changes": changes, "comment": comment}
+            _execute(conn, proc, {**keys, **(desired or {})})
+            if _diff(kind, _read(conn, kind, keys), desired):
+                raise RuntimeError(f"SQL Agent {kind} verification failed after {action}")
+            return {"result": True, "changes": changes, "comment": f"Applied {kind} {action}"}
+    except Exception as exc:  # Salt execution modules return structured failures.
+        return {"result": False, "changes": {}, "error": str(exc)}
+
+
+def operator_info(name, instance_name="MSSQLSERVER"):
+    """
+    Read a local SQL Agent operator.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.operator_info DBA
+    """
+    return _run("operator", {"name": name}, instance_name)
+
+
+def manage_operator(
+    name,
+    instance_name="MSSQLSERVER",
+    ensure="present",
+    email_address=None,
+    enabled=None,
+    confirm=False,
+    test=False,
+):
+    """
+    Create, update or delete an operator. Omitted properties are preserved.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.manage_operator DBA email_address=dba@example.org test=True
+    """
+    return _run(
+        "operator",
+        {"name": name},
+        instance_name,
+        ensure,
+        email_address=email_address,
+        enabled=enabled,
+        confirm=confirm,
+        test=test,
+    )
+
+
+def alert_info(name, instance_name="MSSQLSERVER"):
+    """
+    Read a local SQL Agent alert.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.alert_info IO825
+    """
+    return _run("alert", {"name": name}, instance_name)
+
+
+def manage_alert(
+    name,
+    instance_name="MSSQLSERVER",
+    ensure="present",
+    severity=None,
+    message_id=None,
+    enabled=None,
+    confirm=False,
+    test=False,
+):
+    """
+    Manage an event alert by severity or message ID. Use neither when deleting.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.manage_alert IO825 message_id=825 test=True
+    """
+    return _run(
+        "alert",
+        {"name": name},
+        instance_name,
+        ensure,
+        severity=severity,
+        message_id=message_id,
+        enabled=enabled,
+        confirm=confirm,
+        test=test,
+    )
+
+
+def notification_info(alert_name, operator_name, instance_name="MSSQLSERVER"):
+    """
+    Read the notification method bitmask for one alert and operator.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.notification_info IO825 DBA
+    """
+    keys = {"alert_name": alert_name, "operator_name": operator_name}
+    return _run("notification", keys, instance_name)
+
+
+def manage_email_notification(
+    alert_name,
+    operator_name,
+    instance_name="MSSQLSERVER",
+    ensure="present",
+    confirm=False,
+    test=False,
+):
+    """
+    Manage only the email bit of an alert subscription. Preserve pager and net send.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.manage_email_notification IO825 DBA test=True
+    """
+    keys = {"alert_name": alert_name, "operator_name": operator_name}
+    return _run("notification", keys, instance_name, ensure, confirm=confirm, test=test)
+
+
+def _apply_plan(conn, plan, planner, ensure, options):
+    # Job creation and local targeting must commit together. Registry changes
+    # (fail-safe configuration) do not participate in SQL transactions.
+    transactional = planner is not _plans.failsafe
+    try:
+        for proc, params in plan.calls:
+            _execute(conn, proc, params)
+        after = planner(conn, ensure, **options)
+        if after.changes or after.pending:
+            raise RuntimeError("SQL Agent post-write verification failed")
+        if transactional:
+            conn.commit()
+    except Exception:
+        if transactional:
+            conn.rollback()
+        raise
+
+
+def _resource(planner, instance_name, ensure, confirm=False, test=False, **options):
+    kind = planner.__name__
+    try:
+        if ensure not in ("info", "present", "absent"):
+            raise ValueError("ensure must be present or absent")
+        if not isinstance(test, bool):
+            raise ValueError("test must be a boolean")
+        if ensure != "info" and not test and confirm is not True:
+            raise ValueError("Changing SQL Server Agent requires confirm=True")
+        with closing(connect(instance_name, __pillar__, 10, "msdb")) as conn:
+            caps = _capabilities(conn)
+            if not test and ensure != "info" and planner is not _plans.failsafe:
+                # Keep the catalog locks until verification. Deleting a step
+                # can otherwise renumber the ID we just resolved by name.
+                conn.autocommit = False
+            plan = planner(conn, ensure, **options)
+            if ensure == "info":
+                return {"result": True, "exists": plan.current is not None, kind: plan.current}
+            if plan.pending and not test:
+                raise ValueError(plan.pending)
+            if not plan.changes and not plan.pending:
+                return {"result": True, "changes": {}, "comment": f"No {kind} changes required"}
+            for proc, _ in plan.calls:
+                _check_write(conn, proc, caps)
+            if test:
+                return {
+                    "result": None,
+                    "changes": plan.changes,
+                    "comment": plan.pending or f"Would update SQL Agent {kind}",
+                }
+            _apply_plan(conn, plan, planner, ensure, options)
+            return {"result": True, "changes": plan.changes, "comment": f"Updated SQL Agent {kind}"}
+    except Exception as exc:
+        # A driver error may echo a statement or parameter, including a step command.
+        if planner is _plans.step and type(exc) not in (ValueError, PermissionError):
+            return {"result": False, "changes": {}, "error": "SQL Agent step operation failed"}
+        return {"result": False, "changes": {}, "error": str(exc)}
+
+
+def failsafe_info(instance_name="MSSQLSERVER"):
+    """
+    Read the instance-wide fail-safe assignment and notification mask.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.failsafe_info
+    """
+    return _resource(
+        _plans.failsafe,
+        instance_name,
+        "info",
+    )
+
+
+def manage_failsafe(
+    name,
+    instance_name="MSSQLSERVER",
+    ensure="present",
+    notification_method=None,
+    allow_replace=False,
+    confirm=False,
+    test=False,
+):
+    """
+    Manage the named fail-safe assignment. Replacement requires allow_replace=True.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.manage_failsafe DBA notification_method=NotifyEmail test=True
+    """
+    return _resource(
+        _plans.failsafe,
+        instance_name,
+        ensure,
+        confirm,
+        test,
+        name=name,
+        notification_method=notification_method,
+        allow_replace=allow_replace,
+    )
+
+
+def job_info(name, instance_name="MSSQLSERVER"):
+    """
+    Inspect a local job and its target.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.job_info Maintenance
+    """
+    return _resource(
+        _plans.job,
+        instance_name,
+        "info",
+        name=name,
+    )
+
+
+def manage_job(
+    name,
+    instance_name="MSSQLSERVER",
+    ensure="present",
+    enabled=None,
+    description=None,
+    confirm=False,
+    test=False,
+):
+    """
+    Manage a local job. New jobs default to disabled.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.manage_job Maintenance enabled=False test=True
+    """
+    return _resource(
+        _plans.job,
+        instance_name,
+        ensure,
+        confirm,
+        test,
+        name=name,
+        enabled=enabled,
+        description=description,
+    )
+
+
+def step_info(name, job_name, instance_name="MSSQLSERVER"):
+    """
+    Read step metadata without disclosing the command.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.step_info Check Maintenance
+    """
+    return _resource(
+        _plans.step,
+        instance_name,
+        "info",
+        name=name,
+        job_name=job_name,
+    )
+
+
+def manage_step(
+    name,
+    job_name,
+    instance_name="MSSQLSERVER",
+    ensure="present",
+    command=None,
+    database_name=None,
+    retry_attempts=None,
+    retry_interval=None,
+    on_success_action=None,
+    on_fail_action=None,
+    confirm=False,
+    test=False,
+):
+    """
+    Manage a named T-SQL step. New steps are appended to the job.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.manage_step Check Maintenance command="SELECT 1" test=True
+    """
+    return _resource(
+        _plans.step,
+        instance_name,
+        ensure,
+        confirm,
+        test,
+        name=name,
+        job_name=job_name,
+        command=command,
+        database_name=database_name,
+        retry_attempts=retry_attempts,
+        retry_interval=retry_interval,
+        on_success_action=on_success_action,
+        on_fail_action=on_fail_action,
+    )
+
+
+def schedule_info(name, instance_name="MSSQLSERVER"):
+    """
+    Read a named schedule and its job count.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.schedule_info Nightly
+    """
+    return _resource(
+        _plans.schedule,
+        instance_name,
+        "info",
+        name=name,
+    )
+
+
+def manage_schedule(
+    name,
+    instance_name="MSSQLSERVER",
+    ensure="present",
+    frequency=None,
+    start_time=None,
+    every=None,
+    weekdays=None,
+    enabled=None,
+    allow_shared_update=False,
+    confirm=False,
+    test=False,
+):
+    """
+    Manage a daily or weekly schedule at a local HH:MM:SS time.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.manage_schedule Nightly frequency=daily start_time=01:00:00 test=True
+    """
+    return _resource(
+        _plans.schedule,
+        instance_name,
+        ensure,
+        confirm,
+        test,
+        name=name,
+        frequency=frequency,
+        start_time=start_time,
+        every=every,
+        weekdays=weekdays,
+        enabled=enabled,
+        allow_shared_update=allow_shared_update,
+    )
+
+
+def attachment_info(name, job_name, instance_name="MSSQLSERVER"):
+    """
+    Check whether a named schedule is attached to a job.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.attachment_info Nightly Maintenance
+    """
+    return _resource(
+        _plans.attachment,
+        instance_name,
+        "info",
+        name=name,
+        job_name=job_name,
+    )
+
+
+def manage_attachment(
+    name,
+    job_name,
+    instance_name="MSSQLSERVER",
+    ensure="present",
+    confirm=False,
+    test=False,
+):
+    """
+    Attach an existing schedule to one local job.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.manage_attachment Nightly Maintenance test=True
+    """
+    return _resource(
+        _plans.attachment,
+        instance_name,
+        ensure,
+        confirm,
+        test,
+        name=name,
+        job_name=job_name,
+    )

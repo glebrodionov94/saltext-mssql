@@ -9,6 +9,17 @@ Windows-only Salt Extension for local Microsoft SQL Server management
   :hidden:
 
   topics/installation
+  topics/architecture
+  topics/feature-matrix
+  topics/security
+  topics/permissions
+  topics/configuration
+  topics/instance-settings
+  topics/windows-host
+  topics/agent
+  topics/agent-jobs
+  topics/always-on
+  topics/distribution-reporting
 
 .. toctree::
   :maxdepth: 2
