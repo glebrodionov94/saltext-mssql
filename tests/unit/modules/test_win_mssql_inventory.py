@@ -106,12 +106,14 @@ class DatabaseInventoryTests(unittest.TestCase):
         self.assertNotIn("master_files", "".join(self.queries))
 
     def test_invalid_args_never_open_connection(self):
+        self.enterContext(self.assertLogs(api.log, level="WARNING"))
         for result in (api.database_list(detailed="False"), api.database_info(None),
                        api.database_info("ERP", include_files=1)):
             self.assertFalse(result["result"])
         self.connect.assert_not_called()
 
     def test_read_failure_closes_resources_without_partial_results(self):
+        self.enterContext(self.assertLogs(api.log, level="WARNING"))
         cursor = self.connect.return_value.cursor.return_value
         cursor.description = [("name",)]
         cursor.__iter__.side_effect = RuntimeError("read failed")
@@ -153,6 +155,7 @@ class InstanceInventoryTests(unittest.TestCase):
             conn.close.assert_called_once()
 
     def test_parallel_probes_preserve_order_and_isolate_errors(self):
+        self.enterContext(self.assertLogs(api.log, level="WARNING"))
         from threading import Barrier
 
         barrier = Barrier(2, timeout=5)
@@ -176,6 +179,7 @@ class InstanceInventoryTests(unittest.TestCase):
         self.assertIsNone(items[2]["error"])
 
     def test_small_inventories_do_not_create_workers(self):
+        self.enterContext(self.assertLogs(api.log, level="WARNING"))
         with patch.object(api, "ThreadPoolExecutor") as pool:
             self.odbc.connect.side_effect = RuntimeError("offline")
             self.assertEqual(len(api.inventory(max_workers=1)["instances"]), 3)
