@@ -81,7 +81,7 @@ def _device(destination, instance_name):
     return "DISK", destination
 
 def backup_database(name, destination, backup_type="full", instance_name="MSSQLSERVER",
-                    compression=True, checksum=True, copy_only=False, stats=10, timeout=0):
+                    compression=False, checksum=True, copy_only=False, stats=10, timeout=0):
     """Run a native SQL Server backup to disk or native S3 URL.
 
     S3 uses only SQL Server's built-in S3 connector. No external uploader is used.
@@ -115,11 +115,19 @@ def backup_database(name, destination, backup_type="full", instance_name="MSSQLS
         log.warning("Native backup failed for database %s: %s", name, exc)
         return {"result": False, "error": str(exc), "database": name, "destination": destination}
 
-def restore_database(name, source, instance_name="MSSQLSERVER", replace=False,
-                     no_recovery=False, checksum=True, stop_at=None, stats=10, timeout=0):
-    """Restore a database from disk or native S3 URL; replacement is opt-in."""
+def restore_database(name, source, instance_name="MSSQLSERVER", restore_type="full",
+                     replace=False, no_recovery=False, checksum=True, stop_at=None,
+                     stats=10, timeout=0):
+    """Restore a full, differential, or transaction-log backup from disk or native S3."""
     try:
         device_type, path = _device(source, instance_name)
+        restore_type = str(restore_type).lower()
+        if restore_type not in {"full", "differential", "log"}:
+            raise ValueError("restore_type must be full, differential, or log")
+        if stop_at is not None and restore_type != "log":
+            raise ValueError("stop_at is valid only for transaction-log restores")
+        if replace and restore_type != "full":
+            raise ValueError("replace is valid only for full restores")
         options = []
         if replace:
             options.append("REPLACE")
@@ -131,7 +139,8 @@ def restore_database(name, source, instance_name="MSSQLSERVER", replace=False,
             options.append("STOPAT = " + _sql_literal(str(stop_at)))
         if stats:
             options.append(f"STATS = {max(1, min(int(stats), 100))}")
-        sql = f"RESTORE DATABASE {quote_identifier(name)} FROM {device_type} = {_sql_literal(path)}"
+        action = "RESTORE LOG" if restore_type == "log" else "RESTORE DATABASE"
+        sql = f"{action} {quote_identifier(name)} FROM {device_type} = {_sql_literal(path)}"
         if options:
             sql += " WITH " + ", ".join(options)
         result = _run(sql, instance_name, timeout)
