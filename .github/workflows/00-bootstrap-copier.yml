@@ -66,6 +66,7 @@ jobs:
             --data "salt_version=3006" \
             --data "max_salt_version=3008" \
             --data "python_requires=3.11" \
+            --data "venv_python=3.12" \
             --data "os_support=[Windows]" \
             --data "test_containers=false" \
             --data "typing=true" \
