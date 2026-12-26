@@ -23,8 +23,11 @@ def validate(config):
     unknown = set(options) - {"instance_name", "timeout", "emit_recovery"}
     if unknown:
         return False, f"Unknown win_mssql_connection options: {sorted(unknown)}"
-    if int(options.get("timeout", 5)) < 1:
-        return False, "timeout must be at least 1 second"
+    try:
+        if int(options.get("timeout", 5)) < 1:
+            return False, "timeout must be at least 1 second"
+    except (TypeError, ValueError):
+        return False, "timeout must be an integer"
     return True, "Valid win_mssql_connection configuration"
 
 def beacon(config):
