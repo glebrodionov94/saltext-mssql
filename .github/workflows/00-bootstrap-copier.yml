@@ -1,0 +1,90 @@
+name: Bootstrap from Salt Extension Copier
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/00-bootstrap-copier.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: copier-bootstrap
+  cancel-in-progress: false
+
+jobs:
+  bootstrap:
+    if: github.repository == 'glebrodionov94/saltext-mssql'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Copier
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "copier==9.6.0"
+
+      - name: Generate project from official template
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -f .copier-answers.yml ]]; then
+            echo "Copier project already initialized; skipping bootstrap."
+            exit 0
+          fi
+
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+
+          copier copy \
+            --trust \
+            --defaults \
+            --vcs-ref=main \
+            --data "project_name=mssql" \
+            --data "author=glebrodionov94" \
+            --data "author_email=glebrodionov94@users.noreply.github.com" \
+            --data "integration_name=Microsoft SQL Server" \
+            --data "summary=Windows-only Salt Extension for local Microsoft SQL Server management" \
+            --data "url=https://github.com/glebrodionov94/saltext-mssql" \
+            --data "source_url=https://github.com/glebrodionov94/saltext-mssql" \
+            --data "tracker_url=https://github.com/glebrodionov94/saltext-mssql/issues" \
+            --data "package_name=mssql" \
+            --data "license=apache" \
+            --data "loaders=[beacon, grain, module, returner, runner, state]" \
+            --data "salt_version=3006" \
+            --data "max_salt_version=3008" \
+            --data "python_requires=3.10" \
+            --data "os_support=[Windows]" \
+            --data "test_containers=false" \
+            --data "typing=true" \
+            --data "deploy_docs=never" \
+            https://github.com/salt-extensions/salt-extension-copier \
+            "$tmp_dir/generated"
+
+          cp -a "$tmp_dir/generated/." .
+
+      - name: Commit generated Copier project
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No generated files to commit."
+            exit 0
+          fi
+          git commit -m "chore: initialize project from salt-extension-copier"
+          git push
