@@ -33,7 +33,7 @@ jobs:
       - name: Install Copier
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "copier==9.6.0"
+          python -m pip install "copier==9.6.0" "copier-template-extensions>=0.3.4"
 
       - name: Generate project from official template
         shell: bash
