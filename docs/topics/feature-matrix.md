@@ -31,16 +31,17 @@ declaring each row complete.
 | SqlLogin | `win_mssql_login.present/absent/enabled/disabled`; `win_mssql_security.*` | Initial implementation |
 | SqlMaxDop | `win_mssql_maxdop.managed` | Initial implementation |
 | SqlMemory | `win_mssql_memory.managed` | Initial implementation |
-| SqlProtocol | `win_mssql_protocol.managed` | Planned |
-| SqlProtocolTcpIp | `win_mssql_protocol_tcpip.managed` | Planned |
+| SqlProtocol | `win_mssql_protocol.managed` | Initial implementation |
+| SqlProtocolTcpIp | `win_mssql_protocol_tcpip.managed` | Initial implementation |
 | SqlRS / SqlRSSetup | `win_mssql_reporting.*` | Planned |
 | SqlReplication | `win_mssql_replication.*` | Planned |
 | SqlRole | `win_mssql_role.present/absent/member_present/member_absent` | Initial implementation |
 | SqlScript | `win_mssql.execute` | Initial implementation |
 | SqlScriptQuery | `win_mssql.query` | Initial implementation |
 | SqlSecureConnection | `win_mssql_secure_connection.managed` | Planned |
-| SqlServiceAccount | `win_mssql_service_account.managed` | Planned |
+| SqlServiceAccount | `win_mssql_service_account.managed` | Planned; requires SQL Configuration Manager/WMI semantics |
 | SqlSetup | Excluded: installs SQL Server Database Engine | Excluded by design |
+| Windows service status/control | `win_mssql_windows.service_status/service_control`, `win_mssql_service.running/stopped` | Initial implementation |
 | SqlTraceFlag | `win_mssql_trace_flag.*` | Planned |
 | SqlWindowsFirewall | `win_mssql_firewall.*` | Planned |
 | Backup / Restore helpers | `win_mssql_backup.backup_database/restore_database/verify_backup/credential_*` | Initial implementation |
