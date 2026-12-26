@@ -20,4 +20,6 @@ def test_s3_beacon_uses_sql_history_only(monkeypatch):
             }],
         }
     }, raising=False)
-    assert s3_beacon.beacon([{"max_age": 3600}]) == []
+    events = s3_beacon.beacon([{"max_age": 3600}])
+    assert len(events) == 1
+    assert events[0]["status"] == "stale"
