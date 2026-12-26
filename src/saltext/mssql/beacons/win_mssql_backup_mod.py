@@ -71,7 +71,7 @@ def beacon(config):
             key = f"win_mssql_backup:{instance}:{database or '*'}:{backup_type}"
             previous = __context__.get(key)
             __context__[key] = status
-            if previous is None or previous == status:
+            if previous == status or (previous is None and status == "healthy"):
                 continue
             if status == "healthy" and not emit_recovery:
                 continue
