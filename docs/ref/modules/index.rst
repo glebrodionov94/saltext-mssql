@@ -1,0 +1,17 @@
+.. all-saltext.mssql.modules:
+
+_________________
+Execution Modules
+_________________
+
+.. currentmodule:: saltext.mssql.modules
+
+.. autosummary::
+    :toctree:
+
+    win_mssql_agent_mod
+    win_mssql_backup_mod
+    win_mssql_configuration_mod
+    win_mssql_mod
+    win_mssql_security_mod
+    win_mssql_windows_mod

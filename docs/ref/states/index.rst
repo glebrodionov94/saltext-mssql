@@ -1,0 +1,26 @@
+.. all-saltext.mssql.states:
+
+_____________
+State Modules
+_____________
+
+.. currentmodule:: saltext.mssql.states
+
+.. autosummary::
+    :toctree:
+
+    win_mssql_agent_alert_mod
+    win_mssql_agent_notification_mod
+    win_mssql_agent_operator_mod
+    win_mssql_backup_mod
+    win_mssql_configuration_mod
+    win_mssql_database_mod
+    win_mssql_database_role_mod
+    win_mssql_database_user_mod
+    win_mssql_login_mod
+    win_mssql_maxdop_mod
+    win_mssql_memory_mod
+    win_mssql_protocol_mod
+    win_mssql_protocol_tcpip_mod
+    win_mssql_role_mod
+    win_mssql_service_mod
