@@ -48,7 +48,7 @@ declaring each row complete.
 | SqlTraceFlag | `win_mssql_trace_flag.managed` | [Initial implementation](instance-settings.md) |
 | SqlWindowsFirewall | `win_mssql_firewall.present/absent` | [Initial implementation](windows-host.md) |
 | Backup / Restore helpers | `win_mssql_backup.backup_database/restore_database/verify_backup/credential_*` | Initial implementation; [restore consent](#restore-consent) unit-tested |
-| Native S3 connector | `win_mssql_backup.capabilities/create_s3_credential/backup_database/restore_database` | Initial capability-gated implementation |
+| Native S3 connector | `win_mssql_backup.capabilities/create_s3_credential/backup_database/restore_database` | [Exact profile binding and explicit rotation](#sql-only-s3-credentials); supported-engine qualification pending |
 
 ## Completion rule
 
@@ -93,3 +93,21 @@ Only a full restore with both `confirm: true` and `replace: true` emits
 `WITH REPLACE`, which can overwrite existing data. Differential and log
 restores reject replacement. These guards are unit-tested with captured SQL,
 not proof of a successful recovery.
+
+## SQL-only S3 credentials
+
+Use protected Pillar `win_mssql:s3:credentials:lab` with `endpoint` (host or
+host:port), `bucket`, `access_key_id` and `secret_key_id`. Supply resolved
+values, not secret references or CLI secrets. For endpoint `store.invalid`
+and bucket `lab`, use the exact name `s3://store.invalid/lab` with
+`win_mssql_backup.credential_present` and `profile: lab`. Requires a supported
+SQL Server 2022+ instance. No external API is called. Existing secrets are
+not compared or changed. For deliberate rotation, serialize administration,
+update protected Pillar and explicitly run once (immediate, no preview):
+
+```bash
+salt 'sql-lab' win_mssql_backup.rotate_s3_credential profile=lab name=s3://store.invalid/lab confirm=True
+```
+
+This issues ALTER CREDENTIAL, never drop/create. SQL exposes only metadata;
+readback cannot prove key validity. Do not retry an uncertain write blindly.

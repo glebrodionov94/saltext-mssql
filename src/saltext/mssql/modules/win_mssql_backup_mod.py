@@ -19,10 +19,12 @@ def __virtual__():
 def _run(statement, instance_name="MSSQLSERVER", timeout=0):
     conn = connect(instance_name, __pillar__, 30, "master")
     try:
+        conn.timeout = max(0, int(timeout))
         cursor = conn.cursor()
         try:
-            cursor.timeout = max(0, int(timeout))
             cursor.execute(statement)
+            while cursor.nextset():
+                pass
             return {"result": True, "rowcount": int(cursor.rowcount)}
         finally:
             cursor.close()
@@ -183,51 +185,96 @@ def credential_info(name, instance_name="MSSQLSERVER"):
     except Exception as exc:
         return {"result": False, "error": str(exc)}
 
-def create_s3_credential(profile, instance_name="MSSQLSERVER", confirm=False):
-    """Create the SQL Server credential from a protected Pillar profile.
+def _target(profile, instance, expected):
+    cfg = __pillar__.get("win_mssql", {}).get("s3", {}).get("credentials", {}).get(profile)
+    if not isinstance(cfg, dict):
+        raise ValueError("Missing S3 credential profile")
+    endpoint, bucket, access, secret = (
+        cfg.get(key) for key in ("endpoint", "bucket", "access_key_id", "secret_key_id")
+    )
+    if not all(isinstance(v, str) and v for v in (endpoint, bucket, access, secret)):
+        raise ValueError("Incomplete S3 credential profile")
+    host, _, port = endpoint.partition(":")
+    if not all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", x) for x in host.split(".")):
+        raise ValueError("Invalid endpoint host")
+    if ":" in endpoint and (not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535):
+        raise ValueError("Invalid endpoint port")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket) or ".." in bucket:
+        raise ValueError("Invalid bucket")
+    if not all(re.fullmatch(r"[A-Za-z0-9]+", v) for v in (access, secret)):
+        raise ValueError("Invalid credential material")
+    name = f"s3://{endpoint}/{bucket}"
+    if len(name) > 128 or (expected is not None and name != expected):
+        raise ValueError("Credential name must match the exact Pillar URI")
+    support = capabilities(instance)
+    if not support.get("result") or support.get("s3_backup_supported") is not True:
+        raise ValueError("Native SQL Server S3 connector unavailable")
+    return name, access + ":" + secret
 
-    Pillar shape:
-      win_mssql:
-        s3:
-          credentials:
-            primary:
-              endpoint: minio.example.net:9000
-              bucket: sql-backups
-              access_key_id: ACCESSKEY
-              secret_key_id: SECRETKEY
-    """
+
+def _exists(name, instance):
+    info = credential_info(name, instance)
+    if info.get("result") is not True or type(info.get("exists")) is not bool:
+        raise ValueError("Cannot inspect credential")
+    if info["exists"]:
+        row = info["credential"]
+        if row["name"] != name or row["credential_identity"] != "S3 Access Key":
+            raise ValueError("Unexpected credential name or identity")
+    return info["exists"]
+
+
+def s3_credential_plan(profile, name, instance_name="MSSQLSERVER"):
+    """Validate the requested URI and return only native SQL credential metadata."""
+    try:
+        target, _ = _target(profile, instance_name, name)
+        if name != target:
+            raise ValueError("Missing name")
+        return {"result": True, "credential_name": target, "exists": _exists(target, instance_name)}
+    except Exception:
+        return {"result": False, "error": "Check S3 profile, exact URI, native connector support and SQL identity"}
+
+
+def _provision(profile, instance, expected, rotate):
+    try:
+        name, secret = _target(profile, instance, expected)
+        present = _exists(name, instance)
+        if rotate and (not present or expected != name):
+            return {"result": False, "error": "Rotation requires an existing exact credential"}
+        if present and not rotate:
+            return {"result": True, "changed": False, "credential_name": name}
+        verb = "ALTER" if rotate else "CREATE"
+        sql = (
+            f"{verb} CREDENTIAL {quote_identifier(name)} "
+            "WITH IDENTITY = 'S3 Access Key', SECRET = " + _sql_literal(secret)
+        )
+        if _run(sql, instance, 30).get("result") is not True or not _exists(name, instance):
+            raise RuntimeError("Credential not verified")
+        return {"result": True, "changed": True, "credential_name": name}
+    except Exception:
+        # Driver diagnostics may include the whole statement, including SECRET.
+        return {"result": False, "error": "S3 credential operation failed or unverified; inspect SQL metadata"}
+
+
+def create_s3_credential(profile, instance_name="MSSQLSERVER", confirm=False, expected_name=None):
+    """Create from protected Pillar without replacing existing secrets. Requires confirm=True."""
     if confirm is not True:
         return {"result": False, "error": "Creating a credential requires confirm=True"}
-    try:
-        cfg = __pillar__.get("win_mssql", {}).get("s3", {}).get("credentials", {}).get(profile, {})
-        endpoint = str(cfg.get("endpoint", "")).strip()
-        bucket = str(cfg.get("bucket", "")).strip()
-        access = str(cfg.get("access_key_id", "")).strip()
-        secret = str(cfg.get("secret_key_id", "")).strip()
-        if not endpoint or "://" in endpoint or "/" in endpoint:
-            raise ValueError("Pillar endpoint must be host[:port], without a scheme or path")
-        if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket):
-            raise ValueError("Pillar bucket is not a valid S3 bucket name")
-        if not re.fullmatch(r"[A-Za-z0-9]+", access) or not re.fullmatch(r"[A-Za-z0-9]+", secret):
-            raise ValueError("S3 Access Key ID and Secret Key ID must be alphanumeric; secret cannot contain ':'")
-        credential_name = f"s3://{endpoint}/{bucket}"
-        if len(credential_name.encode("utf-16-le")) // 2 > 128:
-            raise ValueError("SQL Server credential name cannot exceed 128 UTF-16 characters")
-        existing = credential_info(credential_name, instance_name)
-        if not existing.get("result"):
-            raise RuntimeError(existing.get("error", "Unable to inspect SQL credentials"))
-        if existing.get("exists"):
-            return {"result": True, "changed": False, "credential_name": credential_name}
-        secret_value = access + ":" + secret
-        sql = (
-            f"CREATE CREDENTIAL {quote_identifier(credential_name)} "
-            "WITH IDENTITY = 'S3 Access Key', SECRET = " + _sql_literal(secret_value)
-        )
-        result = _run(sql, instance_name)
-        return {"result": True, "changed": True, "credential_name": credential_name, **result}
-    except Exception as exc:
-        log.warning("Unable to create native SQL Server S3 credential for profile %s: %s", profile, exc)
-        return {"result": False, "error": str(exc)}
+    return _provision(profile, instance_name, expected_name, False)
+
+
+def rotate_s3_credential(profile, name, instance_name="MSSQLSERVER", confirm=False):
+    """Immediately replace a matching credential secret. SQL only exposes metadata for verification.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt 'sql-lab' win_mssql_backup.rotate_s3_credential profile=lab name=s3://store.invalid/lab confirm=True
+    """
+    if confirm is not True or not name:
+        return {"result": False, "error": "Rotation requires an exact name and confirm=True"}
+    return _provision(profile, instance_name, name, True)
+
 
 def drop_credential(name, instance_name="MSSQLSERVER", confirm=False):
     """Drop a SQL Server credential only with explicit confirmation."""
