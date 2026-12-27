@@ -73,6 +73,34 @@ error: No local FCI registry key for this instance
   на каждый вызов PowerShell) не доказывают пассивную роль. `error` не содержит
   текста исключений, имён узлов или вывода PowerShell.
 
+### Что дополнительно проверяет `service_preflight`
+
+Проверка службы требует больше прав чтения WSFC, чем `owner`. Она дважды
+сверяет данные: сначала до обращения к SCM, затем после него.
+
+1. У ресурсов `SQL Server` и их групп должны быть уникальные ненулевые GUID.
+   Группа выбирается по `OwnerGroup`, а не по шаблону имени роли. В списке её
+   ресурсов должен быть ровно один `SQL Server` с теми же ID и именем, что у
+   выбранного по `InstanceName` ресурса. Участники группы должны иметь разные
+   ID и имена, указывать на эту группу и её владельца.
+2. Нужен доступ к `Get-ClusterResourceDependency` и параметрам `VirtualServerName`
+   ресурса SQL Server и `Name` ресурса `Network Name`. Поддерживается одна прямая
+   зависимость или их перечисление через `AND`, например `[SQL VNN] and [Data]`.
+   Допустима одна пара внешних круглых скобок. Каждая ссылка должна однозначно
+   указывать на другой ресурс этой группы в состоянии `Online`. Среди них нужен
+   ровно один `Network Name`; его `Name` должен совпасть с `VirtualServerName`
+   без учёта регистра (короткое имя до 15 символов).
+3. Замена ресурса или группы с сохранением имени, изменение состава группы,
+   зависимостей или владельца между чтениями исключают успех. Порядок выдачи
+   членов группы не важен. При неполных данных на первом чтении SCM не опрашивается;
+   при расхождении на втором статус службы не возвращается.
+
+При `OR`, вложенных выражениях, повторных ссылках и неподдерживаемых схемах
+сетевых имён проверка завершается отказом. Даже если `owner` успешен, отказ
+`service_preflight` не означает остановку службы. Это проверка **прямых**
+зависимостей движка, не анализ всего графа, кворума, возможных владельцев
+или готовности к переносу роли.
+
 ## Отдельная приёмка FCI — не выполнена
 
 [Протокол №67](https://github.com/glebrodionov94/saltext-mssql/issues/67#issuecomment-8110489605):
@@ -96,10 +124,18 @@ error: No local FCI registry key for this instance
 ```powershell
 $env:COMPUTERNAME
 Get-ClusterNode | Format-List Name, State
-Get-ClusterGroup | Format-List Name, State, OwnerNode
+Get-ClusterGroup | Format-List Id, Name, State, OwnerNode
 Get-ClusterResource | Where-Object { $_.ResourceType -eq 'SQL Server' } | ForEach-Object {
-    $_ | Format-List Name, State, OwnerGroup, OwnerNode
+    $_ | Format-List Id, Name, State, OwnerGroup, OwnerNode
     $_ | Get-ClusterParameter -Name InstanceName | Format-List Name, Value
+    $_ | Get-ClusterParameter -Name VirtualServerName | Format-List Name, Value
+    $_ | Get-ClusterResourceDependency | Format-List Resource, DependencyExpression
+}
+Get-ClusterGroup | Get-ClusterResource | ForEach-Object {
+    $_ | Format-List Id, Name, ResourceType, State, OwnerGroup, OwnerNode
+    if ($_.ResourceType -eq 'Network Name') {
+        $_ | Get-ClusterParameter -Name Name | Format-List Name, Value
+    }
 }
 ```
 
@@ -107,6 +143,8 @@ Get-ClusterResource | Where-Object { $_.ResourceType -eq 'SQL Server' } | ForEac
    Сопоставьте `OwnerGroup` с `Name` группы. Требуйте на обоих узлах одну
    и ту же пару ресурс/группа в состоянии `Online`, одинаковый `OwnerNode`
    и оба узла `Up`. Сравните владельца с локальным именем компьютера.
+   Сверьте GUID, состав группы, выражение зависимостей, состояния и сетевое
+   имя по правилам `service_preflight` выше.
 2. Только на подтверждённом владельце проверьте локально
    `Get-Service -Name 'MSSQL$ERP'` (для экземпляра по умолчанию —
    `Get-Service -Name 'MSSQLSERVER'`). Зафиксируйте состояние, PID и время

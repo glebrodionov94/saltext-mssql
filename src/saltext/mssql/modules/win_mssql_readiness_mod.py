@@ -29,12 +29,20 @@ def _budget(deadline):
 
 
 def ag_database(
-    group, database, expected_role, instance_name="MSSQLSERVER", timeout=0, poll_interval=5
+    group,
+    database,
+    expected_role,
+    instance_name="MSSQLSERVER",
+    timeout=0,
+    poll_interval=5,
+    include_evidence=False,
 ):
     """
     Check local WSFC database synchronization, never the partner's readiness.
     Return result and ready true only for the requested role and a healthy,
     connected, synchronized local database. No changes or failover.
+    Set include_evidence=True to attach an observation to a successful
+    result for offline ag_peers comparison. This exposes catalog names and IDs.
     Specify PRIMARY or SECONDARY. Zero timeout checks once; otherwise wait
     up to 600 seconds, polling only SYNCHRONIZING every 1-60 seconds.
     The deadline includes login and reads; driver cancellation may be late.
@@ -46,6 +54,8 @@ def ag_database(
         salt-call --local win_mssql_readiness.ag_database group=SalesAG database=Sales expected_role=SECONDARY
     """
     try:
+        if type(include_evidence) is not bool:
+            raise ValueError
         _connection._local_server(instance_name)
         for name in (group, database):
             _ha.identifier(name)
@@ -69,7 +79,10 @@ def ag_database(
             while True:
                 conn.timeout = _budget(deadline)
                 attempts += 1
-                row = _readiness.snapshot(conn, caps["major"], group, database)
+                # Timestamp before the read so query latency counts against freshness.
+                if include_evidence:
+                    observed_at_ms = time.time_ns() // 1_000_000
+                row = _readiness.snapshot(conn, caps["major"], group, database, include_evidence)
                 status = _readiness.assess(row, caps, group, database, role, pinned)
                 if deadline is None:
                     break
@@ -82,8 +95,33 @@ def ag_database(
                 time.sleep(min(remaining, poll_interval))
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError
-        return _readiness.result(status, attempts)
+        report = _readiness.result(status, attempts)
+        if include_evidence and report["ready"]:
+            report["observation"] = _readiness.observation(row, caps, observed_at_ms)
+        return report
     except TimeoutError:
         return _readiness.result("timeout", attempts)
     except Exception:
         return _readiness.result("read_failed", attempts)
+
+
+def ag_peers(group, database, primary, secondaries, observations, max_age=60):
+    """
+    Compare independent ag_database reports offline, without opening connections.
+    Supply exact group and database names, the primary SQL Server name, a list
+    of secondary server names and one full include_evidence=True result per
+    expected server. Use trusted reports and synchronized clocks. max_age is
+    an integer in seconds (1-600). Return result, ready and status. A ready
+    result is a snapshot comparison, never permission to fail over.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_readiness.ag_peers group=SalesAG database=Sales primary=SQL01 secondaries='["SQL02"]' observations="$REPORTS"
+    """
+    status = _readiness.compare(
+        group, database, primary, secondaries, observations, max_age, time.time_ns() // 1_000_000
+    )
+    ready = status == "ready"
+    return {"result": ready, "ready": ready, "status": status}

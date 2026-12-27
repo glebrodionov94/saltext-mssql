@@ -18,7 +18,7 @@ class ReplicationCatalogTests(unittest.TestCase):
 
     def test_hidden_distributor_metadata_preserves_other_observations(self):
         rows = [
-            [{"observed_at_utc": "now", "is_admin": 0}],
+            [{"observed_at_utc": "now", "is_admin": 1, "unsafe_link": 0}],
             [{"installed": None, "distribution server": None}],
             [{"installed": 1}],
             [{"name": "erp", "is_distributor": 0}],
@@ -32,7 +32,7 @@ class ReplicationCatalogTests(unittest.TestCase):
 
     def test_unused_sys_databases_flag_cannot_rule_out_subscriptions(self):
         rows = [
-            [{"observed_at_utc": "now", "is_admin": 1}],
+            [{"observed_at_utc": "now", "is_admin": 1, "unsafe_link": 0}],
             [{"installed": 0, "distribution server": None}],
             [{"installed": 1}], [],
         ]
@@ -53,7 +53,7 @@ class ReplicationCatalogTests(unittest.TestCase):
         agents = [dict(event_time=event, sampled_at="2026-01-01T12:15:00.500000",
                        runstatus=2, lag_ms=35) for event, _ in samples]
         rows = [
-            [{"observed_at_utc": "now", "is_admin": 1}],
+            [{"observed_at_utc": "now", "is_admin": 1, "unsafe_link": 0}],
             [{"installed": 1, "distribution server": "local"}],
             [{"installed": 1}], [{"name": "dist", "is_distributor": 1}],
             [], [], [], agents, [], [], [],

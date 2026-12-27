@@ -16,7 +16,14 @@ Prepare a distribution-capable SQL Server instance with replication components,
 SQL Agent and an existing local snapshot directory. Grant the relevant agent
 identities access to the directory. Run the state with SQL sysadmin permissions.
 The Minion checks the SQL version, edition, local server registration and the
-replication component probe before planning changes.
+replication component probe before planning changes. Use a fixed local drive,
+not a mapped drive, root directory, junction or symbolic link. The Minion
+checks path components again before registering or changing the Publisher.
+Keep the directory and its parents under trusted administrative control.
+
+Use literal booleans for `test`, `confirm` and `allow_drop`. Omit both
+`working_directory` and `admin_link_profile` on removal. An optional profile
+must be a nonblank name without surrounding whitespace or control characters.
 
 ```yaml
 erp_distribution:
@@ -48,12 +55,32 @@ remote or shared distribution and SQL-authenticated Publisher registrations.
 The native procedures commit independently. When a later step fails, the
 result lists completed procedures. Inspect the topology before retrying.
 A fresh plan starts from the actual metadata. The module never uses a forced
-dependency bypass.
+dependency bypass. `info` includes `database_id` and `database_created`;
+a change to either before a write or across a Publisher change stops the plan.
+Use exclusive administration: the checks cannot prevent concurrent changes
+inside a procedure. A failed operation may have committed; the completed list
+only records calls that returned successfully.
+
+SQL Server uses a [Distributor RPC link](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-adddistributor-transact-sql?view=sql-server-ver17)
+even for local distribution. Before probing the Distributor and in each write
+batch, the module checks [sys.servers](https://learn.microsoft.com/en-us/sql/relational-databases/system-catalog-views/sys-servers-transact-sql?view=sql-server-ver17).
+A nonlocal `repl_distributor` or Distributor-flagged entry must point to the
+registered local server using a recognized SQL provider without a custom
+provider string. Remote targets and unverified aliases are refused. Unrelated
+linked servers are not queried. These checks assume trusted SQL client aliases,
+name resolution and system catalogs; they are not network isolation.
 
 **Removal drops the distribution database and its files.** Back it up and
 remove replication dependencies first. Use `win_mssql_replication.absent`
 with the same instance and exact database name and explicit `allow_drop: true`.
 Remove only a dedicated local configuration that you have verified is unused.
+In addition to database flags and snapshots, removal checks the distribution
+catalogs `MSpublications`, `MSsubscriptions` and
+[MSmerge_subscriptions](https://learn.microsoft.com/en-us/sql/relational-databases/system-tables/msmerge-subscriptions-transact-sql?view=sql-server-ver17).
+These local checks cannot inventory subscriber-only activity elsewhere.
+Publisher inspection selects non-credential fields from
+[MSdistpublishers](https://learn.microsoft.com/en-us/sql/relational-databases/system-tables/msdistpublishers-transact-sql?view=sql-server-ver17)
+rather than requesting the login and password returned by `sp_helpdistpublisher`.
 
 ```powershell
 salt-call --local win_mssql_replication.info instance_name=ERP database=distribution
@@ -192,7 +219,10 @@ salt-call --local win_mssql_replication.report instance_name=MSSQLSERVER
 ```
 
 This opens one local master connection. Remote Distributor names are labels,
-not connection targets. The report uses `sp_get_distributor`, `sys.databases`,
+not connection targets. Without sysadmin visibility or with an unsafe Distributor
+link, the report skips `sp_get_distributor`, marks `distributor` unavailable
+and continues local reads with `status: partial`. Otherwise the report uses
+`sp_get_distributor`, `sys.databases`,
 `msdb.dbo.MSdistpublishers` and local distribution database `MSpublications`,
 `MSsubscriptions` and agent history tables. The existing internal component
 probe (`sp_MS_replication_installed`, including error 21028) is version dependent.

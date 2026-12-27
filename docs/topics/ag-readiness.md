@@ -56,3 +56,55 @@ join and role changes under supervision. For authorized teardown verify ownershi
 again and remove the listener, database membership, partner and group in
 dependency order. Do not remove shared endpoints or database files. Offline
 fixtures are not evidence of two-node convergence.
+
+## Compare independent observations offline
+
+Choose the expected primary and **all** expected secondaries from a trusted
+inventory, not from the replies received. Use SQL Server replica names (for
+example `SQL02` or `SQL02\DEV`), not Salt IDs, listener names or connection
+strings. Synchronize clocks on the collectors and verifier. Once the local
+waits above finish, collect again in a short window on **each** node:
+
+```bash
+# On SQL01 only
+salt-call --local --out=json win_mssql_readiness.ag_database group=SalesAG database=Sales expected_role=PRIMARY include_evidence=True
+# On SQL02 only
+salt-call --local --out=json win_mssql_readiness.ag_database group=SalesAG database=Sales expected_role=SECONDARY include_evidence=True
+```
+
+Only a successful opt-in read adds `observation`. It contains the server and
+catalog names, membership IDs, local state, the node's view of the primary
+and `observed_at_ms` (Unix milliseconds at the start of the final local
+snapshot, not the end of transport). Protect these identifiers. Preserve the
+original returns and verify their provenance through your trusted collection
+channel; the checker cannot authenticate, sign or prevent replay of a report.
+
+For example, save the two JSON outputs privately as `sql01.json` and
+`sql02.json`. In a Bash shell with `jq` on the Windows verifier, strip only
+the Salt `local` envelopes. Pass the full results, not just `observation` or
+`ready`. Neither the list order nor the local integer database IDs must match.
+
+```bash
+REPORTS=$(jq -cs 'map(.local)' sql01.json sql02.json)
+salt-call --local win_mssql_readiness.ag_peers group=SalesAG database=Sales primary=SQL01 secondaries='["SQL02"]' observations="$REPORTS" max_age=60
+```
+
+`ag_peers` opens no connection and does not poll. It returns `result`, `ready`
+and `status`. Both flags are true only for `ready`. Each expected server
+(case-insensitive) and replica GUID must occur once. Group and database names
+are exact, group and group-database GUIDs must agree, and all nodes must
+identify the intended primary. The checker repeats the local role, WSFC,
+connection, availability, health and synchronization checks on the evidence.
+The default maximum age is 60 seconds (integer 1–600, inclusive boundary).
+
+- `invalid_input`: correct the roster, names or age bound.
+- `incomplete`, `duplicate`, `future` or `stale`: stop, check provenance,
+  completeness and clocks, then recollect **all** nodes. Do not edit timestamps.
+- `primary_mismatch`, `wrong_role`, `identity_mismatch` or a local health
+  failure: resolve the discrepancy on the nodes before collecting again.
+
+**Readiness is not failover permission.** These observations are not atomic;
+roles can change immediately. The check cannot discover omitted replicas,
+prove quorum, synchronous commit mode, zero data loss or listener routing,
+or authorize or initiate a switch. Follow the separate approved runbook and
+revalidate live conditions before any operation.

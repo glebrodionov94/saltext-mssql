@@ -65,3 +65,5 @@ _________
     _network_scope
     _readiness
     _rs_service
+    _rs_access
+    _rs_retirement

@@ -27,8 +27,24 @@ def snapshot(node, resources):
 
 
 def resource(**changes):
+    engine = dict(
+        name="SQL Server (ERP)", type="SQL Server", owner="NODE-A", group="ERP role",
+        state="Online", id="11111111-2222-3333-4444-555555555555",
+    )
+    network = dict(
+        engine, name="Custom SQL VNN", type="Network Name", virtual="sql-erp",
+        id="22222222-2222-3333-4444-555555555555",
+    )
+    disk = dict(
+        engine, name="Data (1)", type="Physical Disk", id="33333333-2222-3333-4444-555555555555",
+    )
+    scope = dict(
+        owner_group="ERP role", virtual="SQL-ERP", members=[engine, network, disk],
+        expression="[Custom SQL VNN] and [Data (1)]",
+    )
     row = dict(
-        instance="ERP", resource="SQL Server (ERP)", group="ERP role", state="Online",
+        resource_id=engine["id"], group_id="44444444-2222-3333-4444-555555555555",
+        scope=scope, instance="ERP", resource="SQL Server (ERP)", group="ERP role", state="Online",
         group_state="Online", owner="NODE-A", group_owner="node-a",
     )
     return {**row, **changes}
@@ -182,7 +198,7 @@ def test_no_service_probe_for_passive_or_unknown(monkeypatch, node, owner):
     "state", ["stopped", "starting", "paused", "SECRET", PermissionError("SECRET")]
 )
 def test_service_must_be_confirmed_running(monkeypatch, state):
-    monkeypatch.setattr(fci._fci, "_snapshot", lambda _: snapshot("NODE-A", [resource()]))
+    monkeypatch.setattr(fci._fci, "_snapshot", lambda _, **kwargs: snapshot("NODE-A", [resource()]))
     monkeypatch.setattr(_discovery, "_service", Mock(side_effect=[state]))
     observed = fci.service_preflight("ERP")
     assert observed["result"] is observed["changed"] is observed["control_supported"] is False
@@ -211,3 +227,152 @@ def test_local_and_owner_nodes_must_be_unambiguous_up_members(monkeypatch, membe
     monkeypatch.setattr(fci._fci, "_snapshot", lambda _: data)
     observed = fci.owner("ERP")
     assert observed["result"] is False and observed["is_local_owner"] is None
+
+
+@pytest.mark.parametrize("field,value", [
+    ("resource_id", None), ("resource_id", "bad"),
+    ("resource_id", "55555555-2222-3333-4444-555555555555"),
+    ("group_id", "00000000-0000-0000-0000-000000000000"),
+    ("owner_group", "Other role"), ("members", []),
+])
+def test_scope_must_bind_engine_to_group_before_scm(monkeypatch, field, value):
+    row = resource()
+    target = row if field in row else row["scope"]
+    target[field] = value
+    assert_scope_refused(monkeypatch, row)
+
+
+def assert_scope_refused(monkeypatch, row):
+    scm = Mock(return_value="running")
+    monkeypatch.setattr(fci._fci, "_snapshot", Mock(return_value=snapshot("NODE-A", [row])))
+    monkeypatch.setattr(_discovery, "_service", scm)
+    observed = fci.service_preflight("ERP")
+    assert observed["result"] is observed["changed"] is observed["control_supported"] is False
+    assert observed["is_local_owner"] is observed["service_state"] is None
+    assert observed["error"] == "Incomplete or conflicting FCI resource scope"
+    scm.assert_not_called()
+
+
+@pytest.mark.parametrize("expression", [
+    "", None, "[Data (1)]", "[Custom SQL VNN] or [Data (1)]", "[Missing] and [Custom SQL VNN]",
+    "[Custom SQL VNN] and [SQL Server (ERP)]", "[Custom SQL VNN] and [Custom SQL VNN]",
+    "[Custom SQL VNN] and", "[Custom SQL VNN] trailing",
+])
+def test_scope_requires_complete_direct_dependencies(monkeypatch, expression):
+    row = resource()
+    row["scope"]["expression"] = expression
+    assert_scope_refused(monkeypatch, row)
+
+
+@pytest.mark.parametrize("index,field,value", [
+    (0, "name", "different"), (0, "type", "SQL Server Agent"), (1, "virtual", "OTHER"),
+    (1, "type", "Generic Service"), (1, "state", "Pending"), (1, "group", "other"),
+    (2, "id", "22222222-2222-3333-4444-555555555555"), (2, "id", None),
+    (2, "name", "Custom SQL VNN"), (2, "owner", "NODE-B"), (2, "state", "Offline"),
+    (2, "type", "SQL Server"), (2, "type", ""),
+])
+def test_scope_rejects_conflicting_group_inventory(monkeypatch, index, field, value):
+    row = resource()
+    row["scope"]["members"][index][field] = value
+    assert_scope_refused(monkeypatch, row)
+
+
+@pytest.mark.parametrize("field", ["group_id", "resource_id", "dependency_id"])
+def test_replacement_behind_same_names_is_not_stable(monkeypatch, field):
+    after = resource()
+    scope = after["scope"]
+    replacement = "55555555-2222-3333-4444-555555555555"
+    if field == "dependency_id":
+        scope["members"][1]["id"] = replacement
+    else:
+        after[field] = replacement
+        if field == "resource_id":
+            scope["members"][0]["id"] = replacement
+    probe = Mock(side_effect=[snapshot("NODE-A", [resource()]), snapshot("NODE-A", [after])])
+    monkeypatch.setattr(fci._fci, "_snapshot", probe)
+    monkeypatch.setattr(_discovery, "_service", Mock(return_value="running"))
+    observed = fci.service_preflight("ERP")
+    assert observed["result"] is False and observed["service_state"] is None
+    assert observed["error"] == "FCI ownership evidence changed during preflight"
+
+
+def test_service_only_collects_identity_and_dependencies_with_fixed_local_query(provider, monkeypatch):
+    run = provider[-1]
+    monkeypatch.setattr(_discovery, "_service", Mock(return_value="running"))
+    assert fci.service_preflight("erp")["result"] is True
+    assert run.call_count == 2
+    for call in run.call_args_list:
+        command, = call.args
+        script = command[-1]
+        assert call.kwargs["env"]["SALTEXT_FCI_INSTANCE"] == "erp"
+        for query in ("Get-ClusterResourceDependency", "DependencyExpression", "VirtualServerName",
+                      "$r.Id", "$groups[0].Id", "$groups[0] | Get-ClusterResource", "$member.Id"):
+            assert query in script
+        for forbidden in ("MSSQL16.ERP", "-Cluster ", "-ComputerName", "Invoke-", "Stop-", "Start-",
+                          "Move-", "Restart-", "Set-", "Add-", "Remove-"):
+            assert forbidden.lower() not in script.lower()
+    assert fci.owner("erp")["result"] is True
+    assert "Get-ClusterResourceDependency" not in run.call_args.args[0][-1]
+
+
+@pytest.mark.parametrize("other", [
+    resource(instance="OTHER", group="Other group", resource_id="55555555-2222-3333-4444-555555555555",
+             group_id="66666666-2222-3333-4444-555555555555"),
+    resource(instance="OTHER", resource="Other engine", resource_id="55555555-2222-3333-4444-555555555555",
+             group_id="66666666-2222-3333-4444-555555555555"),
+    resource(instance="OTHER", group="Other group", resource="Other engine"),
+])
+def test_scope_rejects_reused_cluster_identity(monkeypatch, other):
+    scm = Mock(return_value="running")
+    data = snapshot("NODE-A", [resource(), other])
+    monkeypatch.setattr(fci._fci, "_snapshot", Mock(return_value=data))
+    monkeypatch.setattr(_discovery, "_service", scm)
+    observed = fci.service_preflight("ERP")
+    assert observed["result"] is False and observed["is_local_owner"] is None
+    scm.assert_not_called()
+
+
+def test_inventory_order_is_not_identity(monkeypatch):
+    before, after = resource(), resource()
+    after["scope"]["members"].reverse()
+    probe = Mock(side_effect=[snapshot("NODE-A", [item]) for item in (before, after)])
+    monkeypatch.setattr(fci._fci, "_snapshot", probe)
+    monkeypatch.setattr(_discovery, "_service", Mock(return_value="running"))
+    assert fci.service_preflight("ERP")["result"] is True
+    assert after["scope"]["members"][0]["name"] == "Data (1)"
+
+
+@pytest.mark.parametrize("expression", ["[Custom SQL VNN]", "([Custom SQL VNN] AND [Data (1)])"])
+def test_supported_network_dependency_shapes(monkeypatch, expression):
+    row = resource()
+    row["scope"]["expression"] = expression
+    monkeypatch.setattr(fci._fci, "_snapshot", Mock(return_value=snapshot("NODE-A", [row])))
+    monkeypatch.setattr(_discovery, "_service", Mock(return_value="running"))
+    assert fci.service_preflight("ERP")["result"] is True
+
+
+@pytest.mark.parametrize("problem", [None, "invalid", "collision", "braced", "missing"])
+def test_only_distinct_well_formed_sql_resource_ids_are_accepted(monkeypatch, problem):
+    row = resource()
+    other = dict(
+        instance="Other", resource="Second engine", group="Other group",
+        resource_id="55555555-2222-3333-4444-555555555555",
+        group_id="66666666-2222-3333-4444-555555555555",
+    )
+    if problem == "invalid":
+        other["resource_id"] = "SECRET"
+    elif problem == "collision":
+        other["group_id"] = row["resource_id"]
+    elif problem == "braced":
+        other["resource_id"] = "{" + row["resource_id"] + "}"
+    elif problem == "missing":
+        del row["scope"]
+    scm = Mock(return_value="running")
+    data = snapshot("NODE-A", [other, row])
+    monkeypatch.setattr(fci._fci, "_snapshot", Mock(return_value=data))
+    monkeypatch.setattr(_discovery, "_service", scm)
+    observed = fci.service_preflight("ERP")
+    assert observed["result"] is (problem is None)
+    assert "SECRET" not in str(observed)
+    if problem:
+        scm.assert_not_called()

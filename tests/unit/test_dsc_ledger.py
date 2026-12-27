@@ -16,6 +16,13 @@ def rows():
     return LEDGER["mappings"](ROOT / "docs/coverage/ledger.tsv")
 
 
+def _gap(rows):
+    # Exercise the gap policy even when every pending feature has a related API.
+    row = next(r for r in rows if r["name"] == "Test-SqlDscRSAccessible")
+    row.update(status="gap", loaders="-", supported="-", test="-", live="-")
+    return row
+
+
 def test_pinned_inventory():
     assert CHECK() == {"class": 7, "mof": 32, "function": 170, "common": 24, "manifest": 3}
 
@@ -161,7 +168,7 @@ def test_qualified_unittest_method(rows):
     [("-", "missing follow-up"), ("7", "scoped issue"), ("51 51", "duplicate follow-up")],
 )
 def test_gap_needs_a_scoped_issue(rows, follow_up, reason):
-    row = next(r for r in rows if r["status"] == "gap")
+    row = _gap(rows)
     row["follow_up"] = follow_up
     with pytest.raises(ValueError, match=reason):
         CHECK(rows)
@@ -180,7 +187,7 @@ def test_gap_cannot_rely_on_a_pending_key(rows, replace_source):
     path = "docs/coverage/README.md"
     text = (ROOT / path).read_text(encoding="utf-8")
     replace_source(path, text + "\n| backlog | pending | Not filed |\n")
-    row = next(r for r in rows if r["status"] == "gap")
+    row = _gap(rows)
     row["follow_up"] = "backlog"
     with pytest.raises(ValueError, match="scoped issue"):
         CHECK(rows)
