@@ -32,7 +32,31 @@ $data = @{
     bindings=@{length=$bindings.Length; application=$bindings.Application;
         certificate_hash=$bindings.CertificateHash; ip_address=$bindings.IPAddress; port=$bindings.Port}
 }
-ConvertTo-Json -InputObject $data -Depth 5 -Compress
+"""
+_STORE = r"""
+$now = [DateTime]::UtcNow
+$data.store = @(foreach ($cert in (Get-ChildItem -LiteralPath 'Cert:\LocalMachine\My')) {
+    if ($certs.CertificateHash -notcontains $cert.Thumbprint) { continue }
+    $eku = @($cert.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.37' })
+    $basic = @($cert.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.19' })
+    $usage = @($cert.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.15' })
+    $leaf = !$basic.Count -or ($basic.Count -eq 1 -and
+        $basic[0].CertificateAuthority -is [bool] -and !$basic[0].CertificateAuthority)
+    # X509KeyUsageFlags.DigitalSignature = 128.
+    $sign = !$usage.Count -or ($usage.Count -eq 1 -and ($usage[0].KeyUsages -band 128))
+    $server = $eku.Count -eq 1 -and ($eku[0].EnhancedKeyUsages.Value -contains '1.3.6.1.5.5.7.3.1')
+    @{
+        certificate_hash=$cert.Thumbprint; has_private_key=$cert.HasPrivateKey
+        time_valid=($cert.NotBefore.ToUniversalTime() -le $now -and $now -lt $cert.NotAfter.ToUniversalTime())
+        server_auth=$server; end_entity=$leaf; signing_allowed=$sign
+    }
+})
+"""
+_JSON = "ConvertTo-Json -InputObject $data -Depth 5 -Compress"
+_CERTIFICATES = r"""
+$certs = Invoke-CimMethod -InputObject $c -MethodName ListSSLCertificates
+if (($certs.HRESULT -isnot [int] -and $certs.HRESULT -isnot [uint32]) -or $certs.HRESULT -ne 0) { exit 1 }
+$data = @{certificates=@{length=$certs.Length; certificate_hash=$certs.CertificateHash}}
 """
 _PORTAL = "ReportServerWebApp"
 _APPS = ("ReportServerWebService", _PORTAL)
@@ -89,9 +113,9 @@ def portal(name):
     return {"name": name, "provider_version": version, "application": _PORTAL}
 
 
-def inventory(name):
+def inventory(name, *, screen=False):
     name = local.product(name)
-    data = local.read(name, _PROPERTIES, _SCRIPT)
+    data = local.read(name, _PROPERTIES, _SCRIPT + (_STORE if screen else "") + _JSON)
     level = data["secure_connection_level"]
     if type(data["initialized"]) is not bool or type(level) is not int or level < 0:
         raise ValueError
@@ -111,6 +135,7 @@ def inventory(name):
         "secure_connection_level": level,
         "tls_verified": None,
         "directories": directories,
+        **({"certificates": _screen(data)} if screen else {}),
         "addresses": addresses,
         "certificate_hashes": [
             _hash(r["certificate_hash"]) for r in _rows(data["certificates"], "certificate_hash")
@@ -149,7 +174,7 @@ def _overlaps(address, other):
     return peer.is_unspecified or peer == address
 
 
-def _binding_target(name, application, ip_address, port, certificate_hash):
+def _binding_target(name, application, ip_address, port, certificate_hash, *, screen=False):
     try:
         app = _app(application)
         ip = _ip(ip_address)
@@ -162,7 +187,7 @@ def _binding_target(name, application, ip_address, port, certificate_hash):
         _port(port)
     except ValueError:
         raise local.Refusal("Expected a web application, specific IP, port and SHA-1 thumbprint") from None
-    state = inventory(name)
+    state = inventory(name, screen=screen)
     if not state["initialized"] or not state["directories"][app]:
         raise local.Refusal("Check initialization and virtual directory")
     if [r["dhcp"] for r in state["addresses"] if r["ip_address"] == ip] != [False]:
@@ -190,12 +215,7 @@ def binding(name, application, ip_address, port, certificate_hash):
     return _preview(state["name"], {} if endpoints else {"add_binding": wanted})
 
 
-def binding_removal(name, application, ip_address, port, certificate_hash, allow_remove):
-    if allow_remove is not True:
-        raise local.Refusal("Even a removal preview requires allow_remove=True")
-    state, wanted, endpoints = _binding_target(name, application, ip_address, port, certificate_hash)
-    if endpoints != [wanted]:
-        raise local.Refusal("Require one exact, existing, unshared binding")
+def _check_sharing(state, application, port):
     if any(
         row["application"] != application
         and row["url"].startswith("https:")
@@ -203,6 +223,15 @@ def binding_removal(name, application, ip_address, port, certificate_hash, allow
         for row in state["reservations"]
     ):
         raise local.Refusal("Another application reserves HTTPS on this port; review sharing")
+
+
+def binding_removal(name, application, ip_address, port, certificate_hash, allow_remove):
+    if allow_remove is not True:
+        raise local.Refusal("Even a removal preview requires allow_remove=True")
+    state, wanted, endpoints = _binding_target(name, application, ip_address, port, certificate_hash)
+    if endpoints != [wanted]:
+        raise local.Refusal("Require one exact, existing, unshared binding")
+    _check_sharing(state, application, port)
     return _preview(state["name"], {"remove_binding": wanted})
 
 
@@ -225,3 +254,68 @@ def removal(name, application, url, allow_remove):
     if not any(u != target and u.startswith("http://") for u in urls):
         raise local.Refusal("Refusing removal of the last HTTP reservation for this application")
     return _preview(state["name"], {"remove_url": {"application": app, "url": target}})
+
+
+def _screen(data):
+    hashes = [_hash(r["certificate_hash"]) for r in _rows(data["certificates"], "certificate_hash")]
+    if len(set(hashes)) != len(hashes) or not isinstance(data["store"], list):
+        raise ValueError
+    checks = ("has_private_key", "time_valid", "server_auth", "end_entity", "signing_allowed")
+    store = {}
+    for row in data["store"]:
+        digest = _hash(row["certificate_hash"])
+        if digest in store or digest not in hashes or any(type(row[k]) is not bool for k in checks):
+            raise ValueError
+        store[digest] = {key: row[key] for key in checks}
+    result = []
+    for digest in hashes:
+        flags = store.get(digest, dict.fromkeys(checks))
+        result.append(
+            {
+                "certificate_hash": digest,
+                "in_store": digest in store,
+                "candidate": all(flags.values()),
+                **flags,
+            }
+        )
+    return result
+
+
+def certificates(name):
+    name = local.product(name)
+    data = local.read(name, [], _CERTIFICATES + _STORE + _JSON)
+    return {"name": name, "certificates": _screen(data), "tls_verified": None}
+
+
+def binding_replacement(
+    name, application, ip_address, port, old_certificate_hash, new_certificate_hash, allow_replace
+):
+    if allow_replace is not True:
+        raise local.Refusal("Even a replacement preview requires allow_replace=True")
+    try:
+        old = _hash(old_certificate_hash)
+        new = _hash(new_certificate_hash)
+        if old == new:
+            raise ValueError
+    except ValueError:
+        raise local.Refusal("Require two distinct SHA-1 thumbprints") from None
+    state, wanted, endpoints = _binding_target(
+        name, application, ip_address, port, new, screen=True
+    )
+    _check_sharing(state, application, port)
+    previous = dict(wanted, certificate_hash=old)
+    if endpoints != [previous] and endpoints != [wanted]:
+        raise local.Refusal("Require one exact, unshared old or desired binding")
+    certs = {row["certificate_hash"]: row for row in state["certificates"]}
+    if not certs[new]["candidate"]:
+        raise local.Refusal("Check new certificate eligibility with win_mssql_rs_web.certificates")
+    changes = {}
+    if endpoints == [previous]:
+        if old not in certs or not certs[old]["has_private_key"]:
+            raise local.Refusal("Require the old WMI certificate with a private key in LocalMachine/My")
+        changes["replace_binding"] = {"old": previous, "new": wanted}
+    return {
+        **_preview(state["name"], changes),
+        "http_sys_ownership_verified": None,
+        "comment": "Review only; check all HTTP.sys consumers and effective TLS separately",
+    }

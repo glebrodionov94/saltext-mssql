@@ -122,6 +122,61 @@ def test_runner(loaders):
     assert report["slow"]["compliant"] is None
 
 
+def test_missing_execution_refuses_each_state(loaders):
+    states = salt.loader.states(loaders.opts, loaders.modules, loaders.utils, loaders.serializers)
+    checked = set()
+    for key in CONTRACT["states"]:
+        name = key.split(".")[0]
+        if name in checked:
+            continue
+        namespace = inspect.unwrap(states[key]).__globals__
+        guard = namespace["__virtual__"]
+        assert states.run(guard) == name
+        with patch.dict(namespace, {"__salt__": {}}):
+            allowed, reason = guard()
+            assert allowed is False and reason, name
+        checked.add(name)
+    assert checked
+
+
+def test_master_runner_stream_without_transport(loaders):
+    # Salt's real cmd_iter processes publication and returns. Its event and
+    # transport boundaries are inert: no live master, minion or database.
+    from unittest.mock import MagicMock
+
+    from salt.client import LocalClient
+
+    config = WORK / "conf/master"
+    config.write_text(
+        json.dumps({"root_dir": str(WORK), "id": "isolated-master", "interface": "127.0.0.1"}),
+        encoding="utf-8",
+    )
+    opts = salt.config.master_config(str(config))
+    assert opts["__role"] == "master" and opts["id"] == "isolated-master"
+    for key in ("cachedir", "pki_dir", "sock_dir", "log_file", "extension_modules"):
+        assert Path(opts[key]).resolve().is_relative_to(WORK), key
+    client = MagicMock()
+    client.__enter__.return_value = client
+    client.event.cpub = False
+    client.cmd_iter = LocalClient.cmd_iter.__get__(client, LocalClient)
+    client._get_timeout.return_value = 3
+    client.run_job.return_value = {"jid": "123", "minions": ["001", "late", "bad"]}
+    reply = {"result": True, "instances": [{"name": "DEV", "probe_status": "available"}]}
+    client.get_iter_returns.return_value = iter(
+        [{"001": {"ret": reply}}, {"bad": {"retcode": 1, "ret": "private-sentinel"}}]
+    )
+    with patch("salt.client.get_local_client", return_value=client) as factory:
+        runner = salt.loader.runner(opts, whitelist=["win_mssql", "win_mssql_mod"])
+        check_functions("runners", runner)
+        targets = ["001", "late", "bad", "missing"]
+        report = runner["win_mssql.status"](targets, expr_form="list", timeout=3)
+    assert factory.call_args.kwargs["mopts"]["__role"] == "master"
+    assert client.run_job.call_args.args[:2] == (targets, "win_mssql.inventory")
+    assert [report[x]["outcome"] for x in targets] == ["success", "timed_out", "failed", "missing"]
+    assert report["001"]["healthy"] is True and "private-sentinel" not in str(report)
+    client.event.close_pub.assert_called_once_with()
+
+
 def test_returner(loaders, monkeypatch):
     monkeypatch.setenv("ProgramData", str(WORK))
     path = WORK / "returns.jsonl"

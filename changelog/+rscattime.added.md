@@ -1,0 +1,1 @@
+Add guarded local SSRS/PBIRS catalog timeout management with a Salt state, preview, explicit consent and per-method verification. Show validated upgrade script inputs without generating or running SQL. Native qualification remains pending.

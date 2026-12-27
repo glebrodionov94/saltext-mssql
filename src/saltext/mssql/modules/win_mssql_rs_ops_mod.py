@@ -1,11 +1,12 @@
-"""Read-only local report service diagnostics."""
+"""Local report service diagnostics and guarded lifecycle operations."""
 
 import contextlib
 
 from saltext.mssql.utils import _connection
 from saltext.mssql.utils import _rs_catalog_provider as _catalog
-from saltext.mssql.utils import _rs_ops_provider as _local
 from saltext.mssql.utils import _rs_ops as _ops
+from saltext.mssql.utils import _rs_ops_provider as _local
+from saltext.mssql.utils import _rs_service as _service
 from saltext.mssql.utils._platform import is_windows
 
 __virtualname__ = "win_mssql_rs_ops"
@@ -15,6 +16,23 @@ def __virtual__():
     if not is_windows():
         return False, "Report diagnostics require a local Windows Minion"
     return __virtualname__
+
+
+def service(name, status, timeout=60, confirm=False, test=False):
+    """
+    Ensure the local SSRS or PBIRS Windows service is running or stopped.
+
+    Return result, changes and a comment. A stop requires confirm=True.
+    Use test=True to preview without writing. Timeout is 1-300 seconds.
+    This does not change startup mode or configure the web service.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_rs_ops.service name=SSRS status=running test=True
+    """
+    return _service.control(name, status, timeout, confirm, test)
 
 
 def diagnostics(name="SSRS", limit=32):
@@ -97,3 +115,37 @@ def execution_summary(database, name="SSRS", hours=24):
         "succeeded": succeeded,
         "other": total - succeeded,
     }
+
+
+def restart(name, timeout=60, confirm=False, test=False):
+    """
+    Restart an already running local SSRS or PBIRS Windows service once.
+
+    Return result, changes and a comment. Requires confirm=True. Without
+    test=True every invocation interrupts service. One 1-300 second wait
+    budget covers stop and start. Inspect the service after any failure.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_rs_ops.restart name=PBIRS confirm=True test=True
+    """
+    return _service.control(name, "running", timeout, confirm, test, restart=True)
+
+
+def web_service(name, enabled, confirm=False, test=False):
+    """
+    Ensure the report Web service flag through local native-mode CIM.
+
+    Return result, changes and a comment. Requires confirm=True, a running
+    Windows service and an initialized instance. Preview with test=True.
+    This neither tests HTTP accessibility nor manages portal URLs.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_rs_ops.web_service name=SSRS enabled=True confirm=True test=True
+    """
+    return _service.web(name, enabled, confirm, test)

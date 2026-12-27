@@ -183,3 +183,14 @@ A failed SQL probe retains local facts with `probe_status: unavailable`.
 `s3_status` is supported, unsupported or unknown from version and edition;
 unknown never authorizes S3. The backup provider checks live metadata and
 returns unavailable if it cannot be read. Capability is not proof of access.
+
+### Report service controls and qualification boundaries
+
+- [Local service actions](rs-ops.md) and [catalog timeouts](rs-catalog.md)
+  have provider-double tests, not installed-product certification. The web
+  service is separate from the Windows service; restart is an explicit action.
+- [Certificate replacement](rs-web.md) is a plan only. A matching thumbprint
+  alone does not establish HTTP.sys ownership or a successful handshake.
+- [Restore](restore.md) checks data checkpoints, offset stability and destination
+  history. [Environment reports](native-qualification.md) distinguish missing
+  SQL versions from evidence for the installed build.

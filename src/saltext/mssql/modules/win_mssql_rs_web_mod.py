@@ -7,8 +7,10 @@ from saltext.mssql.utils._platform import is_windows
 __virtualname__ = "win_mssql_rs_web"
 __load__ = [
     "info",
+    "certificates",
     "portal_application_name",
     "plan_binding",
+    "plan_binding_replacement",
     "plan_binding_removal",
     "plan_url_removal",
 ]
@@ -108,5 +110,61 @@ def plan_url_removal(name, application, url, allow_remove=False):
     """
     try:
         return _rs_web.removal(name, application, url, allow_remove)
+    except Exception as exc:
+        return _rs_web_provider.failure(exc)
+
+
+def certificates(name="SSRS"):
+    """Return local WMI certificate hashes screened against LocalMachine/My.
+
+    Return result=False on read errors. A candidate has a private key, is
+    time-valid, has explicit server authentication EKU and passes basic
+    constraints and signature usage screening. No key access, chain,
+    endpoint identity or effective TLS is verified.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_rs_web.certificates name=SSRS
+    """
+    try:
+        return {"result": True, **_rs_web.certificates(name)}
+    except Exception as exc:
+        return _rs_web_provider.failure(exc)
+
+
+
+def plan_binding_replacement(
+    name,
+    application,
+    ip_address,
+    port,
+    old_certificate_hash,
+    new_certificate_hash,
+    allow_replace=False,
+):
+    """Review a local TLS certificate change; never write or probe an endpoint.
+
+    Require allow_replace=True and distinct public SHA-1 thumbprints. Return
+    result=None for an exact old binding, True for the desired binding or
+    False on refusal. Local WMI cannot establish exclusive HTTP.sys ownership.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_rs_web.plan_binding_replacement name=SSRS application=ReportServerWebService ip_address=192.0.2.1 port=443 old_certificate_hash=abababababababababababababababababababab new_certificate_hash=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd allow_replace=True
+    """
+    try:
+        return _rs_web.binding_replacement(
+            name,
+            application,
+            ip_address,
+            port,
+            old_certificate_hash,
+            new_certificate_hash,
+            allow_replace,
+        )
     except Exception as exc:
         return _rs_web_provider.failure(exc)

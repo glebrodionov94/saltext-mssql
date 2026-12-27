@@ -242,6 +242,9 @@ def _validate_chain(headers, source, stop, major):
         require(row["BackupStartDate"] <= row["BackupFinishDate"] and
                 (not finish or finish <= row["BackupFinishDate"]), "Invalid backup chronology")
         finish = row["BackupFinishDate"]
+        if kind in (1, 5):
+            require(first <= _lsn(row["CheckpointLSN"]) < last,
+                    "Data checkpoint outside backup LSN range")
         if kind == 5:
             require(full["IsCopyOnly"] is False and row["IsCopyOnly"] is False
                     and _guid(row["DifferentialBaseGUID"]) == _guid(full["BackupSetGUID"])
@@ -267,6 +270,21 @@ def _validate_chain(headers, source, stop, major):
     require(not stop or has_logs, "STOPAT requires logs")
 
 
+def _check_stop_zone(conn, zone, stop_at):
+    # SQL normalizes gaps and chooses one side of a fold. A bare STOPAT cannot
+    # express that choice. Keep a conservative one-day margin on both sides.
+    rows = _query(conn, """
+        DECLARE @zone nvarchar(128) = ?, @point datetime2(0) = CONVERT(datetime2(0), ?, 126);
+        SELECT DATEPART(TZOFFSET, DATEADD(day, -1, @point) AT TIME ZONE @zone) AS before_offset,
+               DATEPART(TZOFFSET, DATEADD(day, 1, @point) AT TIME ZONE @zone) AS after_offset
+        FROM sys.time_zone_info WHERE name = @zone
+    """, (zone, stop_at))
+    require(len(rows) == 1 and type(rows[0]["before_offset"]) is int
+            and type(rows[0]["after_offset"]) is int
+            and rows[0]["before_offset"] == rows[0]["after_offset"],
+            "STOPAT requires a known time zone without a nearby clock change")
+
+
 def _server(conn):
     info, = _query(conn, """
         SELECT CONVERT(nvarchar(128), SERVERPROPERTY('ProductVersion')) AS product_version,
@@ -286,6 +304,8 @@ def preflight(conn, report, name, source_database, media, move, stop_at):
     headers = [_header(conn, item) for item in media]
     _validate_chain(headers, source_database, _stop_time(stop_at),
                     int(info["product_version"].partition(".")[0]))
+    if stop_at is not None:
+        _check_stop_zone(conn, headers[0]["TimeZone"], stop_at)
     for number, (item, header) in enumerate(zip(media, headers), 1):
         kind = {1: "full", 5: "differential", 2: "log"}[header["BackupType"]]
         files = _file_rows(conn, item)
@@ -342,6 +362,17 @@ def _check_history(conn, name, step, watermark):
     return row["restore_history_id"]
 
 
+def _check_latest_restore(conn, name, watermark):
+    # Another log restore can leave the database ID, state and MOVE paths unchanged.
+    # Count media restores only, not VERIFYONLY or standalone recovery.
+    latest, = _query(conn, """
+        SELECT MAX(restore_history_id) AS watermark FROM msdb.dbo.restorehistory
+        WHERE destination_database_name = ? AND restore_type IN ('D', 'I', 'L')
+          AND backup_set_id IS NOT NULL
+    """, (name,))
+    require(latest["watermark"] == watermark, "Target restore history changed")
+
+
 def _complete(report, number):
     report["completed_steps"].append(number)
     report["last_verified_step"] = number
@@ -363,6 +394,7 @@ def apply(conn, report, name, media, move, headers):
             _vacant(conn, name, move)
         else:
             _check_target(conn, name, move, "RESTORING", database_id)
+            _check_latest_restore(conn, name, watermark)
         action = "LOG" if step["type"] == "log" else "DATABASE"
         sql = f"RESTORE {action} {target} " + _from(item) + _options(item) + ", NORECOVERY"
         sql += _move_sql(step["move"])
@@ -377,9 +409,11 @@ def apply(conn, report, name, media, move, headers):
 
     report.update(phase="recovery", step=len(media) + 1)
     _check_target(conn, name, move, "RESTORING", database_id)
+    _check_latest_restore(conn, name, watermark)
     _query(conn, f"RESTORE DATABASE {target} WITH RECOVERY")
     report["phase"] = "checks"
     _check_target(conn, name, move, "ONLINE", database_id)
+    _check_latest_restore(conn, name, watermark)
     report["checks"] = dict(database_id=database_id, state="ONLINE", files_match=True)
     report["recovered"] = True
     _complete(report, report["step"])

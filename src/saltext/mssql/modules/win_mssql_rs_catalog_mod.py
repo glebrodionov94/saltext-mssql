@@ -1,4 +1,4 @@
-"""Inspect local report catalog metadata without accessing SQL or executing WMI methods."""
+"""Review local report catalog metadata and reconcile catalog timeouts."""
 
 from saltext.mssql.utils import _rs_catalog_provider
 from saltext.mssql.utils._platform import is_windows as _is_windows
@@ -34,9 +34,6 @@ def info(name="SSRS"):
         salt-call --local win_mssql_rs_catalog.info name=SSRS
     """
     return _rs_catalog_provider.inspect(name, _METHODS)
-
-
-_TIMEOUTS = {"logon_timeout": "SetDatabaseLogonTimeout", "query_timeout": "SetDatabaseQueryTimeout"}
 
 
 def _binding(report, action, database, instance):
@@ -75,7 +72,8 @@ def plan(
 
     Use create or rebind with both local target names, timeouts with one or
     both positive timeout values in seconds, or rights, initialize or upgrade
-    without options. A successful review is not authorization to apply.
+    without options. Upgrade shows candidate script inputs only and stays
+    blocked. A successful review is not authorization to apply.
 
     CLI Example:
 
@@ -96,7 +94,7 @@ def plan(
         type(v) is not int or not 1 <= v < 2**31 for v in requested.values()
     ):
         return _rs_catalog_provider.failure("Use positive integer seconds up to 2147483647 only with timeouts")
-    report = info(name)
+    report = _rs_catalog_provider.inspect(name, _METHODS, upgrade=action == "upgrade")
     if not report["result"]:
         return report
     state = report["catalog"]
@@ -112,10 +110,13 @@ def plan(
             ["Verify service identity, actual grants and least privilege on both databases"],
         )
     if action == "upgrade":
+        blockers = ["Source schema and target version compatibility are unverified"]
+        if not report["script_inputs"]:
+            blockers.append("Missing or malformed Report Server Version")
         return _rs_catalog_provider.review(
             report, action, ["GenerateDatabaseUpgradeScript"],
             ["Qualify the vendor upgrade path and rehearse database and key recovery"],
-            blockers=["Source schema and target version compatibility are unverified"],
+            blockers=blockers,
         )
     if action == "initialize":
         needed = not state["initialized"]
@@ -129,6 +130,28 @@ def plan(
         for key, value in requested.items() if value != state[key]
     }
     return _rs_catalog_provider.review(
-        report, action, [_TIMEOUTS[key] for key in diff],
+        report, action, [_rs_catalog_provider.TIMEOUTS[key] for key in diff],
         ["Confirm workload limits and controlled restart requirements"], diff,
     )
+
+
+def manage_timeouts(name="SSRS", logon_timeout=None, query_timeout=None, confirm=False, test=False):
+    """
+    Reconcile local catalog timeout seconds. Return result, changes and comment or error.
+
+    Preview returns None for drift. Writes require confirm=True and an initialized
+    local service account binding. A failed operation may have partial changes.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_rs_catalog.manage_timeouts name=SSRS query_timeout=60 test=True
+    """
+    if type(confirm) is not bool or type(test) is not bool:
+        return _rs_catalog_provider.failure("Use Boolean confirm and test")
+    requested = {"logon_timeout": logon_timeout, "query_timeout": query_timeout}
+    requested = {k: v for k, v in requested.items() if v is not None}
+    if not requested or any(type(v) is not int or not 1 <= v < 2**31 for v in requested.values()):
+        return _rs_catalog_provider.failure("Provide positive integer seconds up to 2147483647")
+    return _rs_catalog_provider.reconcile(name, requested, confirm, test)

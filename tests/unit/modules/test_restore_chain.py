@@ -59,6 +59,7 @@ class Server:
         self.closed = False
         self.fail_after = None
         self.admin = 1
+        self.offsets = (0, 0)
         self.bad_history = None
         self.final_state = "ONLINE"
         self.bad_files = False
@@ -79,6 +80,11 @@ class Server:
             return self.headers
         if sql.startswith("RESTORE FILELISTONLY"):
             return self.files
+        if "AT TIME ZONE" in sql:
+            self.zone_args = args
+            if self.offsets is None:
+                return []
+            return [dict(before_offset=self.offsets[0], after_offset=self.offsets[1])]
         if "SERVERPROPERTY" in sql:
             return [dict(product_version="16.0.1000.6", edition=self.edition, admin=self.admin)]
         if "sys.dm_os_file_exists" in sql:
@@ -90,12 +96,15 @@ class Server:
         if sql.startswith("RESTORE VERIFYONLY"):
             return []
         if "MAX(restore_history_id)" in sql:
+            if "destination_database_name" in sql:
+                assert args == ("Lab",)
+                return [dict(watermark=100 + sum("NORECOVERY" in sql for sql in self.writes))]
             return [dict(watermark=100)]
         n = len(self.writes)
         if "msdb.dbo.restorehistory" in sql:
             return [dict(restore_history_id=100 + n, recovery=False,
                          backup_set_uuid=guid(90 if n == self.bad_history else 1 + n),
-                         stop_at=at(35) if n in (3, 4) else None)]
+                         stop_at=at(35) if "STOPAT =" in self.writes[-1] else None)]
         if "sys.databases" in sql:
             state = self.final_state if self.writes[-1].endswith("WITH RECOVERY") else "RESTORING"
             return [dict(database_id=8, state_desc=state, name="Lab", logical_name=key,
@@ -395,8 +404,81 @@ def test_disk_without_stop_on_older_media(monkeypatch):
     assert result["plan"][0]["device"] == "DISK"
 
 
+def test_data_checkpoint_can_follow_first_lsn_without_stop(monkeypatch):
+    server = Server()
+    for row in server.headers:
+        row.update(SoftwareVersionMajor=15, TimeZone=None, LastValidRestoreTime=None)
+    server.headers[0]["CheckpointLSN"] = BASE + 1
+    server.headers[1]["DatabaseBackupLSN"] = BASE + 1
+    server.headers[1]["CheckpointLSN"] = BASE + 19
+    result = call(monkeypatch, server, stop_at=None, test=False, confirm=True)
+    assert result["result"] and result["last_verified_step"] == 5
+    assert not any("AT TIME ZONE" in sql or "STOPAT" in sql for sql in server.sql)
+
+
 def test_windows_only(monkeypatch):
     monkeypatch.setattr(restore, "_is_windows", lambda: False)
     assert restore.__virtual__()[0] is False
     monkeypatch.setattr(restore, "_is_windows", lambda: True)
     assert restore.__virtual__() == "win_mssql_restore"
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("checkpoint", [None, BASE - 1, BASE + 20, float(BASE)])
+def test_data_checkpoint_must_be_inside_backup(monkeypatch, index, checkpoint):
+    server = Server()
+    server.headers[index]["CheckpointLSN"] = checkpoint
+    # Even a matching differential reference cannot legitimize an impossible checkpoint.
+    if index == 0:
+        server.headers[1]["DatabaseBackupLSN"] = checkpoint
+    result = call(monkeypatch, server, test=False, confirm=True)
+    assert not result["result"] and result["phase"] == "metadata"
+    assert not server.writes and not result["verified_media"]
+
+
+@pytest.mark.parametrize("after", [1, 4, 5])
+def test_unplanned_restore_stops_chain_even_if_paths_and_state_match(monkeypatch, after):
+    server = Server()
+    query = server.query
+    reads = 0
+
+    def competing_restore(sql, args):
+        nonlocal reads
+        rows = query(sql, args)
+        if "sys.databases" in sql and len(server.writes) == after:
+            reads += 1
+        # First RESTORING read verifies our write; the next guards a new operation.
+        if "msdb.dbo.restorehistory" in sql and reads >= (1 if after == 5 else 2):
+            return [dict(watermark=999, restore_history_id=999, backup_set_uuid=guid(90),
+                         recovery=False, stop_at=None)]
+        return rows
+
+    monkeypatch.setattr(server, "query", competing_restore)
+    result = call(monkeypatch, server, test=False, confirm=True)
+    assert result["result"] is False and result["recovered"] is None
+    assert len(server.writes) == after
+    assert result["completed_steps"] == list(range(1, min(after, 4) + 1))
+    assert result["last_verified_step"] == min(after, 4)
+    assert result["error"] == "Target restore history changed"
+
+
+@pytest.mark.parametrize("stop,offsets", [
+    ("2026-03-08T02:35:00", (-480, -420)),  # skipped local hour
+    ("2026-11-01T01:35:00", (-420, -480)),  # repeated local hour
+    ("2026-03-01T10:35:00", None),  # zone unknown on target
+    ("2026-03-01T10:35:00", (0, False)),  # incomplete offset evidence
+])
+def test_stop_requires_unambiguous_source_clock(monkeypatch, stop, offsets):
+    server = Server()
+    point = datetime.fromisoformat(stop)
+    for row in server.headers:
+        row["TimeZone"] = "Pacific Standard Time"
+        for key in ("BackupStartDate", "BackupFinishDate", "LastValidRestoreTime"):
+            if row[key]:
+                row[key] = point.replace(minute=row[key].minute)
+    server.offsets = offsets
+    result = call(monkeypatch, server, stop_at=stop, test=False, confirm=True)
+    assert server.zone_args == ("Pacific Standard Time", stop)
+    assert result["error"] == "STOPAT requires a known time zone without a nearby clock change"
+    assert result["phase"] == "metadata" and not result["result"]
+    assert not result["verified_media"] and not server.writes
