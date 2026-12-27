@@ -1,0 +1,50 @@
+name: Installed Salt loaders
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installed-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  installed:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: Build and verify one wheel without a master or SQL Server
+        shell: pwsh
+        run: |
+          $dist = Join-Path $env:RUNNER_TEMP 'wheelhouse'
+          python -m pip wheel --no-deps --wheel-dir $dist .
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $wheel = @(Get-ChildItem -LiteralPath $dist -Filter '*.whl' -File)
+          if ($wheel.Count -ne 1) { throw 'Expected one wheel' }
+
+          # Resolve the same [tests] extra as CI, then remove the seed install.
+          # Only check_loaders.py's private installation may expose the extension.
+          python -m pip install "$($wheel[0].FullName)[tests]"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pip uninstall -y saltext.mssql
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/check_loaders.py $wheel[0].FullName --work-dir $env:RUNNER_TEMP
+          exit $LASTEXITCODE

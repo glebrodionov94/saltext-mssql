@@ -21,7 +21,10 @@ _____________
     win_mssql_agent_schedule_mod
     win_mssql_alias_mod
     win_mssql_always_on_mod
+    win_mssql_audit_mod
     win_mssql_backup_mod
+    win_mssql_backup_policy_mod
+    win_mssql_backup_schedule_mod
     win_mssql_configuration_mod
     win_mssql_database_default_location_mod
     win_mssql_database_mail_mod
@@ -45,4 +48,5 @@ _____________
     win_mssql_secure_connection_mod
     win_mssql_service_account_mod
     win_mssql_service_mod
+    win_mssql_storage_mod
     win_mssql_trace_flag_mod

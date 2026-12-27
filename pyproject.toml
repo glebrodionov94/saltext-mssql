@@ -1,7 +1,7 @@
 [build-system]
 requires = [
     "wheel",
-    "setuptools>=50.3.2",
+    "setuptools>=61",
     "setuptools_scm[toml]>=3.4",
 ]
 build-backend = "setuptools.build_meta"
@@ -23,7 +23,6 @@ keywords = [
 license = {text = "Apache Software License"}
 classifiers = [
     "Programming Language :: Python",
-    "Programming Language :: Cython",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.11",
@@ -97,15 +96,11 @@ tests = [
 [tool.setuptools]
 zip-safe = false
 include-package-data = true
-platforms = ["any"]
+platforms = ["Windows"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
 exclude = ["tests"]
-
-[tool.distutils.bdist_wheel]
-# Use this option if your package is pure-python
-universal = 1
 
 [tool.distutils.sdist]
 owner = "root"

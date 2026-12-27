@@ -1,49 +1,73 @@
-``saltext-mssql``: Integrate Salt with Microsoft SQL Server
-===========================================================
+``saltext-mssql``: Manage local SQL Server instances with Salt
+==============================================================
 
-Windows-only Salt Extension for local Microsoft SQL Server management
+The Windows Minion manages an installed Database Engine on its own host.
+The Master coordinates Minions; it does not connect to SQL Server.
 
-.. toctree::
-  :maxdepth: 2
-  :caption: Guides
-  :hidden:
-
-  topics/installation
-  topics/architecture
-  topics/feature-matrix
-  topics/security
-  topics/permissions
-  topics/configuration
-  topics/instance-settings
-  topics/windows-host
-  topics/agent
-  topics/agent-jobs
-  topics/always-on
-  topics/distribution-reporting
+Start with :doc:`topics/support` to check the evidence for your environment.
+Review :doc:`topics/operations` before applying changes. A documented API
+is not proof that a particular deployment has passed a live test.
 
 .. toctree::
-  :maxdepth: 2
-  :caption: Provided Modules
-  :hidden:
+   :maxdepth: 1
+   :caption: Getting started
 
-  ref/beacons/index
-  ref/grains/index
-  ref/modules/index
-  ref/returners/index
-  ref/runners/index
-  ref/states/index
-  ref/utils/index
+   topics/support
+   topics/installation
+   topics/architecture
+   topics/migration
+   topics/feature-matrix
+   topics/examples
 
 .. toctree::
-  :maxdepth: 2
-  :caption: Reference
-  :hidden:
+   :maxdepth: 1
+   :caption: Administration
 
-  changelog
+   topics/operations
+   topics/security
+   topics/query
+   topics/principals
+   topics/permissions
+   topics/audit
+   topics/configuration
+   topics/instance-settings
+   topics/windows-host
+   topics/storage
 
+.. toctree::
+   :maxdepth: 1
+   :caption: Automation and recovery
 
-Indices and tables
-==================
+   topics/agent
+   topics/agent-jobs
+   topics/backup-policy
+   topics/restore
+   topics/always-on
+   topics/distribution-reporting
+   topics/monitoring
+   topics/fleet
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Qualification
+
+   topics/loader-checks
+   topics/native-qualification
+   topics/lab-gates
+   coverage/README
+
+.. toctree::
+   :maxdepth: 1
+   :caption: API reference
+
+   ref/modules/index
+   ref/states/index
+   ref/grains/index
+   ref/beacons/index
+   ref/runners/index
+   ref/returners/index
+   ref/utils/index
+   changelog
 
 * :ref:`genindex`
 * :ref:`modindex`
