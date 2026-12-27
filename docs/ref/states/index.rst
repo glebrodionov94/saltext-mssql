@@ -61,3 +61,5 @@ _____________
     win_mssql_network_mod
     win_mssql_rs_identity_mod
     win_mssql_instance_mod
+    win_mssql_agent_mail_mod
+    win_mssql_tempdb_mod

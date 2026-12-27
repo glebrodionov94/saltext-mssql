@@ -6,6 +6,36 @@ A login can still have effective access through a role, ownership or another
 scope after a direct grant is revoked. None of these states adds a role member,
 creates a user or starts an endpoint.
 
+## List direct permissions
+
+```bash
+salt-call --local win_mssql_permission.list
+salt-call --local win_mssql_permission.list instance_name=DEV database=ERP
+salt-call --local win_mssql_permission.list database=ERP principal=Reports
+```
+
+Omit `database` for server permissions only. Supply one database name (even
+`master`) for database permissions only. `principal` filters the grantee by
+name using SQL equality under the catalog collation, not a wildcard pattern.
+The module binds this value and reads the permission and principal catalogs
+in one query after two version and visibility checks. It reads no user data.
+
+A successful result includes `scope` (`server` or `database`), `database`
+(null for server scope), `visibility: visible_only` and a `permissions` list.
+Each row preserves `class`, `class_desc`, `major_id`, `minor_id`,
+`grantee_principal_id`, `grantee_name`, `grantor_principal_id`, `grantor_name`,
+`permission_name`, `state` and `state_desc`. States include grant (`G`), grant
+with grant option (`W`), deny (`D`) and recorded revoke exceptions (`R`),
+not a history of revocations. For `OBJECT_OR_COLUMN`, a nonzero `minor_id`
+identifies a column. The list does not expand roles or compute effective rights.
+
+The visibility check requires `VIEW ANY DEFINITION` on the server or
+`VIEW DEFINITION` on the database. On SQL Server 2022 and later it checks
+`VIEW ANY SECURITY DEFINITION` or `VIEW SECURITY DEFINITION` respectively.
+A failed check returns `result: false`, not an empty inventory. Metadata can
+still be filtered: names may be null, and an empty list proves neither that
+a principal exists nor that it has no rights.
+
 ## Examples
 
 The following SLS assumes the principals and targets already exist. Set

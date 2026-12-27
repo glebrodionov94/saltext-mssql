@@ -84,7 +84,11 @@ def test_preflight_entire_file(script, provider, text):
     provider.assert_not_called()
 
 
-def test_one_session(script, provider):
+def test_one_session(script, provider, monkeypatch):
+    from saltext.mssql.utils import _script_file
+
+    # Equal clock ticks: (224.2 + 300) - 224.2 rounds just above 300.
+    monkeypatch.setattr(_script_file, "monotonic", lambda: 224.2)
     first = "SELECT 'a''\nGO\n:r\nb', [a]]\nGO\nb], \"a\nGO\nb\"\n/* /* */\nGO\n*/\n"
     last = "PRINT '$(ESCAPE_SQUOTE(JOBID))'"
     script.return_value = (first + "gO 2 -- twice\r\n" + last).encode()

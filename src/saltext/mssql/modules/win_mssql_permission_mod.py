@@ -7,12 +7,62 @@ from saltext.mssql.utils._connection import connect
 from saltext.mssql.utils._platform import is_windows
 
 __virtualname__ = "win_mssql_permission"
+__func_alias__ = {"list_": "list"}
 
 
 def __virtual__():
     if not is_windows():
         return False, "win_mssql_permission requires a Windows Minion"
     return __virtualname__
+
+
+def list_(database=None, instance_name="MSSQLSERVER", principal=None):
+    """
+    Return ``result`` and visible direct ``permissions``, not effective rights.
+
+    Omit ``database`` for server permissions or name one database. The optional
+    ``principal`` filters the grantee. An empty list does not prove absence.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_permission.list database=ERP principal=Reports
+    """
+    try:
+        scope = "server" if database is None else "database"
+        # Target requires a name for validation; only the caller's filter reaches SQL.
+        target = perms.Target(scope, "public" if principal is None else principal, database)
+        with closing(connect(instance_name, __pillar__, 10, database or "master")) as conn:
+            try:
+                perms.check_visibility(conn, target)
+            except PermissionError:
+                return {"result": False, "error": "Insufficient permission metadata visibility"}
+            sql = f"""SELECT p.class, p.class_desc, p.major_id, p.minor_id,
+                            p.grantee_principal_id, grantee.name AS grantee_name,
+                            p.grantor_principal_id, grantor.name AS grantor_name,
+                            p.permission_name, p.state, p.state_desc
+                     FROM {target.catalog} AS p
+                     LEFT JOIN sys.{scope}_principals AS grantee
+                       ON grantee.principal_id = p.grantee_principal_id
+                     LEFT JOIN sys.{scope}_principals AS grantor
+                       ON grantor.principal_id = p.grantor_principal_id"""
+            params = ()
+            if principal is not None:
+                sql += " WHERE grantee.name = ?"
+                params = (principal,)
+            sql += """ ORDER BY p.grantee_principal_id, p.class, p.major_id, p.minor_id,
+                                p.permission_name, p.grantor_principal_id, p.state"""
+            rows = perms.execute_query(conn, sql, params)["rows"]
+            return {
+                "result": True,
+                "scope": target.scope,
+                "database": database,
+                "visibility": "visible_only",
+                "permissions": rows,
+            }
+    except Exception:
+        return {"result": False, "error": "Could not inspect direct permissions"}
 
 
 def info(

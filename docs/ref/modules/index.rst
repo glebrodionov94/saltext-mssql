@@ -55,3 +55,4 @@ _________________
     win_mssql_memory_mod
     win_mssql_maxdop_mod
     win_mssql_tempdb_mod
+    win_mssql_agent_mail_mod

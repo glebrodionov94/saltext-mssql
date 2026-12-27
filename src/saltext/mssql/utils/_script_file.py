@@ -138,8 +138,8 @@ def _batches(text):
     return batches
 
 
-def _remaining(deadline):
-    seconds = math.ceil(deadline - monotonic())
+def _remaining(start, timeout):
+    seconds = timeout - math.floor(monotonic() - start)
     if seconds <= 0:
         raise TimeoutError
     return seconds
@@ -179,7 +179,7 @@ def run(salt, pillar, source, database, instance_name, saltenv, encoding, timeou
             result.update(result=True, comment="SQL file parsed; no SQL executed.")
             return result
         result["comment"] = "SQL session could not be opened; no batches submitted."
-        deadline = monotonic() + timeout
+        start = monotonic()
         with closing(_connection.connect(instance_name, pillar, timeout, database)) as conn:
             for index, batch in enumerate(batches, 1):
                 result["comment"] = (
@@ -187,12 +187,12 @@ def run(salt, pillar, source, database, instance_name, saltenv, encoding, timeou
                     "Verify server state before retrying."
                 )
                 # pyodbc copies the statement timeout at cursor creation.
-                conn.timeout = _remaining(deadline)
+                conn.timeout = _remaining(start, timeout)
                 with closing(conn.cursor()) as cursor:
                     cursor.execute(batch)
                     while cursor.nextset():
-                        _remaining(deadline)
-                    _remaining(deadline)
+                        _remaining(start, timeout)
+                    _remaining(start, timeout)
     except Exception:
         return result
     result.update(result=True, comment="SQL file executed successfully.")

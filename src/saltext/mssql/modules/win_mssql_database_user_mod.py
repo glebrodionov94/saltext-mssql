@@ -1,5 +1,8 @@
 """Inspect SQL Server database users visible to the current connection."""
 
+from saltext.mssql.utils import _security
+from saltext.mssql.utils._connection import connect as _connect
+from saltext.mssql.utils._sql import execute_query as _execute_query
 from saltext.mssql.utils._platform import is_windows
 
 __virtualname__ = "win_mssql_database_user"
@@ -47,3 +50,45 @@ def info(name, database, instance_name="MSSQLSERVER", include_roles=False):
     if reply.get("result") is True and (reply.get("user") or {}).get("user_type") == "DATABASE_ROLE":
         return {"result": True, "exists": False, "user": None}
     return reply
+
+
+def orphaned(database, instance_name="MSSQLSERVER"):
+    """Return ``database`` and ``users`` (name only) for missing SQL login SIDs.
+
+    Requires VIEW ANY DEFINITION and database VIEW DEFINITION without
+    individual metadata denials. Failure returns ``result=False`` and ``error``.
+    This read-only check excludes contained users and Windows principals.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_database_user.orphaned database=Sales instance_name=ERP
+    """
+    try:
+        _security.ident(database)
+        conn = _connect(instance_name, __pillar__, 5, database)
+        try:
+            def query(sql, params=(), scope=None):
+                return _execute_query(conn, sql, params)["rows"]
+
+            _security.inspect_scope(query, None, {})
+            _security.inspect_scope(query, database, {})
+            result = _execute_query(conn, """
+                SELECT dp.name
+                FROM sys.database_principals AS dp
+                LEFT JOIN sys.server_principals AS sp ON sp.sid = dp.sid AND sp.type = 'S'
+                WHERE dp.type = 'S' AND dp.authentication_type = 1
+                  AND dp.principal_id > 4 AND dp.sid IS NOT NULL AND sp.sid IS NULL
+                ORDER BY dp.name
+            """, ())
+            if result["columns"] != ["name"]:
+                raise _security.Refusal("Invalid principal catalog projection")
+            names = [{"name": row["name"]} for row in result["rows"]]
+            return {"result": True, "database": database, "users": names}
+        finally:
+            conn.close()
+    except _security.Refusal:
+        return {"result": False, "error": "Cannot verify database, catalog or metadata visibility"}
+    except Exception:
+        return {"result": False, "error": "Unable to read principal catalog"}

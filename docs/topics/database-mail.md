@@ -12,7 +12,13 @@ salt-call --local win_mssql_database_mail.manage name=Ops profile_name=Alerts em
 Use the exact account and profile names. A case, spacing, width or accent
 collision can cause refusal even on a case-sensitive server. The collision
 check does not emulate every SQL collation. Do not manage lookalike names.
-`info` reports whether a stored SMTP user exists, not its name or password.
+`info` reports whether a stored SMTP user exists (`external_credentials`),
+not its name or password. Check `linked` and `sequence_number` (null if
+unlinked), not `next_sequence`, to verify an existing association. `granted`
+includes private grants. Check `public_profile` for a direct public grant,
+`default_profile` for its default bit and `private_grants` for any other
+direct grants. A private default does not count as a public default. These
+reads are not atomic and do not establish effective access.
 Addresses, descriptions and host names are visible in inventory and changes;
 keep secrets out of those fields.
 
@@ -28,7 +34,9 @@ account, the profile has grants or the account stores an SMTP username.
 Appending to a private profile without stored credentials preserves the other
 accounts and their sequence numbers; the module will not change a shared
 profile description. It verifies the planned values, preserved settings,
-existing IDs and associations before committing.
+existing IDs and associations before committing. Updates to existing objects
+use the observed numeric IDs. An unresolved link or non-integer sequence
+stops reconciliation before any Database Mail procedure writes.
 
 ## SMTP authentication
 
@@ -49,7 +57,11 @@ Changing only the supplied password does nothing on repeat. For rotation
 or an authenticated account setting change, preview and apply once with
 `update_password=True`, then reset it. Every such apply writes even if
 metadata matches. Verification covers the account settings and identity,
-not the stored password, TLS negotiation or delivery.
+not the stored password, TLS negotiation or delivery. For a public pair,
+include `public_profile: true` during rotation too. Preview first, then
+apply only if the expected account, grant and rotation changes are listed.
+After resetting `update_password`, repeat with the same protected inputs
+and check for empty `changes`.
 
 ## Public access
 
@@ -85,3 +97,7 @@ membership before retrying, especially after a lost connection at commit.
 ## Inventory
 
 `win_mssql_database_mail.list` requires sysadmin and reports accounts, profiles, links, direct grants, Database Mail XPs and Broker status. Reads are not atomic. Stored SMTP usernames are represented by presence only. No messages or passwords are returned.
+
+## Operational checks
+
+Database Mail history is limited to 1–168 hours and 1–500 rows. Use `win_mssql_database_mail.history` and `win_mssql_database_mail.queue` to inspect status, not message content. `win_mssql_database_mail.send_test` with `test=True` performs preflight only. With `confirm=True` it queues one fixed message to one explicit recipient. Acceptance is not delivery; never retry an uncertain submission blindly.

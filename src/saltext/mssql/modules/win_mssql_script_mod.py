@@ -1,6 +1,6 @@
 """Bounded local SQL Server count probes and verified marker changes."""
 
-from saltext.mssql.utils import _script, _script_file
+from saltext.mssql.utils import _script, _script_file, _script_marker
 from saltext.mssql.utils._platform import is_windows as _is_windows
 
 __virtualname__ = "win_mssql_script"
@@ -89,3 +89,24 @@ def execute_file(source, database="master", instance_name="MSSQLSERVER", saltenv
     """
     return _script_file.run(__salt__, __pillar__, source, database, instance_name, saltenv,
                             encoding, timeout, source_hash, confirm, test)
+
+
+def history(name, database="master", instance_name="MSSQLSERVER"):
+    """Read the local file state marker and recent transitions without SQL.
+
+    ``result`` describes the lookup, not SQL success. A missing marker is null.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_script.history name=install-admin-procedures
+    """
+    try:
+        if not all(isinstance(v, str) and v.strip() for v in (instance_name, database, name)):
+            raise ValueError
+        path = _script_marker.marker_path(__opts__["cachedir"], instance_name, database, name)
+        return dict(result=True, marker=_script_marker.current(path),
+                    transitions=_script_marker.transitions(path))
+    except (KeyError, TypeError, ValueError, OSError):
+        return dict(result=False, comment="Cannot read the private SQL script cache")
