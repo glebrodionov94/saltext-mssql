@@ -1,0 +1,1 @@
+Database lifecycle operations now reject unsafe previews and system database changes, verify catalog identity around writes, and report verified partial progress without exposing provider diagnostics.

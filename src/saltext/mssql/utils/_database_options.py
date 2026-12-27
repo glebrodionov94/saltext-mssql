@@ -32,6 +32,7 @@ _SCOPED = (
     "parameter_sniffing",
     "query_optimizer_hotfixes",
 )
+_OFF_ONLY = ("auto_shrink", "auto_close")
 _STATS = ("auto_create_statistics", "auto_update_statistics", "auto_update_statistics_async")
 
 
@@ -79,6 +80,7 @@ def snapshot(conn, name, instance_name):
                is_auto_create_stats_incremental_on AS is_incremental,
                is_auto_update_stats_on AS auto_update_statistics,
                is_auto_update_stats_async_on AS auto_update_statistics_async,
+               is_auto_shrink_on AS auto_shrink, is_auto_close_on AS auto_close,
                page_verify_option_desc AS page_verify,
                CONVERT(int, SERVERPROPERTY('IsFullTextInstalled')) AS fulltext_installed,
                CONVERT(int, SERVERPROPERTY('FilestreamEffectiveLevel')) AS filestream_level,
@@ -133,6 +135,10 @@ def snapshot(conn, name, instance_name):
             *_STATS,
         )
     }
+    for key in _OFF_ONLY:
+        if type(db[key]) not in (bool, int) or db[key] not in (0, 1):
+            raise Refusal(f"Cannot verify {key.upper()} metadata")
+        properties[key] = bool(db[key])
     properties["ledger"] = None
     if int(match[1]) >= 16:
         ledger = execute_query(
@@ -353,7 +359,15 @@ def plan(current, desired):
         not isinstance(desired, Mapping)
         or not desired
         or set(desired)
-        - {"compatibility_level", "page_verify", "change_tracking", *_DEFAULTS, *_STATS, *_SCOPED}
+        - {
+            "compatibility_level",
+            "page_verify",
+            "change_tracking",
+            *_OFF_ONLY,
+            *_DEFAULTS,
+            *_STATS,
+            *_SCOPED,
+        }
     ):
         raise Refusal("Expected a non-empty mapping of supported database options")
     statements = {}
@@ -371,6 +385,11 @@ def plan(current, desired):
         ):
             raise Refusal("Only PAGE_VERIFY CHECKSUM is supported")
         statements["page_verify"] = f"{prefix} SET PAGE_VERIFY CHECKSUM"
+    for key in _OFF_ONLY:
+        if key in desired:
+            if desired[key] is not False:
+                raise Refusal(f"Only {key.upper()} OFF is supported")
+            statements[key] = f"{prefix} SET {key.upper()} OFF"
     statements.update(_statistics(db, prefix, desired))
     statements.update(_optimizer(current, desired))
     properties = current["properties"]

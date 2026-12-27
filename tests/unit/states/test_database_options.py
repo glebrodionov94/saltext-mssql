@@ -54,6 +54,8 @@ def lab(monkeypatch):
             "auto_update_statistics": True,
             "auto_update_statistics_async": False,
             "is_incremental": False,
+            "auto_close": False,
+            "auto_shrink": False,
             "page_verify": "CHECKSUM",
             "snapshot_isolation": "OFF",
             "read_committed_snapshot": False,
@@ -100,6 +102,8 @@ def lab(monkeypatch):
             rows = [{"ledger": data["db"]["ledger"]}]
         elif "sys.databases" in sql:
             assert params == ("L]ab",) and "DB_ID()" in sql
+            assert "is_auto_shrink_on AS auto_shrink" in sql
+            assert "is_auto_close_on AS auto_close" in sql
             rows = [{k: v for k, v in data["db"].items() if k != "ledger"}]
         elif "sys.database_scoped_configurations" in sql:
             assert "CONVERT(int" in sql
@@ -298,6 +302,55 @@ def test_scoped_preflight(lab, missing):
         "L]ab", {"compatibility_level": 140, "maxdop": 2}, test=False, confirm=True
     )
     assert not result["result"] and not lab["writes"]
+
+
+@pytest.mark.parametrize("key", ["auto_shrink", "auto_close"])
+def test_disable_automatic_option(lab, key):
+    lab["db"].update(auto_shrink=True, auto_close=True)
+    assert lab["module"].info("L]ab")["properties"][key] is True
+    manage = lab["state"].managed
+    desired = {key: False}
+    diff = {key: {"old": True, "new": False}}
+    preview = manage("L]ab", desired)
+    assert preview["result"] is None and preview["changes"] == diff
+    lab["opts"]["test"] = False
+    assert manage("L]ab", desired)["result"] is False
+    assert not lab["writes"]
+    lab["apply"] = lambda sql: lab["db"].update({key: False})
+    applied = manage("L]ab", desired, confirm=True)
+    assert applied["result"] is True and applied["changes"] == diff
+    repeat = manage("L]ab", desired, confirm=True)
+    assert repeat["result"] is True and not repeat["changes"]
+    assert lab["writes"] == [f"ALTER DATABASE [L]]ab] SET {key.upper()} OFF"]
+
+
+@pytest.mark.parametrize("key", ["auto_shrink", "auto_close"])
+@pytest.mark.parametrize("value", [True, 0, "OFF", None])
+def test_off_only_preflight(lab, key, value):
+    desired = {"compatibility_level": 140, key: value}
+    result = lab["module"].manage("L]ab", desired, test=False, confirm=True)
+    assert result["result"] is False and not result["changes"] and not lab["writes"]
+
+
+@pytest.mark.parametrize("invalid", [None, "0", 2, 0.0])
+def test_unverified_automatic_option(lab, invalid):
+    lab["db"].update(auto_shrink=True, auto_close=invalid)
+    desired = {"auto_shrink": False, "auto_close": False}
+    result = lab["module"].manage("L]ab", desired, test=False, confirm=True)
+    assert result["result"] is False and not lab["writes"]
+
+
+def test_automatic_option_readback_failure(lab):
+    lab["db"].update(auto_shrink=True, auto_close=True)
+    lab["apply"] = lambda sql: lab["db"].update(auto_shrink=False)
+    desired = {"auto_shrink": False, "auto_close": False}
+    result = lab["module"].manage("L]ab", desired, test=False, confirm=True)
+    assert result["result"] is False and "Readback mismatch" in result["error"]
+    assert result["changes"] == {"auto_shrink": {"old": True, "new": False}}
+    assert lab["writes"] == [
+        "ALTER DATABASE [L]]ab] SET AUTO_SHRINK OFF",
+        "ALTER DATABASE [L]]ab] SET AUTO_CLOSE OFF",
+    ]
 
 
 def test_statistics(lab):
@@ -560,9 +613,7 @@ def test_keep_only_verified_step_on_pending_drift(lab, drift):
 
     lab["apply"] = apply
     lab["opts"]["test"] = False
-    result = lab["state"].managed(
-        "L]ab", {"compatibility_level": 140, "maxdop": 2}, confirm=True
-    )
+    result = lab["state"].managed("L]ab", {"compatibility_level": 140, "maxdop": 2}, confirm=True)
     assert result["result"] is False
     assert result["changes"] == {"compatibility_level": {"old": 150, "new": 140}}
     assert lab["writes"] == ["ALTER DATABASE [L]]ab] SET COMPATIBILITY_LEVEL = 140"]

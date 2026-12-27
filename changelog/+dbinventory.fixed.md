@@ -1,0 +1,1 @@
+Return database IDs, creation dates and owners consistently in SQL Server inventory. Reject ambiguous names and incomplete reads without disclosing driver errors. Named misses now require ALTER ANY DATABASE or CREATE DATABASE in master to rule out hidden offline databases.

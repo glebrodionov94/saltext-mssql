@@ -9,6 +9,7 @@ def test_present_is_idempotent_when_database_matches(monkeypatch):
         "win_mssql.database_info": lambda *args, **kwargs: {
             "result": True, "exists": True,
             "database": {
+                "name": "ERP", "database_id": 5, "create_date": "2025-01-01T00:00:00",
                 "recovery_model": "FULL", "compatibility_level": 160,
                 "collation_name": "Latin1_General_100_CI_AS_SC", "owner": "sa",
             },
@@ -26,7 +27,7 @@ def test_present_is_idempotent_when_database_matches(monkeypatch):
 def test_absent_requires_explicit_allow_drop(monkeypatch):
     monkeypatch.setattr(state, "__salt__", {
         "win_mssql.database_info": lambda *args, **kwargs: {
-            "result": True, "exists": True, "database": {"name": "ERP"},
+            "result": True, "exists": True, "database": {"name": "ERP", "database_id": 5, "create_date": "2025-01-01T00:00:00"},
         },
     }, raising=False)
     monkeypatch.setattr(state, "__opts__", {}, raising=False)

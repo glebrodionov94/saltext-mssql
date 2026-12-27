@@ -14,6 +14,7 @@ _________________
     win_mssql_backup_mod
     win_mssql_backup_policy_mod
     win_mssql_configuration_mod
+    win_mssql_database_mod
     win_mssql_database_mail_mod
     win_mssql_ha_mod
     win_mssql_host_mod

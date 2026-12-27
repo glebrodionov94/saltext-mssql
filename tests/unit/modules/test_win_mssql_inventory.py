@@ -1,5 +1,7 @@
 """Read-only inventory contracts and constant query counts."""
 
+from datetime import datetime
+import json
 import sqlite3
 import unittest
 from unittest.mock import MagicMock, patch
@@ -19,12 +21,14 @@ class DatabaseInventoryTests(unittest.TestCase):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
         db.create_function("SUSER_SNAME", 1, lambda sid: "owner" if sid else None)
+        db.create_function("HAS_PERMS_BY_NAME", 3, lambda target, scope, right: int(
+            (target, scope, right) == (None, None, "ALTER ANY DATABASE")))
         db.executescript("""
             ATTACH DATABASE ':memory:' AS sys;
             CREATE TABLE sys.databases(
-                database_id INTEGER PRIMARY KEY, name TEXT, state_desc TEXT,
+                database_id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, state_desc TEXT DEFAULT 'ONLINE',
                 recovery_model_desc TEXT, compatibility_level INTEGER, collation_name TEXT,
-                user_access_desc TEXT, is_read_only INTEGER, create_date TEXT, owner_sid INTEGER);
+                user_access_desc TEXT, is_read_only INTEGER, create_date TEXT DEFAULT '2025-01-02T03:04:05', owner_sid INTEGER);
             CREATE TABLE sys.master_files(
                 database_id INTEGER, file_id INTEGER, name TEXT, type_desc TEXT,
                 physical_name TEXT, size INTEGER, growth INTEGER, is_percent_growth INTEGER);
@@ -48,7 +52,7 @@ class DatabaseInventoryTests(unittest.TestCase):
         for i, item in enumerate(result["databases"], 1):
             self.assertEqual(item["name"], f"db{i:04d}")
             self.assertEqual(item["owner"], "owner")
-            self.assertNotIn("database_id", item)
+            self.assertEqual(item["database_id"], i)
             self.assertEqual([f["physical_name"] for f in item["files"]], [f"{i}-1", f"{i}-2"])
             self.assertNotIn("file_id", item["files"][0])
 
@@ -58,7 +62,15 @@ class DatabaseInventoryTests(unittest.TestCase):
         self.assertEqual(len(self.queries), 1)
         self.assertNotIn("master_files", self.queries[0])
         self.assertNotIn("files", result["databases"][0])
-        self.assertNotIn("owner", result["databases"][0])
+        row = result["databases"][0]
+        self.assertEqual(row["owner"], "owner")
+        self.assertEqual(row["database_id"], 1)
+        self.assertEqual(row["create_date"], "2025-01-02T03:04:05")
+        for files in (False, True):
+            self.catalog()
+            info = api.database_info("db0001", include_files=files)
+            self.assertEqual(json.loads(json.dumps(info))["database"], row)
+            self.assertEqual("files" in info, files)
 
     def test_invisible_files_and_orphans(self):
         db = self.catalog()
@@ -93,24 +105,103 @@ class DatabaseInventoryTests(unittest.TestCase):
         })
         self.assertEqual(len(self.queries), 1)
 
+    def test_missing_requires_visibility_even_for_offline_databases(self):
+        for files in (False, True):
+            for permission in (None, "VIEW ANY DATABASE", "CREATE DATABASE"):
+                db = self.catalog()
+                db.create_function("HAS_PERMS_BY_NAME", 3, lambda target, scope, right:
+                                   None if permission is None else int(right == permission))
+                result = api.database_info("missing", include_files=files)
+                if permission == "CREATE DATABASE":
+                    self.assertIs(result["exists"], False)
+                else:
+                    self.assertFalse(result["result"])
+                    self.assertNotIn("exists", result)
+            db = self.catalog()
+            db.create_function("HAS_PERMS_BY_NAME", 3, lambda *args: 0)
+            self.assertTrue(api.database_info("db0001", include_files=files)["exists"])
+
+    def test_reject_aliases_and_multiple_matches(self):
+        for files in (False, True):
+            for name in ("DB0001", "db0001"):
+                db = self.catalog()
+                if name == "db0001":
+                    db.execute("UPDATE sys.databases SET name='db0001'")
+                result = api.database_info(name, include_files=files)
+                self.assertFalse(result["result"])
+                self.assertNotIn("exists", result)
+
+    def test_reject_inconsistent_files(self):
+        db = self.catalog()
+        db.execute("UPDATE sys.master_files SET file_id=1")
+        self.assertFalse(api.database_list(detailed=True)["result"])
+
     def test_states_skip_file_catalog(self):
         self.enterContext(patch.object(state, "__salt__", {
             "win_mssql.database_info": api.database_info,
         }, create=True))
         self.enterContext(patch.object(state, "__opts__", {"test": True}, create=True))
-        self.catalog()
-        self.assertTrue(state.present("db0001", owner="owner")["result"])
-        self.catalog()
-        self.assertIsNone(state.absent("db0001", allow_drop=True)["result"])
+        self.catalog(5)
+        self.assertTrue(state.present("db0005", owner="owner")["result"])
+        self.catalog(5)
+        self.assertIsNone(state.absent("db0005", allow_drop=True)["result"])
         self.assertEqual(len(self.queries), 2)
         self.assertNotIn("master_files", "".join(self.queries))
 
     def test_invalid_args_never_open_connection(self):
         self.enterContext(self.assertLogs(api.log, level="WARNING"))
         for result in (api.database_list(detailed="False"), api.database_info(None),
+                       api.database_info("db\x00name"), api.database_info("x" * 129),
                        api.database_info("ERP", include_files=1)):
             self.assertFalse(result["result"])
         self.connect.assert_not_called()
+
+    def test_no_driver_text_in_logs_or_result(self):
+        self.connect.side_effect = RuntimeError("provider marker")
+        with self.assertLogs(api.log, level="WARNING") as records:
+            for call in (api.database_list, lambda: api.database_info("db")):
+                result = call()
+                self.assertFalse(result["result"])
+                self.assertNotIn("provider marker", str(result))
+        self.assertNotIn("provider marker", str(records.output))
+
+    def test_truncated_or_deferred_failure_is_not_absence(self):
+        self.catalog()
+        api.database_info("db0001")
+        db = self.catalog()
+        original = db.execute(self.queries[0])
+        rows = list(original)
+        self.assertEqual(len(rows), 2)
+        self.connect.return_value = MagicMock()
+        cursor = self.connect.return_value.cursor.return_value
+        cursor.description = original.description
+        for partial in ([], rows[:1], [rows[0][:-1], rows[1]], rows):
+            cursor.__iter__.return_value = partial
+            cursor.nextset.side_effect = (RuntimeError("late provider failure")
+                                          if partial == rows else None)
+            cursor.nextset.return_value = None
+            result = api.database_info("db0001")
+            self.assertFalse(result["result"])
+            self.assertNotIn("exists", result)
+            self.assertNotIn("late provider failure", str(result))
+
+    def test_provider_datetime_and_nullable_owner(self):
+        self.catalog()
+        api.database_info("db0001", include_files=False)
+        db = self.catalog()
+        db.execute("UPDATE sys.databases SET owner_sid=NULL")
+        original = db.execute(self.queries[0])
+        row = list(original.fetchone())
+        row[[field[0] for field in original.description].index("create_date")] = datetime(2026, 1, 2)
+        self.connect.return_value = MagicMock()
+        cursor = self.connect.return_value.cursor.return_value
+        cursor.description = original.description
+        cursor.__iter__.return_value = [row]
+        cursor.nextset.return_value = None
+        result = api.database_info("db0001", include_files=False)
+        data = json.loads(json.dumps(result))["database"]
+        self.assertEqual(data["create_date"], "2026-01-02T00:00:00")
+        self.assertIsNone(data["owner"])
 
     def test_read_failure_closes_resources_without_partial_results(self):
         self.enterContext(self.assertLogs(api.log, level="WARNING"))
@@ -119,7 +210,7 @@ class DatabaseInventoryTests(unittest.TestCase):
         cursor.__iter__.side_effect = RuntimeError("read failed")
         result = api.database_list(detailed=True)
         self.assertFalse(result["result"])
-        self.assertEqual(result["error"], "read failed")
+        self.assertNotIn("read failed", str(result))
         self.assertNotIn("databases", result)
         cursor.close.assert_called_once()
         self.connect.return_value.close.assert_called_once()
