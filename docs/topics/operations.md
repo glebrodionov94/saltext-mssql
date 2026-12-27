@@ -279,11 +279,8 @@ or disable an active specification simply to make the preview pass.
 ## Agent job missed or failed
 
 Check edition, Agent service, Agent XPs, job owner, step rights, job and
-calendar enablement, attachment and host time zone. Inspect
-`win_mssql_agent.job_history` with the actual Windows `server_timezone`;
-step zero is the summary. Check retries and active jobs before any manual
-run. Empty history is not success. Compare [schedule](agent-jobs.md) and
-[notification](agent.md) settings independently. For a [backup policy](backup-policy.md),
+calendar enablement, attachment and host time zone. Inspect job history in SSMS,
+check for active runs and review [notifications](agent.md). For a [backup policy](backup-policy.md),
 verify the generated file as above. Do not edit a shared schedule to fix one
 job, substitute Task Scheduler or rerun a possibly active backup.
 

@@ -129,7 +129,7 @@ These names describe the source alongside this guide. They are not a
 claim that every loader was exercised. Use `sys.list_functions`, `sys.argspec`
 and `sys.state_doc` on the installed Minion to check functions and arguments.
 Do not infer Salt names from `_mod` filenames. In SLS use one dot,
-for example `win_mssql_agent_job.step_present`, not a nested function path.
+for example `win_mssql_agent_operator.present`, not a nested function path.
 
 | Area | Execution modules | State modules |
 | --- | --- | --- |
@@ -160,14 +160,14 @@ for example `win_mssql_agent_job.step_present`, not a nested function path.
 | [Principals](principals.md) | `win_mssql_security` | `win_mssql_login`, `win_mssql_role`, `win_mssql_database_role`, `win_mssql_database_user` |
 | Permissions | `win_mssql_permission` | `win_mssql_permission`, `win_mssql_database_permission`, `win_mssql_database_object_permission`, `win_mssql_endpoint_permission` |
 | [Audit](audit.md) | `win_mssql_audit` | `win_mssql_audit` |
-| [Agent](agent-jobs.md) | `win_mssql_agent` | `win_mssql_agent_job`, `win_mssql_agent_schedule`, `win_mssql_agent_operator`, `win_mssql_agent_alert`, `win_mssql_agent_notification`, `win_mssql_agent_failsafe` |
+| [Agent](agent.md) | `win_mssql_agent` | `win_mssql_agent_operator`, `win_mssql_agent_alert`, `win_mssql_agent_notification`, `win_mssql_agent_failsafe` |
 | [Backup file lists and restore chains](restore.md) | `win_mssql_restore` | None (one-shot action) |
 | [Backup](backup-policy.md) | `win_mssql_backup`, `win_mssql_backup_policy` | `win_mssql_backup`, `win_mssql_backup_policy`, `win_mssql_backup_schedule` |
 | Availability | `win_mssql`, `win_mssql_ha` | `win_mssql_always_on`, `win_mssql_endpoint`, `win_mssql_ag`, `win_mssql_ag_database`, `win_mssql_ag_replica`, `win_mssql_ag_listener` |
 | Distribution and reporting | `win_mssql_replication`, `win_mssql_reporting` | `win_mssql_replication`, `win_mssql_reporting` |
 
 **Beacons** ([monitoring](monitoring.md)): `win_mssql_connection`,
-`win_mssql_agent`, `win_mssql_backup`, `win_mssql_s3`, `win_mssql_instance`,
+`win_mssql_backup`, `win_mssql_s3`, `win_mssql_instance`,
 `win_mssql_database`, `win_mssql_storage`, `win_mssql_performance`,
 `win_mssql_blocking`, `win_mssql_transaction_log`, `win_mssql_ag`,
 `win_mssql_replication`, `win_mssql_endpoint`, `win_mssql_security`,
@@ -183,3 +183,7 @@ Verify a harmless return on the installed build using the
 The `inventory` runner calls the Minion execution function of the same name;
 see [fleet results](fleet.md). [Reactor examples](examples.md) use Salt's
 standard Reactor, not a new loader.
+
+## Retiring generic Agent jobs
+
+Remove `win_mssql_agent_job` and `win_mssql_agent_schedule` declarations, job/step/schedule execution calls, `win_mssql.agent_jobs` and the `win_mssql_agent` failure beacon from consumers before upgrading. Transfer administration to an external tool or a reviewed SQL script. No jobs are deleted or migrated on upgrade. Dedicated backup policies still use their own SQL Agent jobs. Operators, alerts, notifications, fail-safe duty and mail remain available.

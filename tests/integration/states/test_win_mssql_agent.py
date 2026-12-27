@@ -8,10 +8,8 @@ from uuid import uuid4
 from saltext.mssql.modules import win_mssql_agent_mod as agent
 from saltext.mssql.states import win_mssql_agent_alert_mod as alert
 from saltext.mssql.states import win_mssql_agent_failsafe_mod as failsafe
-from saltext.mssql.states import win_mssql_agent_job_mod as job
 from saltext.mssql.states import win_mssql_agent_notification_mod as notification
 from saltext.mssql.states import win_mssql_agent_operator_mod as operator
-from saltext.mssql.states import win_mssql_agent_schedule_mod as schedule
 
 _INSTANCE = os.environ.get("SALTEXT_MSSQL_AGENT_TEST_INSTANCE")
 
@@ -22,16 +20,12 @@ class AgentIntegrationTests(unittest.TestCase):
         self.enterContext(patch.object(agent, "__pillar__", {}, create=True))
         self.opts = {"test": False}
         functions = {
-            "win_mssql_agent.manage_job": agent.manage_job,
-            "win_mssql_agent.manage_step": agent.manage_step,
-            "win_mssql_agent.manage_schedule": agent.manage_schedule,
-            "win_mssql_agent.manage_attachment": agent.manage_attachment,
             "win_mssql_agent.manage_failsafe": agent.manage_failsafe,
             "win_mssql_agent.manage_operator": agent.manage_operator,
             "win_mssql_agent.manage_alert": agent.manage_alert,
             "win_mssql_agent.manage_email_notification": agent.manage_email_notification,
         }
-        for state in (operator, alert, notification, job, schedule, failsafe):
+        for state in (operator, alert, notification, failsafe):
             self.enterContext(patch.object(state, "__opts__", self.opts, create=True))
             self.enterContext(patch.object(state, "__salt__", functions, create=True))
 
@@ -76,37 +70,6 @@ class AgentIntegrationTests(unittest.TestCase):
         self.changed(alert.absent, event, allow_drop=True)
         self.changed(operator.absent, recipient, allow_drop=True)
 
-    def test_job_lifecycle(self):
-        suffix = uuid4().hex
-        name = "SaltextJob_" + suffix
-        timer = "SaltextSchedule_" + suffix
-        for read, key in ((agent.job_info, name), (agent.schedule_info, timer)):
-            info = read(key, instance_name=_INSTANCE)
-            self.assertIs(info["result"], True, info)
-            self.assertIs(info["exists"], False)
-
-        # Cleanup runs in reverse order. Removing the job also detaches its schedules.
-        self.addCleanup(self.remove, schedule, timer)
-        self.addCleanup(self.remove, job, name)
-        self.changed(job.present, name, description="Saltext integration")
-        self.assertFalse(agent.job_info(name, _INSTANCE)["job"]["enabled"])
-        self.changed(job.step_present, "Check", name, command="SELECT 1", database_name="master")
-        self.changed(job.step_present, "Check", name, command="SELECT 2", retry_attempts=1)
-        self.assertNotIn("command", agent.step_info("Check", name, _INSTANCE)["step"])
-        self.changed(schedule.present, timer, frequency="daily", start_time="01:30:00")
-        self.changed(schedule.attached, timer, name)
-        self.changed(
-            schedule.present,
-            timer,
-            frequency="weekly",
-            weekdays=["mon", "fri"],
-            start_time="02:00:00",
-        )
-        self.assertTrue(agent.attachment_info(timer, name, _INSTANCE)["exists"])
-        self.changed(schedule.detached, timer, name, allow_drop=True)
-        self.changed(schedule.absent, timer, allow_drop=True)
-        self.changed(job.step_absent, "Check", name, allow_drop=True)
-        self.changed(job.absent, name, allow_drop=True)
 
     def clear_failsafe(self, name):
         result = failsafe.managed(

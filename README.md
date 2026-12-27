@@ -165,7 +165,6 @@ See [direct permissions](docs/topics/permissions.md) for server, database, schem
 and endpoint policies.
 
 See [SQL Agent notifications](docs/topics/agent.md) for operators, fail-safe duty and alerts.
-The [SQL Agent jobs guide](docs/topics/agent-jobs.md) shows a T-SQL step with a weekly schedule.
 See [Always On](docs/topics/always-on.md) for a staged two-replica WSFC deployment.
 See [distribution and reporting](docs/topics/distribution-reporting.md) for local replication, SSRS and PBIRS.
 See [instance settings](docs/topics/instance-settings.md) for aliases, directories, startup trace flags and Database Mail.
