@@ -14,7 +14,9 @@ $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $p = [Console]::In.ReadToEnd() | ConvertFrom-Json
 function Stop-Request([string]$reason) {
-    @{error=$reason} | ConvertTo-Json -Compress
+    $failure = @{error=$reason}
+    if ($script:keyGranted) { $failure.key_granted = $true }
+    $failure | ConvertTo-Json -Compress
     exit 0
 }
 function Test-Admin {
@@ -26,12 +28,17 @@ function Check-Revision($snapshot) {
     $revision = if ($null -eq $snapshot) { 'absent' } else {
         ConvertTo-Json -InputObject $snapshot -Depth 6 -Compress
     }
+    $report = @{state=$snapshot; admin=(Test-Admin)}
+    if ($null -ne $guard) {
+        $report.guard = ConvertTo-Json -InputObject $guard -Depth 4 -Compress
+        $revision = ConvertTo-Json -InputObject @($revision,$report.guard,$aclRevision) -Compress
+    }
     if ($p.write) {
-        if (!(Test-Admin)) { Stop-Request 'admin' }
-        if ($revision -cne $p.revision) { Stop-Request 'changed' }
+        if (!$report.admin) { Stop-Request 'admin' }
+        if (![string]::Equals($revision,$p.revision,[StringComparison]::Ordinal)) { Stop-Request 'changed' }
     } else {
-        @{state=$snapshot; revision=$revision; admin=(Test-Admin)} |
-            ConvertTo-Json -Depth 8 -Compress
+        $report.revision = $revision
+        $report | ConvertTo-Json -Depth 8 -Compress
         exit 0
     }
 }
@@ -44,16 +51,94 @@ $instances = $hive.OpenSubKey($base + 'Instance Names\SQL')
 if (!$instances -or $instances.GetValue($p.instance) -ne $p.id) { Stop-Request 'instance' }
 $path = $base + $p.id
 $setup = $hive.OpenSubKey($path + '\Setup')
-if (!$setup -or !$setup.GetValue('Edition') -or
+if (!$setup -or [string]::IsNullOrWhiteSpace($setup.GetValue('Edition')) -or
     ([version]($setup.GetValue('Version'))).Major -lt 11 -or
     $hive.OpenSubKey($path + '\Cluster')) { Stop-Request 'instance' }
 $major = ([version]($setup.GetValue('Version'))).Major
 $net = $hive.OpenSubKey($path + '\MSSQLServer\SuperSocketNetLib', [bool]$p.writeTls)
 if (!$net) { Stop-Request 'instance' }
-$bound = [string]$net.GetValue('Certificate','')
-$services = @(Get-CimInstance -ClassName Win32_Service | Where-Object { $_.Name -eq $p.service })
-if ($services.Count -ne 1 -or !$services[0].StartName) { Stop-Request 'service' }
-$identity = $services[0].StartName
+function Read-Binding {
+    $bound = [string]$net.GetValue('Certificate','')
+    $force = $net.GetValue('ForceEncryption',0)
+    $strict = $net.GetValue('ForceStrictEncryption',0)
+    if ($force -notin @(0,1) -or $strict -notin @(0,1)) { Stop-Request 'registry' }
+    foreach ($setting in @('Certificate','ForceEncryption','ForceStrictEncryption')) {
+        if ($setting -in $net.GetValueNames()) {
+            $expectedType = if ($setting -eq 'Certificate') { 'String' } else { 'DWord' }
+            if ($net.GetValueKind($setting).ToString() -ne $expectedType) { Stop-Request 'registry' }
+        }
+    }
+    if ($bound -notmatch '\A(?:[a-fA-F0-9]{40})?\z') { Stop-Request 'registry' }
+    return @{bound=$bound;force=$force;strict=$strict}
+}
+$binding = Read-Binding
+$bound = $binding.bound
+$force = $binding.force
+$strict = $binding.strict
+function Get-ServiceSnapshot {
+    $services = @(Get-CimInstance -ClassName Win32_Service | Where-Object {
+        [string]::Equals($_.Name,$p.service,[StringComparison]::OrdinalIgnoreCase)
+    })
+    if ($services.Count -ne 1) { Stop-Request 'service' }
+    $svc = $services[0]
+    $identity = $svc.StartName
+    if ([string]::IsNullOrWhiteSpace($identity) -or [string]::IsNullOrWhiteSpace($svc.PathName) -or
+        $svc.State -notin @('Running','Stopped') -or $null -eq $svc.ProcessId -or
+        ($svc.State -eq 'Running') -ne ($svc.ProcessId -gt 0)) { Stop-Request 'service' }
+    $guard = [ordered]@{
+        name=$svc.Name; path=$svc.PathName; mode=$svc.StartMode; status=$svc.State; pid=$svc.ProcessId
+        edition=$setup.GetValue('Edition'); version=$setup.GetValue('Version'); patch=$setup.GetValue('PatchLevel')
+        strict=$strict
+    }
+    $processes = @()
+    if ($svc.State -eq 'Running') {
+        $processes = @(Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId=' + $svc.ProcessId))
+        if ($processes.Count -ne 1 -or $processes[0].ProcessId -ne $svc.ProcessId -or
+            !$processes[0].CreationDate) { Stop-Request 'service' }
+        $guard.started = $processes[0].CreationDate.ToUniversalTime().Ticks.ToString()
+    }
+    return @{guard=$guard; identity=$identity; processes=$processes; svc=$svc}
+}
+$initial = Get-ServiceSnapshot
+$svc = $initial.svc
+$identity = $initial.identity
+$processes = $initial.processes
+$guard = $initial.guard
+$baseline = ConvertTo-Json -InputObject $guard -Compress
+
+function Check-Service {
+    $current = Get-ServiceSnapshot
+    $now = ConvertTo-Json -InputObject $current.guard -Compress
+    if (![string]::Equals($baseline,$now,[StringComparison]::Ordinal) -or
+        ![string]::Equals($identity,$current.identity,[StringComparison]::Ordinal) -or
+        $instances.GetValue($p.instance) -ne $p.id -or $hive.OpenSubKey($path + '\Cluster')) {
+        Stop-Request 'changed'
+    }
+}
+
+function Check-Binding($certificate,$encryption) {
+    Check-Service
+    $current = Read-Binding
+    if ($current.strict -ne $strict -or $current.force -ne $encryption -or
+        ![string]::Equals($current.bound,$certificate,[StringComparison]::OrdinalIgnoreCase)) {
+        Stop-Request 'changed'
+    }
+}
+
+function Test-AccountPending {
+    if ($svc.State -ne 'Running') { return $null }
+    try {
+        $ownerResult = Invoke-CimMethod -InputObject $processes[0] -MethodName GetOwnerSid
+        if ($null -eq $ownerResult.ReturnValue -or $ownerResult.ReturnValue -ne 0 -or
+            $ownerResult.Sid -notmatch '\AS-1-\d+(-\d+)+\z') { return $null }
+        $account = $identity
+        if ($account.StartsWith('.\')) { $account = $env:COMPUTERNAME + $account.Substring(1) }
+        $configured = if ($account -eq 'LocalSystem') { 'S-1-5-18' } else {
+            ([Security.Principal.NTAccount]$account).Translate([Security.Principal.SecurityIdentifier]).Value
+        }
+        return $configured -ne $ownerResult.Sid
+    } catch { return $null }
+}
 
 function Get-KeyAccess([string]$hash, [string]$account) {
     if ($hash -notmatch '^[a-fA-F0-9]{40}$') { Stop-Request 'certificate' }
@@ -118,21 +203,18 @@ function Get-KeyAccess([string]$hash, [string]$account) {
 """
 
 _TLS = r"""
-$force = $net.GetValue('ForceEncryption',0)
-$strict = $net.GetValue('ForceStrictEncryption',0)
-if ($force -notin @(0,1) -or $strict -notin @(0,1)) { Stop-Request 'registry' }
-foreach ($setting in @('Certificate','ForceEncryption')) {
-    if ($setting -in $net.GetValueNames()) {
-        $expectedType = if ($setting -eq 'Certificate') { 'String' } else { 'DWord' }
-        if ($net.GetValueKind($setting).ToString() -ne $expectedType) { Stop-Request 'registry' }
-    }
-}
 $access = $null
-if ($p.thumbprint) { $access = Get-KeyAccess $p.thumbprint $identity }
+if ($p.thumbprint) {
+    $access = Get-KeyAccess $p.thumbprint $identity
+    $guard.key = $access.path
+    $guard.sid = $access.sid.Value
+    $aclRevision = $access.acl.Sddl
+}
 $state = [ordered]@{
     thumbprint=$bound.ToLowerInvariant(); force_encryption=[bool]$force
-    strict=[bool]$strict; account=$identity; key_read=$access.allowed
+    strict=[bool]$strict; account=$identity; key_read=$access.allowed; service_state=$svc.State
 }
+Check-Binding $bound $force
 Check-Revision $state
 if ($strict) { Stop-Request 'strict' }
 if ($access -and !$access.allowed) {
@@ -140,29 +222,31 @@ if ($access -and !$access.allowed) {
     $entry = [Security.AccessControl.FileSystemAccessRule]::new($access.sid,'Read','Allow')
     $access.acl.AddAccessRule($entry)
     Set-Acl -LiteralPath $access.path -AclObject $access.acl
-    if (!(Get-KeyAccess $p.thumbprint $identity).allowed) { Stop-Request 'denied' }
+    $verified = Get-KeyAccess $p.thumbprint $identity
+    if (!$verified.allowed -or $verified.path -cne $access.path -or
+        $verified.sid.Value -ne $access.sid.Value) { Stop-Request 'denied' }
+    $script:keyGranted = $true
+    Check-Binding $bound $force
 }
 $hadCert = 'Certificate' -in $net.GetValueNames()
-$hadForce = 'ForceEncryption' -in $net.GetValueNames()
 $wroteCert = $false
-$wroteForce = $false
 try {
     if ($bound -ne $p.thumbprint) {
         $net.SetValue('Certificate',[string]$p.thumbprint,'String')
         $wroteCert = $true
+        Check-Binding $p.thumbprint $force
     }
     if ([bool]$force -ne $p.force_encryption) {
         $net.SetValue('ForceEncryption',[int]$p.force_encryption,'DWord')
-        $wroteForce = $true
     }
-    if ($net.GetValue('Certificate','') -ne $p.thumbprint -or
-        $net.GetValue('ForceEncryption',0) -ne [int]$p.force_encryption) { throw 'verify' }
+    Check-Binding $p.thumbprint ([int]$p.force_encryption)
 } catch {
-    if ($wroteForce -and $net.GetValue('ForceEncryption') -eq [int]$p.force_encryption) {
-        if ($hadForce) { $net.SetValue('ForceEncryption',$force,'DWord') }
-        else { $net.DeleteValue('ForceEncryption') }
-    }
-    if ($wroteCert -and $net.GetValue('Certificate') -eq $p.thumbprint) {
+    # The second setter can throw after committing. Never undo just the
+    # certificate if encryption changed or the original target is uncertain.
+    Check-Service
+    $live = Read-Binding
+    if ($wroteCert -and $live.force -eq $force -and $live.strict -eq $strict -and
+        $live.bound -ceq $p.thumbprint) {
         if ($hadCert) { $net.SetValue('Certificate',$bound,'String') }
         else { $net.DeleteValue('Certificate') }
     }
@@ -184,15 +268,31 @@ foreach ($ns in $namespaces) {
         $found = @(Get-WmiObject -Namespace ($root + '\' + $ns.Name) -Class SqlService |
             Where-Object { $_.ServiceName -eq $p.service })
     } catch { continue }
-    if ($found.Count -eq 1) { $item = $found[0]; break }
+    if ($found.Count -gt 1) { Stop-Request 'provider' }
+    if ($found.Count -eq 1) { $item = $found[0]; $guard.provider = $ns.Name; break }
 }
-if (!$item) { Stop-Request 'provider' }
-if ($p.account -and $p.account -ne $identity -and $p.engine -and $bound) {
-    if (!(Get-KeyAccess $bound $p.account).allowed) { Stop-Request 'denied' }
+if (!$item -or $item.ProcessId -ne $svc.ProcessId -or
+    ![string]::Equals($item.StartName,$identity,[StringComparison]::OrdinalIgnoreCase) -or
+    ![string]::Equals($item.ServiceName,$svc.Name,[StringComparison]::OrdinalIgnoreCase)) {
+    Stop-Request 'provider'
 }
-Check-Revision ([ordered]@{account=$identity; service=$p.service; certificate=$bound})
+$guard.force = $force
+if ($p.account -and $p.engine -and $bound) {
+    $access = Get-KeyAccess $bound $p.account
+    if (!$access.allowed) { Stop-Request 'denied' }
+    $guard.key = $access.path
+    $guard.sid = $access.sid.Value
+    $aclRevision = $access.acl.Sddl
+}
+$state = [ordered]@{
+    account=$identity; service=$svc.Name; certificate=$bound
+    service_state=$svc.State; restart_pending=(Test-AccountPending)
+}
+Check-Binding $bound $force
+Check-Revision $state
 $result = $item.SetServiceAccount([string]$p.account,[string]$p.password)
-if ($null -eq $result.ReturnValue -or $result.ReturnValue -ne 0) { Stop-Request 'account' }
+if (($result.ReturnValue -isnot [uint32] -and $result.ReturnValue -isnot [int]) -or
+    $result.ReturnValue -ne 0) { Stop-Request 'account' }
 """
 
 _FIREWALL = r"""
@@ -253,7 +353,7 @@ _ERRORS = {
     "admin": "Local administrator rights required",
     "changed": "Windows configuration changed during planning. Retry after inspecting it",
     "instance": "Requires a local standalone SQL Server 2012 or later instance",
-    "service": "The selected Windows service is not installed",
+    "service": "Check the selected Windows service, its stable state and process identity",
     "certificate": "Check LocalMachine/My, the certificate validity period and its private key",
     "eku": "Certificate requires the Server Authentication EKU",
     "dns": "Certificate must cover the local host and all requested DNS names",
@@ -268,12 +368,26 @@ _ERRORS = {
 }
 
 
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate Windows provider field")
+    return fields
+
+
 def _plain(value):
     return isinstance(value, str) and bool(value) and not re.search(r"[;=\r\n]", value)
 
 
 def _valid_snapshot(kind, data):
-    if (set(data) != {"revision", "admin", "state"} or type(data["admin"]) is not bool
+    fields = {"revision", "admin", "state"}
+    evidence = set()
+    if kind in ("tls", "account") and "guard" in data:
+        if not isinstance(data["guard"], str) or not data["guard"].strip():
+            return False
+        fields.add("guard")
+        evidence.add("service_state")
+    if (set(data) != fields or type(data["admin"]) is not bool
             or not isinstance(data["revision"], str) or not data["revision"]):
         return False
     state = data["state"]
@@ -289,12 +403,23 @@ def _valid_snapshot(kind, data):
             and all(isinstance(state[k], list) and all(_plain(v) for v in state[k])
                     for k in ("profiles", "remote_addresses"))
         )
-    if not _plain(state.get("account")):
+    if evidence and state.get("service_state") not in ("Running", "Stopped"):
+        return False
+    if not _plain(state.get("account")) or not state["account"].strip():
         return False
     if kind == "account":
-        return set(state) == {"account", "service", "certificate"} and _plain(state["service"])
+        if evidence:
+            evidence.add("restart_pending")
+            pending = state.get("restart_pending")
+            if pending is not None and (type(pending) is not bool or state["service_state"] != "Running"):
+                return False
+        return (
+            set(state) == {"account", "service", "certificate"} | evidence
+            and _plain(state["service"]) and isinstance(state["certificate"], str)
+            and re.fullmatch(r"(?:[a-fA-F0-9]{40})?", state["certificate"]) is not None
+        )
     return (
-        set(state) == {"account", "strict", "thumbprint", "force_encryption", "key_read"}
+        set(state) == {"account", "strict", "thumbprint", "force_encryption", "key_read"} | evidence
         and type(state["strict"]) is bool and type(state["force_encryption"]) is bool
         and (state["key_read"] is None or type(state["key_read"]) is bool)
         and isinstance(state["thumbprint"], str)
@@ -304,6 +429,8 @@ def _valid_snapshot(kind, data):
 
 class ProviderError(RuntimeError):
     """A controlled diagnostic with no native exception text."""
+
+    key_granted = False
 
 
 def run(kind, request, *, revision=None, password=None):
@@ -325,7 +452,7 @@ def run(kind, request, *, revision=None, password=None):
         )
         if result.returncode:
             raise RuntimeError
-        response = json.loads(result.stdout.decode("utf-8-sig"))
+        response = json.loads(result.stdout.decode("utf-8-sig"), object_pairs_hook=_unique_fields)
     except Exception:
         response = None
     if not isinstance(response, dict):
@@ -333,9 +460,13 @@ def run(kind, request, *, revision=None, password=None):
     if "error" in response:
         code = response["error"]
         reason = _ERRORS.get(code) if isinstance(code, str) else None
-        raise ProviderError(reason or "Windows provider rejected the request")
+        failure = ProviderError(reason or "Windows provider rejected the request")
+        if (kind == "tls" and writing and request.get("grant_key_read") is True
+                and reason and response.get("key_granted") is True):
+            failure.key_granted = True
+        raise failure
     if writing:
-        if response.get("written") is not True:
+        if set(response) != {"written"} or response["written"] is not True:
             raise ProviderError("The provider did not confirm the change")
     elif not _valid_snapshot(kind, response):
         raise ProviderError("Invalid snapshot from the Windows provider")

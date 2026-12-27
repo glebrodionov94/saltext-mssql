@@ -42,26 +42,65 @@ def _credential(profile, account):
         raise _settings.Refusal("Check the service account and its protected Pillar or SDB profile") from None
 
 
+def _activation(kind, state, result):
+    """Keep runtime evidence distinct from the restart impact of a planned write."""
+    if kind not in ("account", "tls"):
+        return result
+    changes = result["changes"]
+    affects_start = bool(changes) if kind == "account" else bool(
+        {"thumbprint", "force_encryption"}.intersection(changes)
+    )
+    status = state.get("service_state")
+    pending = state.get("restart_pending")
+    if status == "Stopped":
+        result["comment"] += ". Service stopped; check configuration on next start"
+    else:
+        if kind == "tls":
+            result["comment"] += ". Effective TLS settings unknown"
+            if affects_start and result["result"] is True and status == "Running":
+                pending = True
+        elif pending is None:
+            result["comment"] += ". Running identity unknown"
+        elif pending:
+            result["comment"] += ". Running identity differs from configured identity"
+        else:
+            result["comment"] += ". Running identity matches configured identity"
+        if affects_start or pending is True:
+            result["restart_required"] = True
+            result["comment"] += ". Schedule a controlled service restart"
+    result["restart_pending"] = pending
+    return result
+
+
 def _manage(kind, request, test, *, profile=None, force=False):
     before = _provider.run(kind, request)
+    _settings.check_service(kind, request, before)
     changes = _settings.changes(kind, before["state"], request, force)
     if not changes:
-        return {"result": True, "changes": {}, "comment": "Local configuration already matches"}
+        result = {"result": True, "changes": {}, "comment": "Local configuration already matches"}
+        return _activation(kind, before["state"], result)
     if before["admin"] is not True:
         raise _settings.Refusal("Local administrator rights required")
     password = _credential(profile, request["account"]) if profile else None
     if not test:
         try:
-            _provider.run(kind, request, revision=before["revision"], password=password)
+            receipt = _provider.run(kind, request, revision=before["revision"], password=password)
+            if receipt.get("written") is not True:
+                raise _provider.ProviderError("The provider did not confirm the change")
         except Exception as exc:
             target = "TLS settings and private key ACL" if kind == "tls" else f"{kind} settings"
-            return _error(_provider.ProviderError(
+            failure = _error(_provider.ProviderError(
                 f"{_message(exc)}. Check whether the local {target} changed before retrying"
             ))
+            if "key_read" in changes and isinstance(exc, _provider.ProviderError) and exc.key_granted:
+                failure["changes"] = {"key_read": changes["key_read"]}
+                failure["error"] += ". Private key Read grant verified; inspect before restarting"
+            return failure
         finally:
             password = None
         try:
             after = _provider.run(kind, request)
+            _settings.check_service(kind, request, after, before)
             if _settings.changes(kind, after["state"], request):
                 raise RuntimeError("Configuration did not converge")
         except Exception as exc:
@@ -71,15 +110,12 @@ def _manage(kind, request, test, *, profile=None, force=False):
     if kind == "account" and not test:
         message = "WMI accepted the change and the configured identity was verified"
     result = {"result": None if test else True, "changes": changes, "comment": message}
-    if kind == "account" or (kind == "tls" and ("thumbprint" in changes or "force_encryption" in changes)):
-        result["restart_required"] = True
-        result["comment"] += ". Schedule a controlled service restart"
-    return result
+    return _activation(kind, (before if test else after)["state"], result)
 
 
 def secure_connection_info(instance_name="MSSQLSERVER"):
     """
-    Return configured TLS settings and the Windows service identity.
+    Return configured TLS settings and identity. Runtime TLS status is unknown.
 
     CLI Example:
 
@@ -89,7 +125,8 @@ def secure_connection_info(instance_name="MSSQLSERVER"):
     """
     try:
         state = _provider.run("tls", _settings.engine(instance_name))["state"]
-        return {"result": True, **{k: v for k, v in state.items() if k != "key_read"}}
+        return {"result": True, "restart_pending": None,
+                **{k: v for k, v in state.items() if k != "key_read"}}
     except Exception as exc:
         return _error(exc)
 
@@ -117,7 +154,7 @@ def manage_secure_connection(
 
 def service_account_info(service_type="DatabaseEngine", instance_name="MSSQLSERVER"):
     """
-    Read the configured Windows service account.
+    Read the configured account. A running owner SID mismatch means restart_pending.
 
     CLI Example:
 
@@ -127,8 +164,10 @@ def service_account_info(service_type="DatabaseEngine", instance_name="MSSQLSERV
     """
     try:
         request = _settings.engine(instance_name, service_type)
-        current = _provider.run("account", request)["state"]
-        return {"result": True, "service": current["service"], "account": current["account"]}
+        snapshot = _provider.run("account", request)
+        _settings.check_service("account", request, snapshot)
+        current = snapshot["state"]
+        return {"result": True, **{k: v for k, v in current.items() if k != "certificate"}}
     except Exception as exc:
         return _error(exc)
 

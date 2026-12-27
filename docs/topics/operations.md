@@ -3,7 +3,42 @@
 Start with the [support matrix](support.md). The following are operator
 procedures, not claims that each scenario passed. Use an approved test host,
 one owner and a maintenance window for disruptive changes. Keep raw SQL,
-identity reports, connection errors and Salt job data private.
+identity reports, connection errors and Salt job data private. For suspected
+vulnerabilities, use your incident response process and an agreed private
+maintainer channel. If none is available, request one without disclosing
+technical details. Never attach credentials, raw logs or exploit details to a
+public issue.
+
+## First deployment on one Minion
+
+Start with a single approved test Minion, not a wildcard. Keep the previous
+wheel, its digest, dependency versions and the matching SLS and Pillar
+revision for rollback. Check the [package](packaging.md) and [loaders](loader-checks.md)
+in isolation first. Deploy the reviewed wheel and dependencies through your
+Salt packaging process into **Salt's Python environment**. Installing into a
+separate system Python does not update a running onedir Minion. Verify the
+Microsoft driver and [connection profile](security.md) on that host.
+
+From the Master, replace `sql-lab` and `DSC` throughout. Run one command at
+a time, through the actual Minion account:
+
+```bash
+salt 'sql-lab' sys.argspec win_mssql.server_info
+salt 'sql-lab' sys.state_doc win_mssql_database.present
+salt 'sql-lab' win_mssql.discover
+salt 'sql-lab' win_mssql.server_info instance_name=DSC
+salt 'sql-lab' win_mssql.prerequisites instance_name=DSC
+```
+
+Stop if either loader is missing, the instance ID differs from your records,
+SQL metadata is unavailable or required rights are missing or unknown.
+`win_mssql.inventory` probes **all** discovered local instances; use it only
+if all are in scope. `max_workers=1` serializes probes, not target selection.
+Use the [single-database example](migration.md#two-translations) for a staged
+preview. If the deployment fails, pause targeting, reconcile any SQL changes
+first and restore the compatible package and policy together. Recheck both
+loaders and repeat the reads. A wheel downgrade cannot undo SQL or Windows
+changes.
 
 ## Before any write
 
@@ -12,9 +47,9 @@ identity reports, connection errors and Salt job data private.
    backups, free space and the recovery owner. Stop on missing or ambiguous
    information. Restrict who can supply SLS, Pillar overrides and SQL text.
 2. Use `state.show_sls` on reviewed, secret-free input, then `state.apply`
-   with `test=True` and `--retcode-passthrough`. Rendering and preview may
-   perform reads. `--local` changes file sourcing, **not** which SQL Server
-   is affected. Direct execution functions have no general dry-run guarantee.
+   with `test=True`. For `salt-call` use `--retcode-passthrough`; from the
+   Master inspect each Minion return. Rendering and preview may perform reads.
+   `--local` changes file sourcing, **not** which SQL Server is affected. Direct execution functions have no general dry-run guarantee.
 3. Require the exact planned changes (`result: null` for a change) or a
    verified no-op (`true` and empty `changes`). Check independently that
    preview left the target unchanged. Stop on a missing return, failure,
@@ -56,7 +91,10 @@ apply once and confirm absence. Never drop by prefix or as automatic rollback.
   [protected Pillar](security.md#resolve-once-when-compiling-pillar). The
   adapter rejects an unresolved `sdb:` reference and does not retry failed
   SQL logins as Windows. Check the target's Pillar assignment and refresh it
-  after rotation. Never print the credentials. Sanitized adapter errors do
+  after rotation. Stop on compilation errors; never print the credentials.
+  Keep [compiler logs](security.md#diagnostics-and-verification) private:
+  debug logging can expose rendered Pillar, and even a render error can
+  include the template and provider exception. Sanitized adapter errors do
   not protect job arguments, query results, ODBC tracing or third-party logs.
   If a secret escaped, restrict access, notify security privately and rotate
   it through the owner. Do not post raw diagnostics.
@@ -76,6 +114,22 @@ apply once and confirm absence. Never drop by prefix or as automatic rollback.
   verify certificate private-key access for the intended identity, keep the
   previous binding and credential available securely and plan any restart
   separately. Test actual access after activation; roll back under change control.
+
+## Per-IP TCP changes
+
+Read `win_mssql_network.info`. For an eligible standalone instance with TCP
+already enabled and `listen_on_all_ips: false`, verify the exact `instance_id`,
+active `IPn` group and existing address. Keep independent administrative access.
+Preview [per-IP bindings](network.md) with `win_mssql_network.set_tcp_bindings`
+and `test=True`; save `rollback` before authorizing a write. The broader
+`plan` is not an apply API. `firewall_scope` does not open ports.
+
+If `applied: null`, even empty `changes` may hide a partial registry write.
+Do not restart or retry. Re-read the same group and address, compare enabled,
+static and dynamic port values with the snapshot and have the Windows owner
+restore them if necessary. `rollback` is a record, not a command. After
+verified readback, arrange any required restart separately and test actual
+client connectivity. An unchanged repeat does not cancel a pending restart.
 
 ## Principal and storage drift
 
@@ -97,10 +151,19 @@ apply once and confirm absence. Never drop by prefix or as automatic rollback.
 
 ## Backup verification and restore
 
-1. Confirm database identity, recovery model, desired recovery point and
-   current replica role. Verify the engine account can write a new, unique,
-   drive-qualified file and read it back. Existing media can accumulate
-   backup sets. A one-off `win_mssql_backup.backup_database` runs immediately;
+For either backup API, verify database identity, recovery model, replica role,
+free space and the engine account's read and write access first. For a new local
+full copy with description and retention, [win_mssql_media.backup_database](media.md)
+rejects an existing file. It requires a non-AG database and a Minion that
+can reserve a file in the protected directory. Preview with `test=True`;
+review the plan and use its `preview_id` only for the same approved operation
+with `test=False` and `confirm=True`. On failure after reservation, preserve the file even if empty.
+Here `verified: true` checks file and header, **not** `VERIFYONLY`. Continue
+with step 2. Step 1 describes the general backup API instead.
+
+1. For the general API choose a unique, drive-qualified file that does
+   not exist. Existing media can accumulate backup sets.
+   A one-off `win_mssql_backup.backup_database` runs immediately;
    for an isolated full copy use `copy_only=True`, `checksum=True` and a
    finite `timeout` in seconds. Zero is not a deadline. Do not use that copy
    to establish a differential base.
@@ -126,13 +189,26 @@ apply once and confirm absence. Never drop by prefix or as automatic rollback.
 
 ### New database from an ordered chain
 
+Read the selected set first, for example:
+
+```bash
+salt 'sql-lab' win_mssql_restore.file_list instance_name=DSC source=C:/Lab/base.bak position=2 timeout=60
+```
+
+Require `result: true`, the expected device, position and complete `files`.
+Map each `logical_name` to a new path; never copy `physical_name` into the
+plan. A file list does not verify a backup or its chain. Disk positions start
+at 1; native S3 accepts only position 1 on a single-set object.
+
 Use [win_mssql_restore.restore_chain](restore.md) with `test=True`. Specify
 `source_database`, a different destination `name`, ordered `media` with
 positions and an explicit `move` path for **every** logical file. Require
 `result: true`, `phase: preview`, the expected `plan` and all steps in
 `verified_media`. Preview reads media and checks paths, but reserves nothing.
 For `stop_at` require SQL Server 2022+ and qualifying log headers, not just
-a backup finish time. Do not infer this support from a 2019 disk restore.
+a backup finish time. Use source local time, not UTC by assumption. Check
+that time zone rules agree and avoid clock transitions. Do not infer this
+support from a 2019 disk restore.
 
 Only after approval, with exclusive access to the target and unchanged media,
 use `test=False` and `confirm=True` together. The call repeats preflight and
@@ -180,6 +256,12 @@ before enabling dependent specifications. Disabling or rebinding can interrupt
 other consumers and needs `allow_change: true`. Never remove the parent to
 repair a specification. See [audit dependencies](audit.md).
 
+To change only selected groups on an existing disabled specification, use
+[incremental edits](audit.md#incremental-specification-groups) with the exact
+parent, `enabled: false` and `add_groups` or `remove_groups`. Even preview
+requires `allow_remove: true` for removals. Do not mix these with `actions`
+or disable an active specification simply to make the preview pass.
+
 ## Agent job missed or failed
 
 Check edition, Agent service, Agent XPs, job owner, step rights, job and
@@ -201,6 +283,18 @@ membership, database synchronization and listener access independently.
 `win_mssql_ag.ready` is not a data health check. Rebuild the role map and
 resume only the missing [stages](always-on.md). Escalate ambiguous roles to
 the cluster owner; never force failover, remove a replica or reseed on timeout.
+
+After joining the database, use [local readiness](ag-readiness.md) on **each**
+node. For example, on the intended secondary:
+
+```bash
+salt 'sql-lab-secondary' win_mssql_readiness.ag_database instance_name=DSC group=SalesAG database=Sales expected_role=SECONDARY timeout=120 poll_interval=5
+```
+
+Require `result: true`, `ready: true` and `status: ready` for each expected
+role. `SYNCHRONIZING` is not `SYNCHRONIZED`, even for asynchronous commit.
+On timeout check progress and identity before another observation. A role or
+identity mismatch invalidates the plan. This check never authorizes failover.
 
 ### WSFC GO-NO-GO
 
@@ -243,6 +337,27 @@ the cluster owner; never force failover, remove a replica or reseed on timeout.
   state. Never overwrite an existing catalog or rerun setup blindly. Recover
   with the report owner. After an approved restart verify initialization,
   TLS, portal and an actual report. See [distribution and reporting](distribution-reporting.md).
+
+### Report server incident checks
+
+On the intended standalone installation, substitute `PBIRS` for `SSRS` only
+when that is the registered product. Start with reads:
+
+```bash
+salt 'sql-lab' win_mssql_rs_ops.diagnostics name=SSRS
+salt 'sql-lab' win_mssql_reporting.info name=SSRS configuration=True
+salt 'sql-lab' win_mssql_rs_catalog.info name=SSRS
+```
+
+`diagnostics` can return `result: true` and `installed: false`. Stop if
+registration is missing or ambiguous; do not turn an outage into an install.
+
+| Symptom | Check before taking action |
+| --- | --- |
+| Service running, portal unavailable | Compare SCM state, CIM web service flag, [URL and certificate bindings](rs-web.md), HTTP.sys and a real client request. `web_accessible: null` means untested. [Restart](rs-ops.md) is a one-shot action, not a connectivity test. If it fails after stopping, inspect dependencies and SCM before any new start. |
+| Reports time out | Verify the local catalog and both [catalog timeouts](rs-catalog.md). After a failed update read both values again: the logon timeout may already have changed. Source query and network failures need separate investigation. |
+| Missing execution history | Use `win_mssql_rs_ops.execution_summary` with the exact bound `database` and a short `hours` window. Check SELECT on `dbo.ExecutionLog3`, logging and retention. Narrow the window above 10,000 rows. Failure is not a count of zero. |
+| Unattended reports fail | Compare [account metadata](rs-identity.md) with the expected identity. Unknown is not absent. Removing the configuration does not delete the Windows account. Recover through the report owner and retest a dependent report. |
 
 ## Missing events or fleet results
 

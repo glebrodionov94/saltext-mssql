@@ -210,13 +210,13 @@ class HostTests(unittest.TestCase):
 
     def test_virtual_gmsa_and_service_names(self):
         self.opts["test"] = True
-        self.run.return_value = read(_SERVICE)
         for service_type, identity, service, gmsa in (
             ("SQLServerAgent", r"NT SERVICE\SQLAgent$ERP", "SQLAgent$ERP", False),
             ("DatabaseEngine", r"EXAMPLE\engine$", "MSSQL$ERP", True),
             ("SQLServerBrowser", r"NT SERVICE\SQLBrowser", "SQLBrowser", False),
             ("Search", r"NT SERVICE\MSSQLFDLauncher$ERP", "MSSQLFDLauncher$ERP", False),
         ):
+            self.run.return_value = read(dict(_SERVICE, service=service))
             result = account.managed(service_type, identity, instance_name="ERP")
             self.assertIsNone(result["result"], result)
             request = self.run.call_args.args[1]

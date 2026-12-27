@@ -50,14 +50,14 @@ def engine(name, service_type="DatabaseEngine"):
 
 
 def tls(thumbprint, force_encryption, dns_names, grant_key_read, ensure, allow_disable):
-    if type(force_encryption) is not bool or type(grant_key_read) is not bool:
-        raise Refusal("force_encryption and grant_key_read must be booleans")
+    if any(type(flag) is not bool for flag in (force_encryption, grant_key_read, allow_disable)):
+        raise Refusal("force_encryption, grant_key_read and allow_disable must be booleans")
     if ensure not in ("present", "absent"):
         raise Refusal("ensure must be present or absent")
     if (ensure == "absent" or not force_encryption) and allow_disable is not True:
         raise Refusal("Disabling forced encryption or unbinding requires allow_disable=True")
     if ensure == "absent":
-        if thumbprint or grant_key_read or dns_names:
+        if thumbprint is not None or grant_key_read or dns_names is not None:
             raise Refusal("Omit certificate options when removing the binding")
         return dict(thumbprint="", force_encryption=False, dns_names=[], grant_key_read=False)
     if not isinstance(thumbprint, str):
@@ -68,7 +68,10 @@ def tls(thumbprint, force_encryption, dns_names, grant_key_read, ensure, allow_d
     if dns_names is None:
         dns_names = []
     if not isinstance(dns_names, (list, tuple)) or any(
-        not isinstance(host, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}", host)
+        not isinstance(host, str) or len(host) > 253 or any(
+            not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+            for label in host.split(".")
+        )
         for host in dns_names
     ):
         raise Refusal("dns_names must be a list of explicit DNS names")
@@ -178,6 +181,9 @@ def changes(kind, state, request, force=False):
         if state["account"].casefold() != request["account"].casefold():
             return {"account": {"old": state["account"], "new": request["account"]}}
         return {"password_refresh": True} if force else {}
+    if (type(state["strict"]) is not bool or type(state["force_encryption"]) is not bool
+            or (request["thumbprint"] and type(state["key_read"]) is not bool)):
+        raise Refusal("Incomplete TLS or key access evidence")
     if state["strict"]:
         raise Refusal("Strict encryption is outside the scope of this state")
     result = {
@@ -189,3 +195,17 @@ def changes(kind, state, request, force=False):
             raise Refusal("Pre-grant private key Read access or specify grant_key_read=True")
         result["key_read"] = {"old": False, "new": True}
     return result
+
+
+def check_service(kind, request, snapshot, before=None):
+    """Bind every read to the selected service and preserve unmanaged prerequisites."""
+    if kind not in ("account", "tls"):
+        return
+    state = snapshot["state"]
+    if kind == "account" and state["service"].casefold() != request["service"].casefold():
+        raise Refusal("Windows service does not match the selected SQL service")
+    if before is not None:
+        field = "certificate" if kind == "account" else "account"
+        if (state[field].casefold() != before["state"][field].casefold()
+                or snapshot.get("guard") != before.get("guard")):
+            raise Refusal("SQL service or prerequisites changed during verification")

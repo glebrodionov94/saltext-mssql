@@ -25,6 +25,10 @@ def report(lane):
     )
     target = dict(
         name=args.instance,
+        service_name="MSSQLSERVER",
+        server="localhost",
+        instance_id="MSSQL15.MSSQLSERVER",
+        endpoints={"shared_memory": True},
         build=args.build,
         edition="Standard Edition",
         service_state="stopped" if lane == "service-down" else "running",
@@ -40,6 +44,10 @@ def report(lane):
     def scenario(options, row):
         row["sha256"] = PIN
         qualify.environment(options, SimpleNamespace(discover=lambda: discovery), row)
+        if lane == "service-down":
+            row.update(
+                sqlstate="08001", service_state="stopped", transport="shared-memory", writes=0
+            )
         if lane == "database":
             row["cleanup"] = "verified"
         if lane == "statement-timeout":
@@ -52,7 +60,15 @@ def report(lane):
 
 
 def test_local_cli_preserves_distinct_results(tmp_path):
-    lanes = ("windows", "sql", "limited", "limited-sql", "statement-timeout", "database")
+    lanes = (
+        "windows",
+        "sql",
+        "limited",
+        "limited-sql",
+        "statement-timeout",
+        "database",
+        "service-down",
+    )
     paths = []
     for lane in lanes:
         path = tmp_path / f"private-{lane}.json"
@@ -188,6 +204,12 @@ def test_no_cross_environment_or_wheel_credit(tmp_path, change):
         ("windows", {"side_by_side": 0}),
         ("windows", {"driver_file_version": "private-version"}),
         ("driver-missing", {"driver_file_version": "2017.1.1.0"}),
+        ("service-down", {"service_state": "unknown"}),
+        ("service-down", {"transport": "tcp"}),
+        ("service-down", {"sqlstate": "28000"}),
+        ("service-down", {"writes": False}),
+        ("service-down", {"writes": 1}),
+        ("service-down", {"writes": 0.0}),
         ("statement-timeout", {"sqlstate": "HYT01"}),
         ("statement-timeout", {"recovery": "private-data"}),
         ("database", {"cleanup": "manual-review"}),
@@ -198,7 +220,7 @@ def test_single_lane_still_requires_valid_evidence(tmp_path, lane, change):
 
 
 def test_missing_fields_never_default_to_success(tmp_path):
-    for lane in ("database", "statement-timeout"):
+    for lane in ("database", "statement-timeout", "service-down"):
         row = report(lane)
         for key in row:
             partial = row.copy()

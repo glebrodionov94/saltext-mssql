@@ -212,3 +212,11 @@ health samples from genuine recovery.
 failover or a restart. [Replication management](distribution-reporting.md)
 rejects unverifiable Distributor links and inconsistent ownership evidence.
 The ledger counts related inspections as partial, not production coverage.
+
+### Native evidence limits
+
+[Pipe and TCP keepalive](network.md) changes are configuration only.
+[Host identity and certificate checks](host-tls.md) separate registry evidence
+from effective TLS. [STOPAT preview](restore.md) reports missing media fields
+instead of guessing on older builds. The [stopped-service lane](native-qualification.md)
+requires an already stopped service; it cannot stop a live engine.

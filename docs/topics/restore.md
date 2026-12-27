@@ -83,6 +83,55 @@ salt 'sql-lab' win_mssql_restore.restore_chain \
   один набор. Используется только SQL `FROM URL`, без `FILE`, SDK и загрузчиков.
   Не передавайте ключи в URL или в аргументах Salt.
 
+## Почему SQL Server 2019 не проходит проверку STOPAT
+
+Сам SQL Server 2019 поддерживает `STOPAT`. Для восстановления по времени
+Microsoft требует одну и ту же точку в каждом `RESTORE LOG`. Остановиться
+внутри журнала с массовыми операциями с минимальным протоколированием нельзя.[3]
+Модуль строже: требует FULL на всей цепочке и проверки до первой записи.
+
+`TimeZone` и `LastValidRestoreTime` в `RESTORE HEADERONLY` доступны с SQL Server
+2022.[1] `last_valid_restore_time` в `msdb.dbo.backupset` также появился в 2022:
+это время последней записи журнала с меткой времени, а не конец копирования.
+Для последнего журнала метка должна быть строго позже точки.[2]
+
+Поэтому на целевом SQL Server 2019 модуль отказывает до чтения носителей,
+а на SQL Server 2022+ отклоняет наборы, созданные SQL Server 2019 (15.x).
+Ни `BackupFinishDate`, ни смещение текущих часов не заменяют эти данные.
+Не убирайте `stop_at` для обхода отказа: это запрос на восстановление **до конца**
+цепочки, а не на нужную секунду.
+
+### Отчёт без восстановления
+
+В команде из раздела «Предварительная проверка» оставьте `test=True`
+и `stop_at=2026-03-01T10:35:00`, добавьте `stop_at_report=True`.
+Этот флаг несовместим с `test=False` даже при подтверждении. Отчёт не меняет
+критерии допуска. При отказе смотрите первую причину в `error`, этап в `phase`
+и номер элемента `media` в `step`, когда он известен.
+
+Вложенный `stop_at_report` заполняется после проверки аргументов:
+
+- `stop_at`, `target_major` — запрошенная точка и основная версия целевого
+  экземпляра (если прочитана). `sets` содержит уже прочитанные заголовки,
+  а не список успешно проверенных носителей. Для каждого набора приведены
+  `step`, `source_major`, `has_time_zone`, `backup_finish`,
+  `last_valid_restore_time` и `has_bulk_logged_data`. `null` не доказывает
+  отсутствие массовых операций.
+- `clock` — распознанная зона `zone` и смещения от UTC в минутах за сутки до
+  и после точки (`before_minutes`, `after_minutes`). При разных смещениях
+  отчёт показывает оба значения, но отклоняет точку. `clock: null` означает,
+  что проверка не дошла до получения двух смещений.
+- `ready: true` означает только успешную предварительную проверку, включая
+  `VERIFYONLY`. Модуль не читает прикладные маркеры. Для доказательства
+  результата после восстановления нужна отдельная проверка обеих транзакций
+  на стенде, описанная ниже.
+
+Источники Microsoft Learn:
+
+1. [RESTORE HEADERONLY](https://learn.microsoft.com/en-us/sql/t-sql/statements/restore-statements-headeronly-transact-sql)
+2. [backupset](https://learn.microsoft.com/en-us/sql/relational-databases/system-tables/backupset-transact-sql?view=sql-server-ver16)
+3. [Восстановление на момент времени](https://learn.microsoft.com/en-us/sql/relational-databases/backup-restore/restore-a-sql-server-database-to-a-point-in-time-full-recovery-model?view=sql-server-ver15&preserve-view=true)
+
 ## Как читать результат
 
 `result: true` при `phase: preview` означает успешный план и `VERIFYONLY`, а не

@@ -529,3 +529,212 @@ def test_unknown_lane_cannot_fall_back_to_windows(lab):
     lab.sql["authentication"] = "NTLM"
     assert q.run(options(lane="statement_timeout"), q.native)["status"] == "failed"
     lab.catalog.cursor.assert_not_called()
+
+
+@pytest.fixture
+def stopped(lab, monkeypatch):
+    """Use the real ping and connection builder with inert SCM and ODBC providers."""
+    from saltext.mssql.modules import win_mssql_mod as api
+    from saltext.mssql.utils import _connection
+
+    monkeypatch.setattr(api, "connect", _connection.connect)
+    monkeypatch.setattr(_connection, "require_windows", lambda: None)
+    driver = "ODBC Driver 17 for SQL Server"
+    provider = sys.modules["pyodbc"]
+    provider.drivers = lambda: [driver]
+    provider.Error = RuntimeError
+    provider.connect = MagicMock(side_effect=provider.Error("08001", "private-diagnostic"))
+    scm = MagicMock(SERVICE_STOPPED=1, SERVICE_QUERY_STATUS=4, SC_MANAGER_CONNECT=1)
+    scm.QueryServiceStatus.return_value = (16, 1, 0, 0, 0, 0, 0)
+    monkeypatch.setitem(sys.modules, "win32service", scm)
+    data = api.discover()
+    row = data["instances"][0]
+    row.update(
+        name="LAB2",
+        service_name="MSSQL$LAB2",
+        server=r"localhost\LAB2",
+        instance_id="MSSQL15.LAB2",
+        service_state="stopped",
+        endpoints={"shared_memory": True},
+    )
+    return SimpleNamespace(
+        row=row,
+        data=data,
+        scm=scm,
+        api=api,
+        connect=provider.connect,
+        provider=provider,
+        args=options(lane="service-down", instance="LAB2"),
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"service_name": "MSSQL$LAB20"},
+        {"service_name": "SQLAgent$LAB2"},
+        {"service_name": None},
+        {"server": r"OTHER\LAB2"},
+        {"server": "localhost"},
+        {"instance_id": ""},
+    ],
+)
+def test_stopped_requires_exact_local_service_before_ping(stopped, change):
+    stopped.row.update(change)
+    report = q.run(stopped.args, q.native)
+    stopped.connect.assert_not_called()
+    assert report["status"] == "failed" and report["executed"] == 0
+
+
+@pytest.mark.parametrize("default", [False, True])
+def test_stopped_brackets_one_local_login_without_sql(stopped, default):
+    if default:
+        stopped.args.instance = "MSSQLSERVER"
+        stopped.row.update(
+            name="MSSQLSERVER",
+            server="localhost",
+            instance_id="MSSQL15.MSSQLSERVER",
+            service_name="MSSQLSERVER",
+        )
+    scm = stopped.scm
+    states = []
+
+    def query(handle):
+        assert handle is scm.OpenService.return_value
+        states.append(stopped.connect.call_count)
+        return (16, 1, 0, 0, 0, 0, 0)
+
+    scm.QueryServiceStatus.side_effect = query
+    report = q.run(stopped.args, q.native)
+    assert report["status"] == "passed" and report["executed"] == 1
+    assert states == [0, 1]
+    scm.OpenSCManager.assert_called_once_with(None, None, scm.SC_MANAGER_CONNECT)
+    scm.OpenService.assert_called_once_with(
+        scm.OpenSCManager.return_value, stopped.row["service_name"], scm.SERVICE_QUERY_STATUS
+    )
+    assert scm.CloseServiceHandle.call_count == 2
+    stopped.connect.assert_called_once()
+    endpoint = "lpc:." if default else r"lpc:.\LAB2"
+    connection = stopped.connect.call_args.args[0]
+    assert f";SERVER={{{endpoint}}};" in connection
+    assert connection.count("SERVER=") == 1 and "Trusted_Connection=yes;" in connection
+    assert stopped.connect.call_args.kwargs == {"timeout": 2, "autocommit": True}
+    assert stopped.provider.connect is stopped.connect
+    assert report["sqlstate"] == "08001" and report["service_state"] == "stopped"
+    assert report["transport"] == "shared-memory" and report["writes"] == 0
+    assert "private-" not in json.dumps(report) and "LAB2" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("state", ["running", "unavailable", "paused", "stopping", None])
+def test_stopped_unknown_or_active_is_not_an_outage(stopped, state):
+    stopped.row["service_state"] = state
+    report = q.run(stopped.args, q.native)
+    assert report["status"] == "unavailable" and report["executed"] == 0
+    stopped.connect.assert_not_called()
+
+
+@pytest.mark.parametrize("state", [4, 3, True, OSError("private-scm")])
+def test_stopped_requires_positive_scm_observation(stopped, state):
+    if isinstance(state, Exception):
+        stopped.scm.QueryServiceStatus.side_effect = state
+    else:
+        stopped.scm.QueryServiceStatus.return_value = (16, state, 0, 0, 0, 0, 0)
+    report = q.run(stopped.args, q.native)
+    assert report["status"] == "unavailable" and report["executed"] == 0
+    assert "private-" not in json.dumps(report)
+    stopped.connect.assert_not_called()
+    assert stopped.scm.CloseServiceHandle.call_count == 2
+
+
+@pytest.mark.parametrize("setting", [None, False, 1])
+def test_stopped_disabled_or_unknown_transport_is_unavailable(stopped, setting):
+    stopped.row["endpoints"]["shared_memory"] = setting
+    report = q.run(stopped.args, q.native)
+    assert report["status"] == "unavailable" and report["executed"] == 0
+    stopped.connect.assert_not_called()
+
+
+@pytest.mark.parametrize("after", [(16, 4), OSError("private-scm")])
+def test_stopped_drift_after_ping_is_failure(stopped, after):
+    stopped.scm.QueryServiceStatus.side_effect = [(16, 1), after]
+    report = q.run(stopped.args, q.native)
+    stopped.connect.assert_called_once()
+    assert report["status"] == "failed" and report["stage"] == "service-recheck"
+    assert report["executed"] == 0 and "private-" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("field", ["instance_id", "service_name", "server", "name"])
+def test_stopped_rejects_ambiguous_side_by_side_identity(stopped, field):
+    other = dict(
+        name="OTHER",
+        service_name="MSSQL$OTHER",
+        server=r"localhost\OTHER",
+        instance_id="MSSQL15.OTHER",
+    )
+    other[field] = stopped.row[field].lower()
+    stopped.data["instances"].append(other)
+    report = q.run(stopped.args, q.native)
+    assert report["status"] == "failed" and report["executed"] == 0
+    stopped.connect.assert_not_called()
+
+
+def test_stopped_absent_observation_is_unavailable(stopped):
+    del stopped.row["service_state"]
+    report = q.run(stopped.args, q.native)
+    assert report["status"] == "unavailable" and report["executed"] == 0
+    stopped.connect.assert_not_called()
+
+
+def test_stopped_correct_side_by_side_target(stopped):
+    stopped.data["instances"].insert(
+        0,
+        dict(
+            name="OTHER",
+            service_name="MSSQL$OTHER",
+            server=r"localhost\OTHER",
+            instance_id="MSSQL15.OTHER",
+            service_state="running",
+        ),
+    )
+    stopped.args.instance = "lab2"
+    report = q.run(stopped.args, q.native)
+    assert report["status"] == "passed" and report["side_by_side"] is True
+    assert r"SERVER={lpc:.\lab2};" in stopped.connect.call_args.args[0]
+
+
+def test_stopped_unexpected_login_closed_before_any_query(stopped):
+    stopped.connect.side_effect = None
+    session = stopped.connect.return_value
+    report = q.run(stopped.args, q.native)
+    assert report["status"] == "failed" and report["executed"] == 0
+    session.close.assert_called_once_with()
+    session.cursor.assert_not_called()
+
+
+@pytest.mark.parametrize("state", ["28000", "HYT00 detail", "S1T00", "HY008"])
+def test_stopped_unrelated_login_error_not_credited(stopped, state):
+    stopped.connect.side_effect = stopped.provider.Error(state, "private-[08001]")
+    report = q.run(stopped.args, q.native)
+    assert report["status"] == "failed" and report["stage"] == "negative-ping"
+    assert report["executed"] == 0 and "private-" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("fake", ["missing", "wrong-state", "retry", "remote"])
+def test_stopped_rejects_false_ping_evidence(stopped, monkeypatch, fake):
+    real_ping = stopped.api.ping
+
+    def ping(instance, timeout):
+        if fake == "remote":
+            with pytest.raises(q.Refused):
+                stopped.provider.connect("SERVER=other;", timeout=timeout, autocommit=True)
+        elif fake != "missing":
+            real_ping(instance, timeout)
+            if fake == "retry":
+                real_ping(instance, timeout)
+        return {"result": False, "sqlstate": "HYT01" if fake == "wrong-state" else "08001"}
+
+    monkeypatch.setattr(stopped.api, "ping", ping)
+    report = q.run(stopped.args, q.native)
+    assert report["status"] == "failed" and report["executed"] == 0
+    assert stopped.connect.call_count == (0 if fake in ("remote", "missing") else 1)
+    assert stopped.provider.connect is stopped.connect

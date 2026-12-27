@@ -44,12 +44,18 @@ def file_list(source, position=1, instance_name="MSSQLSERVER", timeout=600):
 
 
 def restore_chain(name, source_database, media, move, stop_at=None, instance_name="MSSQLSERVER",
-                  timeout=600, test=True, confirm=False):
+                  timeout=600, test=True, confirm=False, stop_at_report=False):
     """Preview a checksummed full, optional differential and ordered log chain.
 
     Supply explicit source/position pairs and a destination for every logical file.
     Only test=False with confirm=True can restore to a new name. Never overwrites
     or resumes. Returns the plan, verified media, completed steps and recovery checks.
+
+    Use stop_at=YYYY-MM-DDTHH:MM:SS in the source clock. With test=True and
+    stop_at, set stop_at_report=True for target and media versions, per-set
+    timestamps, clock offsets and preview readiness. On refusal inspect error,
+    phase and step when present. SQL Server 2019 lacks the required header
+    evidence. A successful preview does not prove which transactions recovered.
 
     CLI Example:
 
@@ -62,13 +68,21 @@ def restore_chain(name, source_database, media, move, stop_at=None, instance_nam
     try:
         _restore.require(type(test) is bool and type(confirm) is bool and (test or confirm),
                          "Use boolean test=True or test=False with confirm=True")
+        _restore.require(type(stop_at_report) is bool and
+                         (not stop_at_report or (test and stop_at is not None)),
+                         "Use boolean stop_at_report=True only with test=True and stop_at")
         media, move = _restore.inputs(name, source_database, media, move, instance_name, timeout)
+        stop = _restore.stop_time(stop_at)
+        if stop_at_report:
+            report["stop_at_report"] = dict(ready=False, stop_at=stop_at, clock=None, sets=[])
         report["phase"] = "connect"
         with _closing(_connect(instance_name, __pillar__, 30, "master")) as conn:
             conn.timeout = timeout
-            headers = _restore.preflight(conn, report, name, source_database, media, move, stop_at)
+            headers = _restore.preflight(conn, report, name, source_database, media, move, stop)
             if not test:
                 _restore.apply(conn, report, name, media, move, headers)
+        if stop_at_report:
+            report["stop_at_report"]["ready"] = True
         report.update(result=True, phase="preview" if test else "complete")
     except _restore.Refusal as exc:
         report["error"] = str(exc)
