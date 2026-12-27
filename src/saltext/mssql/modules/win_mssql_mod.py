@@ -7,10 +7,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from typing import Any
 
+from saltext.mssql.utils import _odbc
+from saltext.mssql.utils import _query as _guard
 from saltext.mssql.utils import _preflight
 from saltext.mssql.utils import _availability
 from saltext.mssql.utils import _ha
 from saltext.mssql.utils import _ha_service
+from saltext.mssql.utils import _connection
 from saltext.mssql.utils._connection import connect
 from saltext.mssql.utils._discovery import snapshot as _snapshot, s3_capability as _s3_capability
 from saltext.mssql.utils._discovery import discover_instances, installed_odbc_drivers
@@ -105,7 +108,11 @@ def ping(instance_name="MSSQLSERVER", timeout=5):
                 "latency_ms": round((time.perf_counter() - started) * 1000, 2),
                 "checked_at": row.get("checked_at")}
     except Exception as exc:
-        return _error(exc)
+        result = _error(exc)
+        if isinstance(exc, _odbc.ODBCError) and len(exc.args) == 2:
+            if exc.args[0] in ("HYT00", "HYT01", "S1T00", "HY008", "08001"):
+                result["sqlstate"] = exc.args[0]
+        return result
 
 def server_info(instance_name="MSSQLSERVER"):
     """
@@ -367,52 +374,47 @@ def agent_jobs(instance_name="MSSQLSERVER"):
     except Exception as exc:
         return _error(exc)
 
-def query(statement, parameters=None, instance_name="MSSQLSERVER", database="master", timeout=5):
-    """
-    Execute one read-only SELECT statement against the local instance.
+def _sql_connect(instance, timeout, database):
+    return connect(instance, __pillar__, timeout, database)
+
+
+def query(statement, parameters=None, instance_name="MSSQLSERVER", database="master", timeout=5,
+          statement_timeout=30):
+    """Run a restricted SELECT as the database user saltext_mssql_reader.
+
+    Return result, columns, rows and rowcount, or a sanitized error and error_type.
+    No fallback to the login. Use ? markers and a list of scalar parameters.
+    timeout bounds login, statement_timeout bounds each ODBC statement in seconds.
 
     CLI Example:
 
     .. code-block:: bash
 
-        salt-call --local win_mssql.query "SELECT DB_NAME() AS db"
+        salt-call --local win_mssql.query statement="SELECT DB_NAME() AS db" database=Reports
     """
-    normalized = statement.lstrip()
-    if not re.match(r"(?is)^SELECT\b", normalized):
-        return {"result": False, "error": "query() accepts SELECT statements only; use execute() with confirm=True for changes."}
-    if ";" in normalized.rstrip().rstrip(";"):
-        return {"result": False, "error": "query() accepts one statement only."}
-    try:
-        return {"result": True, **_query(statement, parameters or (), instance_name, database, timeout)}
-    except Exception as exc:
-        return _error(exc)
+    return _guard.run(_sql_connect, statement, parameters, instance_name, database,
+                      timeout, statement_timeout, read=True)
+
 
 def execute(statement, parameters=None, instance_name="MSSQLSERVER", database="master",
-            confirm=False, timeout=30):
-    """
-    Execute modifying SQL only when confirm=True is explicit.
+            confirm=False, timeout=30, statement_timeout=30):
+    """Execute immediately under the login with literal confirm=True. No preview.
+
+    Return result and first rowcount, or a sanitized error and error_type.
+    timeout bounds login, statement_timeout bounds each ODBC statement in seconds.
+    A failure does not guarantee rollback. Check state before retrying.
 
     CLI Example:
 
     .. code-block:: bash
 
-        salt-call --local win_mssql.execute "SELECT 1" confirm=True
+        salt-call --local win_mssql.execute statement="SELECT 1" database=Reports confirm=True
     """
     if confirm is not True:
-        return {"result": False, "error": "Modifying SQL requires confirm=True. No statement was executed."}
-    try:
-        conn = connect(instance_name, __pillar__, timeout, database)
-        try:
-            cursor = conn.cursor()
-            try:
-                cursor.execute(statement, tuple(parameters or ()))
-                return {"result": True, "rowcount": int(cursor.rowcount)}
-            finally:
-                cursor.close()
-        finally:
-            conn.close()
-    except Exception as exc:
-        return _error(exc)
+        return _guard.failure("InvalidInput", "Modifying SQL requires confirm=True.")
+    return _guard.run(_sql_connect, statement, parameters, instance_name, database,
+                      timeout, statement_timeout, read=False)
+
 
 def inventory(max_workers=4):
     """
@@ -433,11 +435,28 @@ def inventory(max_workers=4):
         return result
 
     # Resolve Salt loader context on the calling thread, never in the workers.
-    pillar = {"win_mssql": __pillar__.get("win_mssql", {})}
+    try:
+        root = _connection.pillar_root(__pillar__)
+    except Exception:
+        root = None
     drivers = result["odbc_drivers"]
     items = result["instances"]
 
-    def inspect_instance(item):
+    def snapshot(item):
+        if root is not None:
+            try:
+                return _connection.profile_snapshot(root, item["name"])
+            except Exception:
+                pass
+        return None
+
+    jobs = [(item, snapshot(item)) for item in items]
+
+    def inspect_instance(job):
+        item, pillar = job
+        if pillar is None:
+            return {**item, "server_info": None, "probe_status": "unavailable",
+                    "error": "SQL Server metadata probe unavailable"}
         info = _server_info(item["name"], pillar, drivers)
         server = info.get("server")
         details = {**item, "server_info": server, "error": info.get("error"),
@@ -450,11 +469,11 @@ def inventory(max_workers=4):
             details["build"] = details.get("product_version")
         return details
 
-    if len(items) == 1 or max_workers == 1:
-        instances = [inspect_instance(item) for item in items]
+    if root is None or len(items) == 1 or max_workers == 1:
+        instances = [inspect_instance(job) for job in jobs]
     else:
         with ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
-            instances = list(pool.map(inspect_instance, items))
+            instances = list(pool.map(inspect_instance, jobs))
     return {**result, "instances": instances}
 
 

@@ -3,7 +3,8 @@
 This matrix is the traceability contract for the complete 1.0.0 scope. It maps
 upstream SqlServerDsc resource families to the intended `win_mssql` API.
 Inspect upstream implementation code, schemas, examples, and tests before
-declaring each row complete.
+declaring each row complete. See the [pinned coverage ledger](../coverage/README.md),
+[local native qualification](native-qualification.md) and [external lab gates](lab-gates.md).
 
 | Upstream resource family | Planned Salt API | Status |
 |---|---|---|
@@ -18,22 +19,23 @@ declaring each row complete.
 | SqlAlwaysOnService | `win_mssql_always_on.managed`, `win_mssql.always_on` | [Initial implementation](always-on.md) |
 | SqlWaitForAG | `win_mssql_ag.ready`, `win_mssql.wait_for_ag` | [Initial implementation](always-on.md) |
 | SqlAgentAlert | `win_mssql_agent_alert.present/absent` | Initial implementation (severity and message ID) |
-| SqlAgentFailsafe | `win_mssql_agent_failsafe.managed` | [Initial implementation](agent.md#fail-safe-operator) |
+| SqlAgentFailsafe | `win_mssql_agent_failsafe.managed` | [Initial implementation](agent.md) |
 | SqlAgentOperator | `win_mssql_agent_operator.present/absent` | Initial implementation |
 | [SQL Agent email subscriptions](agent.md) | `win_mssql_agent_notification.email_present/email_absent` | Initial implementation (extension) |
 | SQL Agent Jobs / Steps / Schedules | `win_mssql_agent_job.*`, `win_mssql_agent_schedule.*` | [Initial implementation](agent-jobs.md) (local jobs, T-SQL, bounded history, once, daily, weekly, monthly and sub-day schedules) |
 | SqlAlias | `win_mssql_alias.present/absent` | [Initial implementation](instance-settings.md) |
 | SqlConfiguration | `win_mssql_configuration.managed` | Numeric ODBC reads; temporary advanced flag cleanup and verification. Serialize changes: RECONFIGURE is instance-wide. On failure check the target before retrying; manual_intervention_required refers to flag restoration only. |
+| Storage | `win_mssql_storage.info/manage/managed` | [File and filegroup lifecycle](storage.md); SQL 2019 lab |
 | SqlDatabase | `win_mssql_database.present/absent/managed`, `win_mssql.database_list`, `win_mssql.database_info` | Single-query inventory; engine-aware compatibility checks, creation preview and verified property updates. Collation is creation-only; partial failures do not drop databases. |
 | SqlDatabaseDefaultLocation | `win_mssql_database_default_location.managed` | [Initial implementation](instance-settings.md) |
 | SqlDatabaseMail | `win_mssql_database_mail.managed/absent` | [Initial implementation](instance-settings.md) |
 | SqlDatabaseObjectPermission | `win_mssql_database_object_permission.managed` | [Initial implementation](permissions.md) |
 | SqlDatabasePermission | `win_mssql_database_permission.managed` | [Initial implementation](permissions.md) |
-| SqlDatabaseRole | `win_mssql_database_role.present/absent/member_present/member_absent` | Initial implementation |
-| SqlDatabaseUser | `win_mssql_database_user.present/absent`; `win_mssql_security.*` | Initial implementation |
+| SqlDatabaseRole | `win_mssql_database_role.present/absent/member_present/member_absent` | [Explicit drift and membership](principals.md); SQL 2019 lab |
+| SqlDatabaseUser | `win_mssql_database_user.present/absent`; `win_mssql_security.*` | [Explicit drift and membership](principals.md); SQL 2019 lab |
 | SqlEndpoint | `win_mssql_endpoint.present/absent` | [Initial implementation](always-on.md) |
 | SqlEndpointPermission | `win_mssql_endpoint_permission.present/absent` | [Initial implementation](permissions.md) |
-| SqlLogin | `win_mssql_login.present/absent/enabled/disabled`; `win_mssql_security.*` | Initial implementation |
+| SqlLogin | `win_mssql_login.present/absent/enabled/disabled`; `win_mssql_security.*` | [Explicit drift and membership](principals.md); SQL 2019 lab |
 | SqlMaxDop | `win_mssql_maxdop.managed` | Initial implementation |
 | SqlMemory | `win_mssql_memory.managed` | Initial implementation |
 | SqlPermission | `win_mssql_permission.managed` | [Initial implementation](permissions.md) |
@@ -42,17 +44,19 @@ declaring each row complete.
 | SqlRS | `win_mssql_reporting.managed/catalog_present` | [Initial implementation](distribution-reporting.md) (native web settings and fresh local catalog) |
 | SqlRSSetup | `win_mssql_reporting.installed` | [Initial implementation](distribution-reporting.md) (standalone Developer and Evaluation installation) |
 | SqlReplication | `win_mssql_replication.present/absent` | [Initial implementation](distribution-reporting.md) (dedicated local distribution and local report; configured topology pending) |
-| SqlRole | `win_mssql_role.present/absent/member_present/member_absent` | Initial implementation |
-| SqlScript | `win_mssql.execute` | Initial implementation |
-| SqlScriptQuery | `win_mssql.query` | Initial implementation |
+| SqlRole | `win_mssql_role.present/absent/member_present/member_absent` | [Explicit drift and membership](principals.md); SQL 2019 lab |
+| SqlScript | `win_mssql.execute` | [Restricted reads, confirmed writes and statement timeouts](query.md) |
+| SqlScriptQuery | `win_mssql.query` | [Restricted reads, confirmed writes and statement timeouts](query.md) |
 | SqlSecureConnection | `win_mssql_secure_connection.managed/absent` | [Initial implementation](windows-host.md) |
 | SqlServiceAccount | `win_mssql_service_account.managed` | [Initial implementation](windows-host.md) |
-| Identity and rights | win_mssql.prerequisites | [Read-only scoped permission checks](security.md#read-only-permission-preflight) |
+| ODBC profiles | `win_mssql` | [Local TLS and Pillar contract](security.md); synthetic SDB backend |
+| Identity and rights | win_mssql.prerequisites | [Read-only scoped permission checks](security.md) |
 | Local inventory | win_mssql grain / discover / inventory | [Local facts and live probes](#local-inventory) |
 | SqlSetup | Excluded: installs SQL Server Database Engine | Excluded by design |
 | Windows service status/control | `win_mssql_windows.service_status/service_control`, `win_mssql_service.running/stopped` | Initial implementation |
 | SqlTraceFlag | `win_mssql_trace_flag.managed` | [Initial implementation](instance-settings.md) |
 | SqlWindowsFirewall | `win_mssql_firewall.present/absent` | [Initial implementation](windows-host.md) |
+| Native restore chain | `win_mssql_restore.restore_chain` | [Disk preview and recovery](restore.md); STOPAT and S3 lab pending |
 | Backup / Restore helpers | `win_mssql_backup.backup_database/restore_database/verify_backup/credential_*` | Initial implementation; [restore consent](#restore-consent) unit-tested |
 | Native S3 connector | `win_mssql_backup.capabilities/create_s3_credential/backup_database/restore_database` | [Exact profile binding and explicit rotation](#sql-only-s3-credentials); supported-engine qualification pending |
 

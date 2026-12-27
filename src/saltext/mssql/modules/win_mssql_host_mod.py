@@ -2,6 +2,7 @@
 
 from saltext.mssql.utils import _windows_provider as _provider
 from saltext.mssql.utils import _windows_settings as _settings
+from saltext.mssql.utils import _connection
 from saltext.mssql.utils._platform import is_windows
 
 __virtualname__ = "win_mssql_host"
@@ -24,15 +25,13 @@ def _guard(test, confirm):
 
 def _credential(profile, account):
     try:
-        entry = __pillar__["win_mssql"]["security"]["service_accounts"][profile]
+        entry = _connection.pillar_root(__pillar__)["security"]["service_accounts"][profile]
         if entry["account"].casefold() != account.casefold():
             raise ValueError
         password = entry["password"]
         if password.startswith("sdb://"):
             password = __salt__["sdb.get"](password)
-        if not isinstance(password, str) or not password or password.startswith("sdb://") or "\0" in password:
-            raise ValueError
-        return password
+        return _connection.resolved_credential(password)
     except Exception:
         raise ValueError("Check the service account and its protected Pillar or SDB profile") from None
 

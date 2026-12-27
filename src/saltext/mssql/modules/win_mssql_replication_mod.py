@@ -4,6 +4,7 @@ from contextlib import closing
 
 from saltext.mssql.utils import _replication as _rep
 from saltext.mssql.utils._connection import connect
+from saltext.mssql.utils import _connection
 from saltext.mssql.utils._platform import is_windows
 
 __virtualname__ = "win_mssql_replication"
@@ -35,11 +36,11 @@ def info(instance_name="MSSQLSERVER", database="distribution"):
 
 def _secret(profile):
     try:
-        value = __pillar__["win_mssql"]["security"]["replication"][profile]["password"]
+        value = _connection.pillar_root(__pillar__)["security"]["replication"][profile]["password"]
         if value.startswith("sdb://"):
             value = __salt__["sdb.get"](value)
-        if (not value or value.startswith("sdb://") or "\0" in value
-                or len(value.encode("utf-16-le")) > 256):
+        value = _connection.resolved_credential(value)
+        if len(value.encode("utf-16-le")) > 256:
             raise ValueError
         return value
     except Exception:
