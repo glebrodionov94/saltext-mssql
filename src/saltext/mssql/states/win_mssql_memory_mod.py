@@ -1,7 +1,11 @@
 """Idempotent state for SQL Server min/max server memory."""
 from __future__ import annotations
 
+from saltext.mssql.modules.win_mssql_configuration_mod import _plan, _read
+
 __virtualname__ = "win_mssql_memory"
+_MIN = "min server memory (MB)"
+_MAX = "max server memory (MB)"
 
 
 def __virtual__():
@@ -10,36 +14,44 @@ def __virtual__():
     return __virtualname__
 
 
-def managed(min_memory_mb=None, max_memory_mb=None, instance_name="MSSQLSERVER"):
-    ret = {"name": instance_name, "result": True, "changes": {}, "comment": ""}
+def managed(min_memory_mb=None, max_memory_mb=None, instance_name="MSSQLSERVER", name=None):
+    """Manage explicit memory limits in MB under exclusive configuration access.
+
+    ``name`` labels the state; only ``instance_name`` selects the instance.
+    Omitted limits are preserved. Test mode previews changes without writes;
+    matching limits return no changes. Writes are separate, not atomic.
+
+    .. code-block:: yaml
+
+        memory_budget:
+          win_mssql_memory.managed:
+            - instance_name: MSSQLSERVER
+            - min_memory_mb: 1024
+            - max_memory_mb: 12288
+    """
+    label = instance_name if name is None else name
+    ret = {"name": label, "result": True, "changes": {}, "comment": ""}
     try:
-        options = {
-            "min server memory (MB)": min_memory_mb,
-            "max server memory (MB)": max_memory_mb,
-        }
-        current_values = {}
-        for option in options:
-            current = __salt__["win_mssql_configuration.option_info"](option, instance_name)
-            if not current.get("result") or not current.get("exists"):
-                ret.update(result=False, comment=current.get("error", f"Missing option {option!r}"))
-                return ret
-            current_values[option] = int(current["option"]["value"])
-
-        desired_min = current_values["min server memory (MB)"] if min_memory_mb is None else int(min_memory_mb)
-        desired_max = current_values["max server memory (MB)"] if max_memory_mb is None else int(max_memory_mb)
-        if desired_min > desired_max:
-            ret.update(result=False, comment="min_memory_mb cannot exceed max_memory_mb")
-            return ret
-
+        reader = __salt__["win_mssql_configuration.option_info"]
+        rows = {key: _read(key, instance_name, reader) for key in (_MIN, _MAX)}
+        current_max = rows[_MAX]["value"]
+        # A configured zero can represent the unlimited SQL Server default.
+        if current_max == 0 and rows[_MAX]["value_in_use"] == 2147483647:
+            current_max = rows[_MAX]["value_in_use"]
+        desired = {_MIN: rows[_MIN]["value"], _MAX: current_max}
         changes = {}
-        for option, value in options.items():
+        for key, value in ((_MIN, min_memory_mb), (_MAX, max_memory_mb)):
             if value is None:
                 continue
-            old = current_values[option]
-            new = int(value)
-            if old != new:
-                changes[option] = {"old": old, "new": new}
+            row = rows[key]
+            desired[key], delta, _ = _plan(row, value, row["pending_options"], reader, instance_name)
+            if delta:
+                changes[key] = delta["value"]
 
+        if max_memory_mb is not None and desired[_MAX] <= 0:
+            raise ValueError("max_memory_mb must be positive")
+        if desired[_MIN] > desired[_MAX]:
+            raise ValueError("min_memory_mb cannot exceed max_memory_mb")
         if not changes:
             ret["comment"] = "SQL Server memory configuration is already in the desired state"
             return ret
@@ -47,26 +59,23 @@ def managed(min_memory_mb=None, max_memory_mb=None, instance_name="MSSQLSERVER")
             ret.update(result=None, changes=changes, comment="SQL Server memory settings would be updated")
             return ret
 
-        # Avoid transient invalid configurations while changing both bounds.
-        if desired_min > current_values["max server memory (MB)"]:
-            order = ["max server memory (MB)", "min server memory (MB)"]
-        elif desired_max < current_values["min server memory (MB)"]:
-            order = ["min server memory (MB)", "max server memory (MB)"]
-        else:
-            order = ["min server memory (MB)", "max server memory (MB)"]
-
-        for option in order:
-            if option not in changes:
+        # Lower the minimum first unless it would exceed the old maximum.
+        order = (_MAX, _MIN) if desired[_MIN] > current_max else (_MIN, _MAX)
+        for key in order:
+            if key not in changes:
                 continue
             result = __salt__["win_mssql_configuration.set_option"](
-                option, changes[option]["new"], instance_name=instance_name, confirm=True
+                key, desired[key], instance_name=instance_name, confirm=True
             )
-            if not result.get("result"):
-                ret.update(result=False, comment=result.get("error", f"Unable to set {option}"))
+            if result.get("result") is not True:
+                ret.update(result=False, comment=result.get("error", f"Unable to set {key}"))
                 return ret
+            if result["changes"]:
+                ret["changes"][key] = result["changes"]["value"]
 
-        ret.update(changes=changes, comment="Updated SQL Server memory settings")
-        return ret
-    except Exception as exc:
+        ret["comment"] = "Updated SQL Server memory settings"
+    except ValueError as exc:
         ret.update(result=False, comment=str(exc))
-        return ret
+    except Exception:
+        ret.update(result=False, comment="Cannot reconcile SQL Server memory settings")
+    return ret

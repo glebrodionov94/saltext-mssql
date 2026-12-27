@@ -154,6 +154,12 @@ def run(salt, operation, instance, database, timeout, statement_timeout, read, p
             raise ValueError
         if operation == "test":
             return {"result": True, "compliant": value == 1}
+        if value == 0 and operation == "apply" and write.lstrip().lower().startswith("update"):
+            # TOP (1) limits writes but does not identify a unique existing row.
+            table, columns = marker
+            key_probe = f"SELECT COUNT(*) AS value FROM {table} WHERE {columns[1]} = ?"
+            if _count(salt, target, key_probe, (params[1],)) != 1:
+                raise ValueError
     except Exception:
         return failure("ReadError", "Cannot verify the restricted marker count.")
     if value == 1:

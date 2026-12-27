@@ -210,6 +210,38 @@ def unused_ndf(catalog):
     return catalog
 
 
+@pytest.mark.parametrize("drift", ["matched", "replaced", "read_only", "offline", "growth"])
+def test_refresh_default_before_write(unused_ndf, monkeypatch, drift):
+    from saltext.mssql.utils import _storage
+
+    catalog = unused_ndf
+    snapshot = _storage.snapshot
+
+    def concurrent_change(conn, name):
+        initial = snapshot(conn, name)
+        monkeypatch.setattr(_storage, "snapshot", snapshot)
+        if drift == "matched":
+            for group in catalog["groups"]:
+                group["is_default"] = group["name"] == "Reports"
+        elif drift == "replaced":
+            catalog["groups"][1]["data_space_id"] = 7
+        elif drift == "read_only":
+            catalog["groups"][1]["is_read_only"] = True
+        elif drift == "growth":
+            catalog["files"][0]["growth"] = 256
+        else:
+            catalog["files"][-1]["state_desc"] = "OFFLINE"
+        return initial
+
+    monkeypatch.setattr(_storage, "snapshot", concurrent_change)
+    catalog["opts"]["test"] = False
+    result = catalog["state"].managed(
+        "Lab", default_filegroup="Reports", files={"data": {"growth": "1MB"}}
+    )
+    assert not catalog["writes"] and not result["changes"]
+    assert result["result"] is (drift == "matched")
+
+
 def test_metadata_only_file_then_group(unused_ndf):
     catalog = unused_ndf
     managed = catalog["state"].managed

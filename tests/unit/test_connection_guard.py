@@ -208,3 +208,13 @@ def test_cleanup_preserves_primary_error_without_retry_or_raw_chain(provider, st
     assert caught.value.__context__ is caught.value.__cause__ is None
     method.assert_called_once()
     raw.close.assert_called_once_with()
+
+
+def test_restricted_reads_do_not_share_odbc_pool_keys(provider):
+    provider.connect.side_effect = RuntimeError(PRIVATE)
+    for _ in range(2):
+        assert not api.query('SELECT 1')['result']
+    assert not api.execute('SELECT 1', confirm=True)['result']
+    first, second, normal = [c.args[0] for c in provider.connect.call_args_list]
+    assert len({first, second, normal}) == 3
+    assert 'APP=saltext-mssql;' in normal

@@ -120,6 +120,15 @@ error: Choose MB or percent for max_memory, not both
 частичного плана. Не используйте пустые `changes` как признак успеха без
 проверки `result`. Текст исключений драйвера и содержимое Pillar не возвращаются.
 
+Для применения согласованных значений в МБ используйте `win_mssql_memory.managed`.
+ID состояния — метка; экземпляр выбирает `instance_name`. Передавайте только нужные
+границы: пропуск или `null` сохраняет значение, `min_memory_mb: 0` явно задаёт ноль,
+а `max_memory_mb` должен быть положительным. Состояние не рассчитывает проценты
+и не вызывает планировщик. `test=True` проверяет диапазоны и порядок границ без
+записи. Обеспечьте исключительный доступ к настройкам и не управляйте теми же
+параметрами через `win_mssql_configuration.managed`. Записи выполняются отдельно:
+если вторая не удалась, проверьте обе границы перед повтором.
+
 ## Источники Microsoft Learn
 
 - [1] <https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/configure-the-max-degree-of-parallelism-server-configuration-option?view=sql-server-ver17>
@@ -127,3 +136,13 @@ error: Choose MB or percent for max_memory, not both
 - [3] <https://learn.microsoft.com/en-us/sql/relational-databases/system-dynamic-management-views/sys-dm-os-sys-info-transact-sql?view=sql-server-ver17>
 - [4] <https://learn.microsoft.com/en-us/sql/relational-databases/system-dynamic-management-views/sys-dm-os-schedulers-transact-sql?view=sql-server-ver17>
 - [5] <https://learn.microsoft.com/en-us/sql/relational-databases/system-dynamic-management-views/sys-dm-os-nodes-transact-sql?view=sql-server-ver17>
+
+## Явное значение MAXDOP
+
+`win_mssql_maxdop.managed` принимает целое `value` в диапазоне экземпляра SQL Server
+или строку с десятичным целым числом. `0` сбрасывает ограничение MAXDOP.
+Логические и дробные значения не допускаются. `name` — метка состояния,
+экземпляр выбирает `instance_name`. При `test=True` Salt проверяет план без записи.
+После изменения Salt проверяет настроенное и действующее значения. Повторное
+применение при их совпадении с заданным значением ничего не меняет. Не управляйте
+этой же настройкой через `win_mssql_configuration.managed`.

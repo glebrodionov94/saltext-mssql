@@ -382,6 +382,10 @@ def _sql_connect(instance, timeout, database):
     return connect(instance, __pillar__, timeout, database)
 
 
+def _reader_connect(instance, timeout, database):
+    return connect(instance, __pillar__, timeout, database, restricted_reader=True)
+
+
 def query(statement, parameters=None, instance_name="MSSQLSERVER", database="master", timeout=5,
           statement_timeout=30):
     """Run a restricted SELECT as the database user saltext_mssql_reader.
@@ -396,7 +400,7 @@ def query(statement, parameters=None, instance_name="MSSQLSERVER", database="mas
 
         salt-call --local win_mssql.query statement="SELECT DB_NAME() AS db" database=Reports
     """
-    return _guard.run(_sql_connect, statement, parameters, instance_name, database,
+    return _guard.run(_reader_connect, statement, parameters, instance_name, database,
                       timeout, statement_timeout, read=True)
 
 

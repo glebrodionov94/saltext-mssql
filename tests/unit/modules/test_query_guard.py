@@ -91,7 +91,7 @@ class Session:
         self.connections = []
         self.cursors = []
 
-    def connect(self, instance, pillar, timeout, database):
+    def connect(self, instance, pillar, timeout, database, *, restricted_reader=False):
         self.connections.append((instance, timeout, database))
         return self
 
