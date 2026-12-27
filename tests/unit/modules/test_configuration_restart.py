@@ -15,6 +15,15 @@ def row(value, active, dynamic):
     }}
 
 
+def test_unknown_active_value_is_not_restart_evidence(monkeypatch):
+    writes = []
+    monkeypatch.setattr(cfg, "option_info", lambda *_: row(0, None, False))
+    monkeypatch.setattr(cfg, "_write", lambda *args: writes.append(args))
+    result = cfg.set_option(NAME, 0, confirm=True)
+    assert result["result"] is False and result["changes"] == {}
+    assert "pending_restart" not in result and not writes
+
+
 @pytest.mark.parametrize("dynamic,active,pending", [
     (True, 16, False), (False, 16, True), (False, 0, False), (True, 0, False),
 ])
@@ -27,21 +36,31 @@ def test_effective_value(monkeypatch, dynamic, active, pending):
 
 @pytest.mark.parametrize("dynamic", [True, False])
 def test_managed_restart_comment(monkeypatch, dynamic):
-    reads = iter([row(32, 32, dynamic), row(32, 32, dynamic), row(0, 16, dynamic)])
+    current = row(32, 32, dynamic)
+    writes = []
 
     def info(name, instance):
         if name == "show advanced options":
             return row(1, 1, True)
-        return next(reads)
+        return current
+
+    def write(instance, option, value):
+        writes.append((instance, value))
+        current["option"].update(value=value, value_in_use=16)
 
     monkeypatch.setattr(cfg, "option_info", info)
-    monkeypatch.setattr(cfg, "_write", lambda *_: None)
+    monkeypatch.setattr(cfg, "_write", write)
     monkeypatch.setattr(state, "__opts__", {}, raising=False)
     monkeypatch.setattr(state, "__salt__", {
         "win_mssql_configuration.option_info": info,
         "win_mssql_configuration.set_option": cfg.set_option,
     }, raising=False)
-    result = state.managed(NAME, 0)
-    assert result["result"]
-    assert ("restart required" in result["comment"]) is not dynamic
+    for preview, expected, changed in ((True, None, True), (False, True, True), (False, True, False)):
+        monkeypatch.setitem(state.__opts__, "test", preview)
+        result = state.managed(NAME, 0, instance_name="DIST")
+        assert result["result"] is expected and bool(result["changes"]) is changed
+        assert ("restart required" in result["comment"]) is not dynamic
+        if not dynamic:
+            assert "DIST" in result["comment"]
+        assert writes == ([] if preview else [("DIST", 0)])
 
