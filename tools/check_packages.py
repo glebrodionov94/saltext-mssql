@@ -26,9 +26,20 @@ def require(condition, message):
         raise SystemExit(message)
 
 
+def check_os_classifiers(classifiers):
+    operating_systems = {c for c in classifiers if c.startswith("Operating System ::")}
+    require(
+        operating_systems == {"Operating System :: Microsoft :: Windows"},
+        "Expected Windows-only OS classifier",
+    )
+
+
 def check_source():
     answers = yaml.safe_load((ROOT / ".copier-answers.yml").read_text(encoding="utf-8"))
-    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    config = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    project = config["project"]
+    require(config["tool"]["setuptools"].get("platforms") == ["Windows"], "Windows platform policy")
+    check_os_classifiers(project.get("classifiers", []))
     expected = {
         "_src_path": "https://github.com/salt-extensions/salt-extension-copier",
         "_commit": "0.10.0-225-g2ec3d6f",
@@ -76,7 +87,24 @@ def check_payload(wheel, sdist):
         require(payload == expected, "Wheel payload differs from src/saltext/mssql")
     with tarfile.open(sdist) as archive:
         prefix = sdist.name.removesuffix(".tar.gz") + "/"
-        members = {item.name.removeprefix(prefix): item for item in archive if item.isfile()}
+        members = {}
+        seen = set()
+        for item in archive:
+            if item.isdir() and item.name == prefix[:-1]:
+                continue
+            name = item.name.removeprefix(prefix)
+            require(
+                item.name.startswith(prefix)
+                and (item.isfile() or item.isdir())
+                and "\\" not in name
+                and ":" not in name
+                and all(part not in ("", ".", "..") for part in name.split("/")),
+                f"Invalid sdist member: {item.name}",
+            )
+            require(name.casefold() not in seen, f"Duplicate sdist member: {name}")
+            seen.add(name.casefold())
+            if item.isfile():
+                members[name] = item
         for name in ("pyproject.toml", "README.md", "LICENSE", "NOTICE", "PKG-INFO"):
             require(name in members, f"Missing {name} in sdist")
         payload = {}
@@ -118,10 +146,7 @@ def check_install(artifact, project, version, args):
         check_platform(
             artifact, meta.get_all("Platform", []), dist.read_text("WHEEL"), args.strict_platform
         )
-        require(
-            "Operating System :: Microsoft :: Windows" in meta.get_all("Classifier", []),
-            "Missing Windows classifier",
-        )
+        check_os_classifiers(meta.get_all("Classifier", []))
         require(
             SpecifierSet(meta["Requires-Python"]) == SpecifierSet(project["requires-python"]),
             "Wrong Python requirement",

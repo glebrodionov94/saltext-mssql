@@ -1,7 +1,9 @@
 """Offline regression tests for the Windows distribution checks."""
 
 import importlib
+import tarfile
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 import yaml
@@ -52,3 +54,52 @@ def test_legacy_warning(checker, capsys):
         Path("saltext_mssql-1.0.tar.gz"), ["any"], "Tag: py2-none-any", strict=False
     )
     assert "WARNING" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "member",
+    ["pkg-1/README.md", "other/README.md", "pkg-1/../README.md", "pkg-1/readme.md"],
+)
+def test_ambiguous_sdist(checker, tmp_path, monkeypatch, member):
+    """Never collapse duplicate or foreign members into a valid-looking payload."""
+    monkeypatch.setattr(checker, "ROOT", tmp_path)
+    wheel = tmp_path / "pkg-1-py3-none-any.whl"
+    with ZipFile(wheel, "w") as archive:
+        archive.writestr("pkg-1.dist-info/LICENSE", b"")
+        archive.writestr("pkg-1.dist-info/NOTICE", b"")
+        archive.writestr("saltext/mssql/version.py", b"")
+    sdist = tmp_path / "pkg-1.tar.gz"
+    with tarfile.open(sdist, "w:gz") as archive:
+        for path in (
+            "pyproject.toml",
+            "README.md",
+            "LICENSE",
+            "NOTICE",
+            "PKG-INFO",
+            "src/saltext/mssql/version.py",
+        ):
+            archive.addfile(tarfile.TarInfo("pkg-1/" + path))
+        archive.addfile(tarfile.TarInfo(member))
+    with pytest.raises(SystemExit, match="sdist member"):
+        checker.check_payload(wheel, sdist)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ('platforms = ["Windows"]', 'platforms = ["any"]'),
+        (
+            '"Operating System :: Microsoft :: Windows",',
+            '"Operating System :: Microsoft :: Windows", "Operating System :: OS Independent",',
+        ),
+    ],
+)
+def test_windows_only_source(checker, tmp_path, monkeypatch, old, new):
+    answers = ".copier-answers.yml"
+    (tmp_path / answers).write_bytes((ROOT / answers).read_bytes())
+    project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert old in project
+    (tmp_path / "pyproject.toml").write_text(project.replace(old, new), encoding="utf-8")
+    monkeypatch.setattr(checker, "ROOT", tmp_path)
+    with pytest.raises(SystemExit, match="Windows"):
+        checker.check_source()

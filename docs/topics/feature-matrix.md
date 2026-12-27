@@ -194,3 +194,12 @@ returns unavailable if it cannot be read. Capability is not proof of access.
 - [Restore](restore.md) checks data checkpoints, offset stability and destination
   history. [Environment reports](native-qualification.md) distinguish missing
   SQL versions from evidence for the installed build.
+
+### Configuration changes and evidence
+
+[Per-IP settings](network.md) require the exact SQL instance and address;
+registry readback does not establish a listening port. [Unattended account
+removal](rs-identity.md) is not account creation. [Offline media preflight](rs-package.md)
+never runs setup. [Packaging checks](packaging.md) describe an example rather
+than an active hosted job. [Monitoring](monitoring.md) distinguishes invalid
+health samples from genuine recovery.

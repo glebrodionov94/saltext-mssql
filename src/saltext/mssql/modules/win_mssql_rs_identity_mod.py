@@ -1,11 +1,11 @@
-"""Read-only local report server identity and SMTP previews."""
+"""Local report server identity, guarded unattended removal and SMTP previews."""
 
 from saltext.mssql.utils import _rs_identity
 from saltext.mssql.utils import _rs_web_provider
 from saltext.mssql.utils._platform import is_windows
 
 __virtualname__ = "win_mssql_rs_identity"
-__load__ = ["info", "plan", "plan_unattended_removal"]
+__load__ = ["info", "plan", "plan_unattended_removal", "remove_unattended_account"]
 
 
 def __virtual__():
@@ -69,5 +69,26 @@ def plan_unattended_removal(name, expected_account, allow_remove=False):
     """
     try:
         return _rs_identity.removal(name, expected_account, allow_remove)
+    except Exception as exc:
+        return _rs_web_provider.failure(exc)
+
+
+def remove_unattended_account(
+    name, expected_account, allow_remove=False, confirm=False, test=False
+):
+    r"""Remove only the expected local unattended entry, never the Windows user.
+
+    Require allow_remove=True and, outside preview, confirm=True. Return None
+    in result for planned drift, True on verified removal or absence and False
+    on refusal or uncertain outcome. Inspect before retrying a failed write.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_rs_identity.remove_unattended_account name=SSRS expected_account='LAB\Reader' allow_remove=True test=True
+    """
+    try:
+        return _rs_identity.remove(name, expected_account, allow_remove, confirm, test)
     except Exception as exc:
         return _rs_web_provider.failure(exc)

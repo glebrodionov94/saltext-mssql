@@ -1,8 +1,14 @@
-"""Compare only public account labels and SMTP metadata from local native-mode WMI."""
+"""Local identity comparisons and guarded unattended entry removal."""
 
+import ipaddress
+import json
+import os
 import re
+import subprocess
+import uuid
 
 from saltext.mssql.utils import _rs_web_provider as local
+from saltext.mssql.utils._platform import require_windows
 
 _PROPERTIES = {
     "service_actual": "WindowsServiceIdentityActual",
@@ -32,12 +38,21 @@ def _account(value):
     )
 
 
-def _host(value):
-    return (
-        isinstance(value, str)
-        and len(value) <= 253
-        and all(re.fullmatch(_LABEL, part) for part in value.split("."))
-    )
+def _host(value, *, allow_ipv4=True):
+    if not isinstance(value, str) or len(value) > 253:
+        return False
+    labels = value.split(".")
+    if not all(re.fullmatch(_LABEL, part) for part in labels):
+        return False
+    # Do not let abbreviated, octal or hex addresses pass as DNS names.
+    if all(re.fullmatch(r"[0-9]+|0[xX][0-9a-fA-F]+", part) for part in labels):
+        if not allow_ipv4:
+            return False
+        try:
+            return str(ipaddress.IPv4Address(value)) == value
+        except ValueError:
+            return False
+    return True
 
 
 def _sender(value):
@@ -47,7 +62,7 @@ def _sender(value):
     return (
         len(mailbox) <= 64
         and all(re.fullmatch(r"[A-Za-z0-9_+-]+", part) for part in mailbox.split("."))
-        and _host(domain)
+        and _host(domain, allow_ipv4=False)
     )
 
 
@@ -118,3 +133,104 @@ def removal(name, expected_account, allow_remove):
     if old is None or old.lower() != expected_account.lower():
         raise local.Refusal("Unattended account is unknown or differs from expected_account")
     return _preview(state, {"unattended_account": {"old": old, "new": ""}})
+
+
+_FIELDS = ["InstallationID", "IsInitialized", "UnattendedExecutionAccount"]
+_GUARD = r"""
+$method = 'RemoveUnattendedExecutionAccount'
+$schema = Get-CimClass -Namespace $ns -ClassName MSReportServer_ConfigurationSetting
+if ($method -notin @($schema.CimClassMethods | ForEach-Object Name) -or
+    $c.IsInitialized -isnot [bool] -or !$c.IsInitialized -or
+    $c.UnattendedExecutionAccount -isnot [string] -or
+    $c.InstallationID -isnot [string] -or [guid]$c.InstallationID -eq [guid]::Empty) { exit 1 }
+"""
+_SNAPSHOT = _GUARD + r"""
+@{version=$versions[0].Name; installation=$c.InstallationID;
+  account=$c.UnattendedExecutionAccount} | ConvertTo-Json -Compress
+"""
+_REMOVE = _GUARD + r"""
+if ($request.version -cne $versions[0].Name -or
+    ![string]::Equals($request.installation, $c.InstallationID, [StringComparison]::Ordinal) -or
+    ![string]::Equals($request.account, $c.UnattendedExecutionAccount, [StringComparison]::Ordinal) -or
+    !$c.UnattendedExecutionAccount) { exit 1 }
+$out = Invoke-CimMethod -InputObject $c -MethodName $method
+if ($out.HRESULT -isnot [int] -or $out.HRESULT -ne 0) { exit 1 }
+if ($out.PSObject.Properties['ReturnValue'] -and
+    (($out.ReturnValue -isnot [int] -and $out.ReturnValue -isnot [uint32]) -or
+     $out.ReturnValue -ne 0)) { exit 1 }
+[Console]::Write('removed')
+"""
+
+
+def _snapshot(name):
+    data = local.read(name, _FIELDS, _SNAPSHOT)
+    if set(data) != {"version", "installation", "account"}:
+        raise ValueError
+    version = data["version"]
+    if not re.fullmatch(r"v[1-9][0-9]+", version) or int(version[1:]) < 14:
+        raise ValueError
+    if not uuid.UUID(data["installation"]).int:
+        raise ValueError
+    if data["account"] != "" and not _account(data["account"]):
+        raise ValueError
+    return data
+
+
+def _remove_once(name, before):
+    require_windows()
+    executable = os.path.join(
+        os.environ["SystemRoot"], "System32", "WindowsPowerShell", "v1.0", "powershell.exe"
+    )
+    request = {"product": name, "properties": _FIELDS, **before}
+    proc = subprocess.run(
+        [executable, "-NoProfile", "-NonInteractive", "-Command", local._HEADER + _REMOVE],
+        input=json.dumps(request).encode("ascii"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=True,
+        timeout=45,
+    )
+    return proc.stdout == b"removed"
+
+
+def _readback(name, before):
+    try:
+        after = _snapshot(name)
+        if after == dict(before, account=""):
+            return "absent"
+        if after == before:
+            return "unchanged"
+        if _account(after["account"]) and after == dict(before, account=after["account"]):
+            return "unexpected"
+    except Exception:
+        pass
+    return "unknown"
+
+
+def remove(name, expected_account, allow_remove, confirm, test):
+    name = local.product(name)
+    if allow_remove is not True or not _account(expected_account):
+        raise local.Refusal("Removal requires expected_account and allow_remove=True")
+    if type(test) is not bool or type(confirm) is not bool or not (test or confirm):
+        raise local.Refusal("Use test=True for preview or confirm=True to apply")
+    before = _snapshot(name)
+    old = before["account"]
+    result = {"name": name, "result": True, "changes": {}, "comment": "Unattended entry absent"}
+    if old == "":
+        return result
+    if old.lower() != expected_account.lower():
+        raise local.Refusal("Unattended account is unknown or differs from expected_account")
+    changes = {"unattended_account": {"old": old, "new": ""}}
+    if test:
+        return dict(result, result=None, changes=changes, comment="Would remove unattended entry")
+    try:
+        acknowledged = _remove_once(name, before)
+    except Exception:
+        acknowledged = False
+    observed = _readback(name, before)
+    if observed == "absent":
+        result["changes"] = changes
+    if not acknowledged or observed != "absent":
+        message = f"Removal failed or unverified; readback: {observed}. Inspect before retrying"
+        return dict(result, result=False, readback=observed, error=message, comment=message)
+    return dict(result, comment="Unattended entry removed and verified")

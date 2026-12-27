@@ -1,4 +1,4 @@
-"""Read local SQL Server network configuration without connecting to SQL Server."""
+"""Inspect and manage local SQL Server network configuration without connecting to SQL Server."""
 
 from saltext.mssql.utils import _network
 from saltext.mssql.utils import _network_scope
@@ -37,8 +37,8 @@ def plan(settings, instance_name="MSSQLSERVER"):
 
     Pass a mapping with keep_alive_ms, pipe_name, listen_on_all_ips or bindings.
     Use IPAll in listen-all mode. Pin each active IPn by its current ip_address
-    before requesting enabled, tcp_port or use_dynamic_port: true. No writes,
-    service actions, firewall operations or network tests are available.
+    before requesting enabled, tcp_port or use_dynamic_port: true. This plan never
+    writes, controls services, changes firewall rules or probes the network.
 
     CLI Example:
 
@@ -80,4 +80,40 @@ def firewall_scope(product, service_name=None):
         result["error"] = str(exc)
     except Exception:
         result["error"] = "Cannot verify local product registration and network requirements"
+    return result
+
+
+def set_tcp_bindings(bindings, instance_id, instance_name="MSSQLSERVER", confirm=False, test=False):
+    """Reconcile active IPn groups on a local standalone engine in per-IP mode.
+
+    Pin instance_id and each current ip_address from info. Use enabled,
+    tcp_port or use_dynamic_port: true. Preview returns changes, rollback
+    values and service restart impact. Writes require confirm=True; there
+    is no automatic restart or rollback. Check result before using applied.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_network.set_tcp_bindings instance_name=ERP instance_id=MSSQL15.ERP 'bindings={IP2: {ip_address: 192.0.2.1, tcp_port: 51433}}' test=True
+    """
+    result = {"result": False, "applied": False, "changes": {}, "restart_required": False}
+    try:
+        if type(test) is not bool or type(confirm) is not bool:
+            raise _network.Refusal("test and confirm must be booleans")
+        current = _network.inventory(instance_name, standalone=True)
+        plan = _network.binding_plan(current, bindings, instance_id)
+        if plan["changes"] and not test:
+            if not confirm:
+                raise _network.Refusal("Preview with test=True; changing bindings requires confirm=True")
+            result.update(plan, changes={}, planned_changes=plan["changes"])
+            _network.apply_bindings(current, plan, result)
+            result.pop("planned_changes")
+        result.update(plan, result=True)
+    except _network.Refusal as exc:
+        result["error"] = str(exc)
+    except Exception:
+        result["error"] = "Cannot reconcile local SQL Server TCP bindings"
+    if result["applied"] is None:
+        result["error"] = "Unverified TCP write; inspect inventory and rollback values before restart"
     return result

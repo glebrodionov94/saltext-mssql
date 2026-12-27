@@ -97,9 +97,9 @@ SQL Server 2012+, доступ к master и VIEW ANY DEFINITION для пров�
 |---|---|
 | ag | Только локальная реплика; `unhealthy` при resolving (даже без данных о синхронизации) или известном synchronization_health не HEALTHY. Отдельно `role_changed` с previous_role и role (primary, secondary, resolving). Требуются DMV и поддержка AG редакцией. |
 | replication | Целый ID агента локального Distributor; Проверяются состояние агента и задержка доставки от Distributor до подписчика, а не размер очереди. Нужны VIEW ANY DATABASE и SELECT на dbo.MSdistribution_agents и dbo.MSdistribution_history в указанной базе распространения. |
-| endpoint | `not_started`, если состояние конечной точки не STARTED. С SQL Server 2022 нужен VIEW SERVER SECURITY STATE. |
+| endpoint | `not_started` при STOPPED или DISABLED. Норму подтверждает только STARTED. С SQL Server 2022 нужен VIEW SERVER SECURITY STATE. |
 | security | `drift`, если действующее значение sys.configurations отличается от expected (по умолчанию false). С SQL Server 2022 нужен VIEW SERVER PERFORMANCE STATE. Разрешены xp_cmdshell, clr enabled, Ad Hoc Distributed Queries, Ole Automation Procedures, cross db ownership chaining. |
-| audit | Серверный аудит отключён (`disabled`) либо включён и получен статус, отличный от STARTED (`failed`). Если аудит включён, но строка sys.dm_server_audit_status недоступна, результат — `unavailable`. Нужен VIEW SERVER STATE, с SQL Server 2022 — VIEW SERVER SECURITY STATE. |
+| audit | Серверный аудит отключён (`disabled`) либо включён и получен известный статус, отличный от STARTED (`failed`). Если аудит включён, но строка sys.dm_server_audit_status недоступна, результат — `unavailable`. Нужен VIEW SERVER STATE, с SQL Server 2022 — VIEW SERVER SECURITY STATE. |
 
 `resource` содержит безопасную метку `tag`, `metric` — тип проверки, `condition` —
 причину инцидента. Числа `value`, `unit`, `threshold` передаются только при `lag`.
@@ -108,6 +108,14 @@ SQL Server 2012+, доступ к master и VIEW ANY DEFINITION для пров�
 чтения, недостаток прав либо неполные данные. Эти статусы не означают норму.
 Проверяйте видимость объектов под учётной записью Minion: адресные DENY могут
 скрыть объект даже при наличии общих прав. Смена роли не отменяет инцидент.
+
+Для `ag`, `audit` и `endpoint` неизвестные коды состояния, неверный формат строки
+или неизвестная версия сервера дают `unavailable`, а не `recovery`. Для `ag`
+так же обрабатываются отсутствующие сведения о редакции или `IsHadrEnabled`.
+Восстановление группы подтверждают локальная роль primary или secondary и
+`synchronization_health = 2` (HEALTHY) в одной строке. Известная роль может
+измениться и при неизвестном состоянии синхронизации. Для восстановления
+аудита нужны одновременно признак включения и статус STARTED.
 
 Одинаковые статусы не повторяются. Если после `incident` пропали права, маяк
 один раз сообщает `unavailable`. Повтор той же проблемы после возврата доступа

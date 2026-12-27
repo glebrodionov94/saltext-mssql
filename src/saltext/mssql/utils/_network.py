@@ -1,6 +1,7 @@
-"""Read-only SQL Server registry adapter and network policy checks."""
+"""Local SQL Server registry adapter and network policy checks."""
 
 import re
+from contextlib import ExitStack
 from ipaddress import ip_address
 
 from saltext.mssql.utils import _discovery
@@ -56,13 +57,15 @@ def _pipe(value):
     return value
 
 
-def _bindings(path, tcp):
+def _bindings(path, tcp, *, strict=False):
     import winreg
 
     groups = {}
     for i in range(winreg.QueryInfoKey(tcp)[0]):
         name = winreg.EnumKey(tcp, i)
         if not re.fullmatch(r"IP(All|[1-9][0-9]*)", name):
+            if strict and name.casefold().startswith("ip"):
+                raise Refusal("Unrecognized TCP IP group in local configuration")
             continue
         if name in groups:
             raise Refusal("Binding enumeration changed; retry inventory")
@@ -91,7 +94,8 @@ def inventory(instance_name, *, standalone=False):
     pattern = r"[A-Za-z0-9_$-]{1,16}"
     if not isinstance(instance_name, str) or not re.fullmatch(pattern, instance_name):
         raise Refusal("Specify one local SQL Server instance name")
-    matches = [item for item in _discovery.discover_instances()
+    instances = _discovery.discover_instances()
+    matches = [item for item in instances
                if item["name"].casefold() == instance_name.casefold()]
     if len(matches) != 1:
         raise Refusal("Expected exactly one matching local SQL Server instance")
@@ -99,6 +103,8 @@ def inventory(instance_name, *, standalone=False):
     ident = item["instance_id"]
     if not re.fullmatch(r"MSSQL[0-9]+\.[A-Za-z0-9_$-]+", ident, re.ASCII | re.I):
         raise Refusal("Invalid SQL Server registry instance ID")
+    if standalone and sum(i["instance_id"].casefold() == ident.casefold() for i in instances) != 1:
+        raise Refusal("Ambiguous SQL Server registry instance ID")
     root = rf"SOFTWARE\Microsoft\Microsoft SQL Server\{ident}"
     network = root + r"\MSSQLServer\SuperSocketNetLib"
     if standalone:
@@ -120,7 +126,7 @@ def inventory(instance_name, *, standalone=False):
         tcp = {"enabled": _flag(key, "Enabled"),
                "listen_on_all_ips": _flag(key, "ListenOnAllIPs"),
                "keep_alive_ms": _value(key, "KeepAlive", number=True),
-               "bindings": _bindings(network + r"\Tcp", key)}
+               "bindings": _bindings(network + r"\Tcp", key, strict=standalone)}
     with _open(network + r"\Np") as key:
         pipes = {"enabled": _flag(key, "Enabled"), "pipe_name": _pipe(_value(key, "PipeName"))}
     with _open(network + r"\Sm") as key:
@@ -216,3 +222,80 @@ def diff(protocols, settings):
         if old.casefold() != new.casefold():
             changes["named_pipes.pipe_name"] = {"old": old, "new": new}
     return changes
+
+
+def binding_plan(current, bindings, instance_id):
+    """Narrow the advisory plan to existing per-address configuration only."""
+    if current["instance_id"] != instance_id:
+        raise Refusal("Pin the registered instance_id from network inventory")
+    tcp = current["protocols"]["tcp"]
+    if not tcp["enabled"] or tcp["listen_on_all_ips"]:
+        raise Refusal("Require enabled TCP with ListenOnAllIPs already disabled")
+    changes = _binding_diff(tcp, {"bindings": bindings})
+    groups = tcp["bindings"]
+    previous = {}
+    for name in bindings:
+        row = groups[name]
+        if sum(item.get("ip_address") == row["ip_address"] for item in groups.values()) != 1:
+            raise Refusal("Ambiguous TCP binding address")
+        previous[name] = {key: row[key] for key in (
+            "ip_address", "enabled", "tcp_port", "dynamic_ports"
+        )}
+    instance = current["instance_name"]
+    service = "MSSQLSERVER" if instance.upper() == "MSSQLSERVER" else "MSSQL$" + instance
+    rollback = {"instance_name": instance, "instance_id": instance_id, "bindings": previous}
+    return {"instance_name": instance, "instance_id": instance_id, "service_name": service,
+            "changes": changes, "rollback": rollback if changes else {},
+            "restart_required_if_applied": bool(changes)}
+
+
+_VALUES = {"enabled": "Enabled", "tcp_port": "TcpPort", "dynamic_ports": "TcpDynamicPorts"}
+
+
+def _check_handle(key, row):
+    if (str(ip_address(_value(key, "IpAddress"))) != row["ip_address"]
+            or not _flag(key, "Active") or _flag(key, "Enabled") != row["enabled"]
+            or _value(key, "TcpPort") != row["tcp_port"]
+            or _value(key, "TcpDynamicPorts") != row["dynamic_ports"]):
+        raise Refusal("TCP binding changed on the selected registry key")
+
+
+def _order(operation):
+    # Install replacement ports before clearing old ones; enable before disabling.
+    _, field, value = operation
+    if field == "enabled":
+        return 2 if value else 3
+    return 0 if value else 1
+
+
+def apply_bindings(current, plan, result):
+    """Check every handle first; a failed write or readback must never be replayed."""
+    import winreg
+
+    ident = current["instance_id"]
+    path = rf"SOFTWARE\Microsoft\Microsoft SQL Server\{ident}\MSSQLServer\SuperSocketNetLib\Tcp"
+    access = winreg.KEY_READ | winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY
+    groups = current["protocols"]["tcp"]["bindings"]
+    operations = []
+    with ExitStack() as stack:
+        keys = {}
+        for label, change in plan["changes"].items():
+            _, _, name, field = label.split(".")
+            operations.append((name, field, change["new"]))
+            if name not in keys:
+                handle = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path + "\\" + name, 0, access)
+                keys[name] = stack.enter_context(handle)
+                _check_handle(keys[name], groups[name])
+        for name, field, value in sorted(operations, key=_order):
+            if inventory(current["instance_name"], standalone=True) != current:
+                raise Refusal("Local instance or network configuration changed before write")
+            key = keys[name]
+            _check_handle(key, groups[name])
+            kind = winreg.REG_DWORD if field == "enabled" else winreg.REG_SZ
+            result.update(applied=None, restart_required=None)
+            winreg.SetValueEx(key, _VALUES[field], 0, kind, int(value) if field == "enabled" else value)
+            groups[name][field] = value
+            _check_handle(key, groups[name])
+        if inventory(current["instance_name"], standalone=True) != current:
+            raise Refusal("Local instance or network configuration changed during readback")
+    result.update(applied=True, restart_required=True)

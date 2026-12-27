@@ -58,3 +58,5 @@ _____________
     win_mssql_script_mod
     win_mssql_rs_catalog_mod
     win_mssql_rs_ops_mod
+    win_mssql_network_mod
+    win_mssql_rs_identity_mod

@@ -1,5 +1,7 @@
 """Local standalone report package evidence. This module cannot run setup."""
 
+import re
+
 from saltext.mssql.utils import _rs_ops_provider as _local
 from saltext.mssql.utils import _rs_package as _package
 from saltext.mssql.utils._platform import is_windows
@@ -84,6 +86,7 @@ def plan(name, action, expected_version, expected_edition_id, media_path=None):
     """
     Return a review-only checklist for upgrade, repair or uninstall, never commands.
 
+    This checklist does not authenticate media; use preflight for that.
     Pin the exact installed version and known edition ID from inventory. Upgrade
     and repair require local media. Uninstall rejects media. Success means the
     checklist was produced, not that licensing, safety or setup was verified.
@@ -94,6 +97,57 @@ def plan(name, action, expected_version, expected_edition_id, media_path=None):
 
         salt-call --local win_mssql_rs_package.plan name=PBIRS action=uninstall expected_version=15.0.1.4 expected_edition_id=2017617798
     """
+    return _review(name, action, expected_version, expected_edition_id, media_path)
+
+
+def preflight(
+    name, action, expected_version, expected_edition_id, media_path,
+    expected_media_version, expected_sha256,
+):
+    """
+    Check local upgrade or repair media offline without executing setup.
+
+    Pin the installed product, unsigned edition ID and version, and supply
+    the exact four-part media product version and independently approved
+    SHA-256. Require cached Windows trust for a Microsoft signature. Return
+    review_only, empty changes, and either current and candidate evidence
+    or a sanitized error. This does not verify entitlement or approve setup.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_rs_package.preflight name=PBIRS action=upgrade expected_version=15.0.1.4 expected_edition_id=2017617798 media_path='D:\\Media\\PowerBIReportServer.exe' expected_media_version=15.0.2.3 expected_sha256=$APPROVED_SHA256
+    """
+    return _review(
+        name, action, expected_version, expected_edition_id, media_path,
+        pins=(expected_media_version, expected_sha256),
+    )
+
+
+def _matching_pins(name, action, current, version, digest):
+    if not isinstance(digest, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", digest):
+        return False
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]{2}(?:\.[0-9]{1,5}){3}", version):
+        return False
+    try:
+        product = _local.product(name)
+        edition, _ = _package.edition_labels(product, current["edition_id"])
+    except ValueError:
+        return False
+    source = tuple(map(int, current["version"].split(".")))
+    target = tuple(map(int, version.split(".")))
+    return (
+        current["name"] == product and current["edition"] == edition
+        and len(source) == 4 and max(source + target) <= 65535
+        and target[0] == source[0] and source[0] in (14, 15, 16)
+        and current["version"] == ".".join(map(str, source))
+        and version == ".".join(map(str, target))
+        and ((action == "repair" and target == source) or (action == "upgrade" and target > source))
+    )
+
+
+def _review(name, action, expected_version, expected_edition_id, media_path, pins=None):
     result = {"result": False, "changes": {}, "review_only": True}
     if (
         action not in ("upgrade", "repair", "uninstall")
@@ -113,20 +167,30 @@ def plan(name, action, expected_version, expected_edition_id, media_path=None):
         or current["edition_id"] != expected_edition_id
     ):
         return dict(result, error="Check stable service and matching known edition and version")
+    if pins is not None and not _matching_pins(name, action, current, *pins):
+        return dict(result, error="Unsupported product, edition, version path or SHA-256 pin")
     checks = ["verify_catalog_and_key_backups", "review_dependencies", "approve_maintenance_window"]
     if action == "uninstall":
         checks.append("approve_removal")
     else:
         try:
-            candidate = _package.media(current["name"], media_path)
+            if pins is None:
+                candidate = _package.media(current["name"], media_path)
+            else:
+                candidate = _package.verified_media(current["name"], media_path, pins[1])
+                if candidate["product_version"] != pins[0]:
+                    return dict(result, error="Report media product version does not match pin")
         except Exception:
-            return dict(result, error="Check local report installer and product")
+            if pins is None:
+                return dict(result, error="Check local report installer and product")
+            return dict(result, error="Check media, product, digest and cached signature trust")
         source = tuple(map(int, current["version"].split(".")))
         source += (0,) * (4 - len(source))
         target = tuple(map(int, candidate["product_version"].split(".")))
         if (action == "upgrade" and target <= source) or (action == "repair" and target != source):
             return dict(result, error="Use newer media for upgrade or matching media for repair")
         result["candidate"] = candidate
-        checks.extend(["verify_signature_and_digest", "verify_entitlement"])
+        checks.append("verify_signature_and_digest" if pins is None else "review_revocation_freshness")
+        checks.append("verify_entitlement")
         checks.append("verify_repair_need" if action == "repair" else "verify_upgrade_path")
     return dict(result, result=True, action=action, current=current, required_checks=checks)
