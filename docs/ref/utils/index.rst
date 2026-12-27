@@ -71,3 +71,5 @@ _________
     _rs_access
     _rs_retirement
     _rs_backup_scope
+    _server_details
+    _session_summary

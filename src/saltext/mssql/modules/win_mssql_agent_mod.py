@@ -772,3 +772,98 @@ def job_history(
         return {"result": True, "history": history, "next_before_id": cursor}
     except Exception:
         return {"result": False, "error": "Agent history unavailable; check access and time zone"}
+
+
+def job_list(
+    instance_name="MSSQLSERVER", include_steps=False, include_schedules=False,
+    include_history=False, history_limit=5,
+):
+    """
+    Return SQL Server Agent jobs keyed by lowercase job_id in ``jobs``.
+
+    Requires SQL Server 2019+ with Agent support and SELECT on msdb.dbo.sysjobs.
+    Agent does not need to be running. Requested lists are empty for jobs
+    without matching rows; unrequested lists are omitted. Additional SELECT
+    permissions in msdb are required on sysjobsteps, sysjobschedules and
+    sysschedules, or sysjobhistory for the respective options. History contains
+    the newest history_limit (1-500) job summaries per job, in descending
+    instance_id order, with native Agent local date, time and duration integers.
+    No step commands, output or history messages are returned.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.job_list instance_name=MSSQLSERVER include_steps=True
+    """
+    sections = {
+        "steps": include_steps, "schedules": include_schedules, "history": include_history,
+    }
+    if not all(isinstance(flag, bool) for flag in sections.values()):
+        return {"result": False, "error": "Agent inventory switches must be boolean"}
+    try:
+        _text(instance_name, "instance_name")
+        _plans._number(history_limit, "history_limit", 1, 500)
+    except ValueError:
+        return {"result": False, "error": "Invalid instance_name or history_limit (1-500)"}
+    try:
+        with closing(connect(instance_name, __pillar__, 10, "msdb")) as conn:
+            if _capabilities(conn)["major"] < 15:
+                return {"result": False, "error": "Agent inventory requires SQL Server 2019+"}
+            jobs = {}
+            sql = "SELECT job_id, name, enabled, start_step_id FROM dbo.sysjobs ORDER BY job_id"
+            for row in execute_query(conn, sql)["rows"]:
+                key = row["job_id"].lower()
+                if not key or key in jobs:
+                    raise ValueError("Invalid job identity")
+                jobs[key] = {
+                    "job_id": key,
+                    "name": row["name"],
+                    "enabled": bool(row["enabled"]),
+                    "start_step_id": row["start_step_id"],
+                }
+            for section, requested in sections.items():
+                if requested:
+                    _job_details(conn, jobs, section, history_limit)
+        return {"result": True, "jobs": jobs}
+    except Exception:
+        return {"result": False, "error": "Agent inventory unavailable; check msdb SELECT permissions"}
+
+
+_JOB_DETAILS = {
+    "steps": (
+        """SELECT job_id, step_id, step_name, subsystem, database_name
+           FROM dbo.sysjobsteps ORDER BY job_id, step_id""",
+        ("step_id", "step_name", "subsystem", "database_name"),
+    ),
+    "schedules": (
+        """SELECT j.job_id, s.schedule_id, s.name, s.enabled, s.freq_type, s.freq_interval
+           FROM dbo.sysjobschedules j
+           JOIN dbo.sysschedules s ON s.schedule_id = j.schedule_id
+           ORDER BY j.job_id, s.schedule_id""",
+        ("schedule_id", "name", "enabled", "freq_type", "freq_interval"),
+    ),
+    "history": (
+        """SELECT job_id, instance_id, run_status, run_date, run_time, run_duration
+           FROM (
+               SELECT job_id, instance_id, run_status, run_date, run_time, run_duration,
+                      ROW_NUMBER() OVER (PARTITION BY job_id ORDER BY instance_id DESC) AS rn
+               FROM dbo.sysjobhistory WHERE step_id = 0
+           ) AS summaries
+           WHERE rn <= ? ORDER BY job_id, instance_id DESC""",
+        ("instance_id", "run_status", "run_date", "run_time", "run_duration"),
+    ),
+}
+
+
+def _job_details(conn, jobs, section, limit):
+    sql, fields = _JOB_DETAILS[section]
+    params = (limit,) if section == "history" else ()
+    for job in jobs.values():
+        job[section] = []
+    for row in execute_query(conn, sql, params)["rows"]:
+        job = jobs[row["job_id"].lower()]
+        detail = {field: row[field] for field in fields}
+        if section == "schedules":
+            detail["enabled"] = bool(detail["enabled"])
+        job[section].append(detail)

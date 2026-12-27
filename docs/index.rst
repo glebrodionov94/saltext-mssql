@@ -24,6 +24,7 @@ is not proof that a particular deployment has passed a live test.
    :caption: Administration
 
    topics/operations
+   topics/instance-diagnostics
    topics/security
    topics/query
    topics/principals
