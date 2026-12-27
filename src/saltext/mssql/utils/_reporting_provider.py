@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 
 from saltext.mssql.utils._platform import require_windows
@@ -157,6 +158,49 @@ _ERRORS = {
 }
 
 
+def _valid_configuration(state):
+    text = {"installation_id", "database", "database_server", "identity", "version",
+            "report_server_directory", "reports_directory"}
+    urls = {"report_server_urls", "reports_urls"}
+    ports = {"report_server_ports", "reports_ports"}
+    expected = text | urls | ports | {"logon_type", "initialized", "use_ssl"}
+    if not isinstance(state, dict) or set(state) != expected:
+        return False
+    return (
+        type(state["initialized"]) is bool and type(state["use_ssl"]) is bool
+        and type(state["logon_type"]) is int
+        and all(isinstance(state[k], str) and not re.search(r"[;=\r\n]", state[k]) for k in text)
+        and all(isinstance(state[k], list) for k in urls | ports)
+        and all(type(port) is int and 0 < port <= 65535 for k in ports for port in state[k])
+        and all(isinstance(url, str) and re.fullmatch(r"https?://[^;=@?#\s]+", url, re.I)
+                for k in urls for url in state[k])
+    )
+
+
+def _valid_response(operation, data):
+    if operation == "inventory":
+        return (
+            set(data) == {"installed", "admin", "service", "version"}
+            and type(data["installed"]) is bool and type(data["admin"]) is bool
+            and data["service"] in ("SQLServerReportingServices", "PowerBIReportServer")
+            and (data["version"] is None or isinstance(data["version"], str)
+                 and re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", data["version"]) is not None)
+        )
+    if operation == "install":
+        return type(data.get("exit_code")) is int
+    if operation == "read":
+        return (
+            set(data) == {"admin", "revision", "state"} and type(data["admin"]) is bool
+            and isinstance(data["revision"], str) and bool(data["revision"])
+            and _valid_configuration(data["state"])
+        )
+    return True
+
+
+class ProviderError(RuntimeError):
+    """A controlled diagnostic with no native exception text."""
+
+
 def run(name, operation, **options):
     require_windows()
     executable = os.path.join(
@@ -171,10 +215,14 @@ def run(name, operation, **options):
         if proc.returncode:
             raise RuntimeError
         data = json.loads(proc.stdout.decode("utf-8-sig"))
-        if not isinstance(data, dict):
-            raise ValueError
     except Exception:
-        raise RuntimeError(f"Local report server {operation} failed. Inspect the host before retrying") from None
+        data = None
+    if not isinstance(data, dict):
+        raise ProviderError(f"Local report server {operation} failed. Inspect the host before retrying")
     if "error" in data:
-        raise RuntimeError(_ERRORS.get(data["error"], "Reporting provider failed"))
+        code = data["error"]
+        reason = _ERRORS.get(code) if isinstance(code, str) else None
+        raise ProviderError(reason or "Reporting provider failed")
+    if not _valid_response(operation, data):
+        raise ProviderError("Invalid response from the reporting provider")
     return data

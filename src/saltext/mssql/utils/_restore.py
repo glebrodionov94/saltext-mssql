@@ -69,9 +69,23 @@ def _name(value):
             and len(value.encode("utf-16le")) <= 256 and value.isprintable())
 
 
-def inputs(name, source, media, move, instance, timeout):
+def validate_connection(instance, timeout):
     require(_name(instance) and re.fullmatch(r"[\w$-]+", instance), "Invalid local instance")
     require(type(timeout) is int and 0 < timeout <= 86400, "Expected a bounded timeout")
+
+
+def device(path, position):
+    require(type(position) is int and 1 <= position <= 32767 and isinstance(path, str),
+            "Invalid backup source or position")
+    url = path.startswith("s3://")
+    if url:
+        require(position == 1, "A native URL must contain one backup set")
+    path = _url(path) if url else _path(path)
+    return dict(source=path, position=position, url=url)
+
+
+def inputs(name, source, media, move, instance, timeout):
+    validate_connection(instance, timeout)
     for database in (name, source):
         require(_name(database) and database.casefold() not in {"master", "model", "msdb", "tempdb"},
                 "Expected a user database")
@@ -85,15 +99,9 @@ def inputs(name, source, media, move, instance, timeout):
     for item in media:
         require(isinstance(item, dict) and set(item) == {"source", "position"},
                 "Expected source and position")
-        position, path = item["position"], item["source"]
-        require(type(position) is int and 1 <= position <= 32767 and isinstance(path, str),
-                "Invalid backup source or position")
-        url = path.startswith("s3://")
-        if url:
-            require(position == 1, "A native URL must contain one backup set")
-        path = _url(path) if url else _path(path)
-        require(path.casefold() not in targets, "MOVE collides with media")
-        devices.append(dict(source=path, position=position, url=url))
+        entry = device(item["source"], item["position"])
+        require(entry["source"].casefold() not in targets, "MOVE collides with media")
+        devices.append(entry)
     return devices, paths
 
 
@@ -143,6 +151,35 @@ def _options(item):
     if item["url"]:
         return " WITH CHECKSUM, STOP_ON_ERROR"
     return f" WITH FILE = {item['position']}, CHECKSUM, STOP_ON_ERROR"
+
+
+def _file_rows(conn, item):
+    return _query(conn, "RESTORE FILELISTONLY " + _from(item) + _options(item))
+
+
+def _require_s3(info):
+    require(s3_capability(info)["s3_backup_supported"] is True, "Native S3 unavailable")
+
+
+def file_inventory(conn, item):
+    """Project a single read-only result; do not expose arbitrary driver columns."""
+    if item["url"]:
+        _require_s3(_server(conn))
+        _header(conn, item)  # FROM URL omits FILE, so prove this is a single set.
+    files = []
+    for record in _file_rows(conn, item):
+        row = {key.lower(): value for key, value in record.items()}
+        _path(row["physicalname"])  # Only disclose plain Windows paths, never signed URLs.
+        size = row["size"]
+        require(_name(row["logicalname"]) and row["type"] in ("D", "L", "S", "F")
+                and type(row["fileid"]) is int and row["fileid"] > 0
+                and type(size) in (int, Decimal) and 0 <= size == int(size)
+                and type(row["ispresent"]) is bool, "Invalid backup file metadata")
+        files.append(dict(logical_name=row["logicalname"], physical_name=row["physicalname"],
+                          type=row["type"], file_id=row["fileid"], size_bytes=int(size),
+                          is_present=row["ispresent"]))
+    require(files, "No backup files found")
+    return files
 
 
 def _header(conn, item):
@@ -244,14 +281,14 @@ def preflight(conn, report, name, source_database, media, move, stop_at):
     report.update(phase="metadata", database=name, source_database=source_database)
     info = _server(conn)
     if any(item["url"] for item in media):
-        require(s3_capability(info)["s3_backup_supported"] is True, "Native S3 unavailable")
+        _require_s3(info)
     _vacant(conn, name, move)
     headers = [_header(conn, item) for item in media]
     _validate_chain(headers, source_database, _stop_time(stop_at),
                     int(info["product_version"].partition(".")[0]))
     for number, (item, header) in enumerate(zip(media, headers), 1):
         kind = {1: "full", 5: "differential", 2: "log"}[header["BackupType"]]
-        files = _query(conn, "RESTORE FILELISTONLY " + _from(item) + _options(item))
+        files = _file_rows(conn, item)
         layout = _layout(files, move, number == 1)
         if number == 1:
             original = layout

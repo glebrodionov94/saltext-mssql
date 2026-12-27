@@ -8,7 +8,7 @@ declaring each row complete. See the [pinned coverage ledger](../coverage/README
 
 | Upstream resource family | Planned Salt API | Status |
 |---|---|---|
-| SQL Server Audit | `win_mssql_audit` | [FILE and group specifications](audit.md); disabled resources tested on SQL 2019 |
+| SQL Server Audit | `win_mssql_audit` | [FILE and group specifications](audit.md); incremental edits require an existing disabled specification |
 | Backup policies | `win_mssql_backup_policy`, `win_mssql_backup_schedule` | [Disabled Agent job and calendar](backup-policy.md); job execution and S3 pending |
 | Fleet | `win_mssql.inventory/status/compliance` runner and returner | [Loader and controlled transport](fleet.md) |
 | Orchestration | Formula, runner gates, reactor | [Render fixtures](examples.md); live fleet pending |
@@ -74,6 +74,7 @@ declaring each row complete. See the [pinned coverage ledger](../coverage/README
 | Windows service status/control | `win_mssql_windows.service_status/service_control`, `win_mssql_service.running/stopped` | Initial implementation |
 | SqlTraceFlag | `win_mssql_trace_flag.managed` | [Initial implementation](instance-settings.md) |
 | SqlWindowsFirewall | `win_mssql_firewall.present/absent` | [Initial implementation](windows-host.md) |
+| Backup file inventory | `win_mssql_restore.file_list` | [Read-only set metadata](restore.md); no verification or restore |
 | Native restore chain | `win_mssql_restore.restore_chain` | [Disk preview and recovery](restore.md); STOPAT and S3 lab pending |
 | Backup / Restore helpers | `win_mssql_backup.backup_database/restore_database/verify_backup/credential_*` | Initial implementation; [restore consent](#restore-consent) unit-tested |
 | Native S3 connector | `win_mssql_backup.capabilities/create_s3_credential/backup_database/restore_database` | [Exact profile binding and explicit rotation](#sql-only-s3-credentials); supported-engine qualification pending |
@@ -96,7 +97,7 @@ not count as implementation.
 | `win_mssql_agent` | SQL Agent job failure transitions |
 
 | `win_mssql_instance`, `win_mssql_database`, `win_mssql_storage`, `win_mssql_performance`, `win_mssql_blocking`, `win_mssql_transaction_log` | [Local operational checks](monitoring.md) |
-| `win_mssql_ag`, `win_mssql_replication`, `win_mssql_endpoint`, `win_mssql_security`, `win_mssql_audit` | [Local health checks](monitoring.md); configured AG and replication not yet qualified |
+| `win_mssql_ag`, `win_mssql_replication`, `win_mssql_endpoint`, `win_mssql_security`, `win_mssql_audit` | [Local health checks](monitoring.md); permission, incident and recovery fixtures; configured AG and replication not yet qualified |
 
 ## Restore consent
 

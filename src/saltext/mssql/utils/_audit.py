@@ -100,8 +100,35 @@ _SERVER_GROUPS = _DATABASE_GROUPS | {
 }
 
 
+def _groups(actions):
+    if (not isinstance(actions, (tuple, list)) or not actions
+            or not all(isinstance(a, str) for a in actions)):
+        raise Refusal("Supply a nonempty list of audit groups")
+    return {a.strip().upper() for a in actions}
+
+
+def _incremental(current, scope, target, actions, enabled, ensure, add_groups, remove_groups):
+    if scope not in ("server", "database") or ensure != "managed" or actions is not None:
+        raise Refusal("Use incremental groups only on managed specifications without actions")
+    if not current or current["enabled"] is not False or enabled is not False:
+        raise Refusal("An existing disabled specification and enabled=False are required")
+    if not target or target != current["target"] or current["individual"]:
+        raise Refusal("Require matching target and a group-only specification")
+    allowed = _DATABASE_GROUPS if scope == "database" else _SERVER_GROUPS
+    added = _groups(add_groups) if add_groups is not None else set()
+    removed = _groups(remove_groups) if remove_groups is not None else set()
+    if (added | removed) - allowed or added & removed:
+        raise Refusal("Unsupported or overlapping audit groups")
+    existing = set(current["actions"])
+    desired = (existing | added) - removed
+    if not desired:
+        raise Refusal("Cannot remove all audit groups")
+    return sorted(desired), dict(add_groups=sorted(added - existing),
+                                 remove_groups=sorted(removed & existing))
+
+
 def _specification(data, current, name, scope, database, target, actions, enabled,
-                   ensure, allow_drop, allow_change):
+                   ensure, allow_drop, allow_change, partial):
     if scope == "database":
         if database not in data["databases"] or database in ("master", "tempdb", "model", "msdb"):
             raise Refusal("Specify an existing user database with exact spelling")
@@ -124,11 +151,13 @@ def _specification(data, current, name, scope, database, target, actions, enable
            and row["guid"] == parent["guid"] for row in data["items"]):
         raise Refusal("Another specification already uses this audit in this scope")
     allowed = _DATABASE_GROUPS if database else _SERVER_GROUPS
-    if not isinstance(actions, (tuple, list)) or not actions or not all(isinstance(a, str) for a in actions):
-        raise Refusal("Supply a nonempty list of audit groups")
-    desired = {a.strip().upper() for a in actions}
+    desired = _groups(actions)
     existing = set(current["actions"]) if current else set()
-    if (desired | existing) - allowed or (current and current["individual"]):
+    if partial:
+        # Never pass incremental edits through the suspend/retarget machinery.
+        if current["guid"] != parent["guid"] or (desired ^ existing) - allowed:
+            raise Refusal("Audit binding or unmanaged groups changed")
+    elif (desired | existing) - allowed or (current and current["individual"]):
         raise Refusal("Unsupported or individual audit actions; refusing replacement")
     edits = []
     binding = " FOR SERVER AUDIT " + quote_identifier(target)
@@ -139,11 +168,13 @@ def _specification(data, current, name, scope, database, target, actions, enable
     if clauses:
         start = "ALTER " + resource if current else "CREATE " + resource + binding
         edits.append(("actions" if current else "create", start + " " + ", ".join(clauses)))
+    if partial:
+        return edits
     return _ordered(resource, current, edits, enabled, allow_change)
 
 
 def _plan(data, current, name, scope, database, target, actions, enabled, ensure,
-          allow_drop, allow_change):
+          allow_drop, allow_change, partial):
     if (data["is_admin"] != 1 or data["major"] < 14 or data["engine"] not in (2, 3)
             or "web" in data["edition"].lower()):
         raise Refusal("Requires sysadmin on SQL Server 2017+ Standard, Developer or Enterprise")
@@ -153,7 +184,7 @@ def _plan(data, current, name, scope, database, target, actions, enabled, ensure
         raise Refusal("Use a simple audit resource name")
     if scope != "audit":
         return _specification(data, current, name, scope, database, target, actions, enabled,
-                              ensure, allow_drop, allow_change)
+                              ensure, allow_drop, allow_change, partial)
     if database is not None or actions is not None:
         raise Refusal("Invalid audit scope")
     resource = "SERVER AUDIT " + quote_identifier(name)
@@ -189,10 +220,19 @@ def _ordered(resource, current, edits, enabled, consent):
 
 
 def reconcile(conn, name, scope, database, target, actions, enabled, ensure,
-              allow_drop, allow_change, test):
-    args = (name, scope, database, target, actions, enabled, ensure, allow_drop, allow_change)
+              allow_drop, allow_change, test, add_groups=None, remove_groups=None, allow_remove=False):
     data = snapshot(conn)
     current = _find(data, scope, database, name)
+    partial = add_groups is not None or remove_groups is not None or allow_remove is not False
+    delta = {}
+    if partial:
+        if remove_groups is not None and allow_remove is not True:
+            raise Refusal("Removing groups requires allow_remove=True")
+        if remove_groups is None and allow_remove is not False:
+            raise Refusal("allow_remove requires remove_groups")
+        actions, delta = _incremental(current, scope, target, actions, enabled, ensure,
+                                      add_groups, remove_groups)
+    args = (name, scope, database, target, actions, enabled, ensure, allow_drop, allow_change, partial)
     steps = _plan(data, current, *args)
     if not steps:
         if (scope == "audit" and current and current["enabled"]
@@ -201,7 +241,7 @@ def reconcile(conn, name, scope, database, target, actions, enabled, ensure,
         return dict(result=True, changes={}, enabled=current and current["enabled"],
                     comment="Audit resource already satisfied")
     if test:
-        return dict(result=None, changes={"planned": [label for label, _ in steps]},
+        return dict(result=None, changes={"planned": [label for label, _ in steps], **delta},
                     comment="Audit preview only")
     completed = []
     changes = dict(completed=completed, enabled=None)
@@ -224,10 +264,14 @@ def reconcile(conn, name, scope, database, target, actions, enabled, ensure,
             changes["runtime"] = row["runtime"]
             if row["runtime"] != "STARTED" and not failed:
                 failed = "startup"
+        if partial and (not row or row["guid"] != current["guid"] or row["target"] != target
+                        or row["enabled"] is not False or row["individual"]):
+            raise Refusal("Specification changed during verification")
         verify = list(args)
         if ensure == "present":
             verify[6] = "managed"
         if not failed and not _plan(final, row, *verify):
+            changes.update(delta)
             return dict(result=True, changes=changes, comment="Verified audit configuration")
     except Exception:
         pass

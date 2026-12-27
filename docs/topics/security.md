@@ -90,6 +90,22 @@ summary. Separate fixtures inject PowerShell failures in host TLS and report
 server inventory. These checks do not qualify a live Vault deployment, a Salt
 event bus, or third-party logging and returners.
 
+### Local PowerShell diagnostics
+
+`win_mssql_host` and `win_mssql_reporting` translate known PowerShell error
+codes into local guidance. Unexpected provider exceptions, malformed snapshots
+and nonnumeric installer exit codes fail without forwarding subprocess output
+or exception text to state comments. A failed verification can still report
+`write_completed` or `completed`; inspect the host before retrying. Valid
+inventory includes service identities, configuration and URL reservations.
+Treat it as private and never store credentials in these fields.
+
+`tests/unit/test_provider_privacy.py` substitutes `subprocess.run` and local
+instance discovery. Synthetic connection strings in timeouts, stderr, malformed
+JSON and unexpected response fields are checked against execution results,
+state returns and captured Python logs. No native WMI change, installer or
+service operation is performed. This does not cover Windows diagnostic logs.
+
 ## Native backup media
 
 Use a local absolute Windows path, a reviewed UNC path or a supported native

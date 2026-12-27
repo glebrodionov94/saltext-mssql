@@ -55,11 +55,47 @@ per audit per scope; another name is never replaced implicitly.
 
 Preview with `test=True`. Preview reads real dependencies: stage the parent
 first if missing. Enabling a specification requires a started audit. Changes
-to an existing destination, binding or group set, and disabling, require
+to an existing destination, binding or full `actions` set, and disabling, require
 `allow_change: true`. These can interrupt collection for all dependent resources.
 Execution stops on failure. Inspect `changes.completed`, `changes.enabled`
 (null if absent or unknown) and inventory before recovery. DDL is not atomic;
 there is no automatic replay or rollback. Startup verification requires STARTED.
+
+## Incremental specification groups
+
+For an **existing disabled** server or database specification, use `add_groups`
+and/or `remove_groups` instead of the full `actions` set. Use `managed` only,
+set `enabled: false` explicitly and supply the exact current FILE audit name
+as `target`. The parent may be stopped. This mode never creates, rebinds,
+disables or enables anything. `allow_change` cannot override those checks.
+
+```bash
+salt-call --local win_mssql_audit.manage name=LoginEvents scope=server target=Trail enabled=False add_groups='[LOGOUT_GROUP]' test=True
+```
+
+```yaml
+SalesChanges:
+  win_mssql_audit.managed:
+    - scope: database
+    - database: Sales
+    - target: Trail
+    - enabled: false
+    - add_groups: [DATABASE_PRINCIPAL_CHANGE_GROUP]
+    - remove_groups: [DATABASE_OBJECT_CHANGE_GROUP]
+    - allow_remove: true
+```
+
+Each supplied list must be nonempty and use supported groups for its scope.
+Overlapping lists, removing the last group and specifications with individual
+actions are refused. Even preview requires literal `allow_remove: true` for
+`remove_groups`. Unmentioned groups, including inventory-only groups, stay in
+place. Preview reports only effective additions and removals. Execution requires
+`confirm=True` outside preview; states handle this automatically. One ALTER is
+followed by verification of the full group set, disabled state and audit GUID.
+An unchanged repeat returns empty changes. Use exclusive administration; stop
+and inspect inventory on verification failure.
+
+## Removal
 
 Remove specifications first. Apply only to explicitly owned resources:
 

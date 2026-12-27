@@ -1,0 +1,1 @@
+Correct SQL Server 2022+ permission probes for audit, endpoint and security beacons. Report missing audit status and unreadable local distribution metadata as unavailable, and detect a resolving AG even without a synchronization reading.

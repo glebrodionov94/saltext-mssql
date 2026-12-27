@@ -11,6 +11,10 @@ def apply(state_name, function, opts, **kwargs):
         result["comment"] = response.get("error") or response.get("comment", "")
         if response.get("restart_required"):
             result["restart_required"] = True
-    except Exception as exc:
-        result.update(result=False, comment=str(exc))
+    except Exception:
+        # Provider exceptions may include credentials or connection strings.
+        result.update(
+            result=False,
+            comment="SQL Server operation failed unexpectedly. Check the target before retrying.",
+        )
     return result

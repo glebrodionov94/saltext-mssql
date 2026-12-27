@@ -3,6 +3,7 @@
 import json
 import sys
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -321,3 +322,210 @@ def test_side_by_side_selects_one_exact_match_and_sanitizes_edition():
     entry["build"] = "15.0.2000.5"
     with pytest.raises(q.Refused):
         q.environment(args, api, report)
+
+
+@pytest.fixture
+def lab(monkeypatch):
+    """Exercise native dispatch with no Windows, wheel or network access."""
+    from saltext.mssql.modules import win_mssql_mod as api
+
+    for key in q.CI_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    sql = dict(
+        authentication="SQL",
+        original_login="private-user",
+        login_name="private-user",
+        sysadmin=0,
+        alter_settings=0,
+        create_database=0,
+    )
+    configuration = {"status": "missing"}
+    fixture = SimpleNamespace(tty=True, prompts=[], sql=sql, configuration=configuration)
+    server = dict(machine_name="LAB", instance_name=None, product_version=options().build)
+    provider = SimpleNamespace(pooling=True)
+    monkeypatch.setitem(sys.modules, "pyodbc", provider)
+    monkeypatch.setitem(sys.modules, "win32api", SimpleNamespace(GetComputerName=lambda: "LAB"))
+    stdin = SimpleNamespace(isatty=lambda: fixture.tty)
+    monkeypatch.setattr(q, "sys", SimpleNamespace(platform="win32", stdin=stdin))
+    monkeypatch.setattr(q, "verify_wheel", lambda _: q.Path(api.__file__).resolve().parent)
+    monkeypatch.setattr(api, "__pillar__", {}, raising=False)
+    target = dict(
+        name="MSSQLSERVER", build=options().build, service_state="running", edition="Standard"
+    )
+    discovery = dict(
+        result=True,
+        instances=[target],
+        driver_versions={"ODBC Driver 17 for SQL Server": "2017.1.1.0"},
+    )
+    probe = dict(result=True, sql=sql, requirements={"configuration": configuration})
+    monkeypatch.setattr(api, "discover", lambda: discovery)
+    monkeypatch.setattr(api, "server_info", lambda _: dict(result=True, server=server))
+    monkeypatch.setattr(api, "prerequisites", lambda _: probe)
+    listing = dict(result=True, databases=[{"name": "master"}])
+    monkeypatch.setattr(api, "database_list", lambda *a, **kw: listing)
+
+    def prompt(label):
+        fixture.prompts.append(label)
+        return {"Login: ": "private-user", "Password: ": "private-password"}[label]
+
+    fixture.catalog = MagicMock()
+    result = fixture.catalog.cursor.return_value.execute.return_value
+    result.fetchone.return_value = ("LAB", None, options().build, 50)
+    result.__iter__.return_value = [("master",)]
+    fixture.connections = [fixture.catalog]
+
+    def connect(instance, pillar):
+        assert instance == "MSSQLSERVER" and not provider.pooling
+        fixture.cfg = pillar["win_mssql"]["instances"][instance]
+        return fixture.connections.pop(0)
+
+    monkeypatch.setattr(q.getpass, "getpass", prompt)
+    monkeypatch.setattr(api, "connect", connect)
+    return fixture
+
+
+def test_limited_sql_uses_private_login_and_restricted_catalog(lab):
+    report = q.run(options(lane="limited-sql"), q.native)
+    assert report["status"] == "passed" and report["executed"] == 1
+    assert "limited-sql" in q.LANES and report["lane"] == "limited-sql"
+    assert lab.prompts == ["Login: ", "Password: "]
+    assert lab.cfg["authentication"] == "sql" and lab.cfg["password"] == "private-password"
+    lab.catalog.close.assert_called_once()
+    assert "private-" not in json.dumps(report)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("authentication", "NTLM"),
+        ("original_login", "other"),
+        ("login_name", "other"),
+        ("sysadmin", 1),
+        ("alter_settings", 1),
+        ("create_database", 1),
+        ("create_database", None),
+    ],
+)
+def test_limited_sql_requires_same_restricted_identity(lab, field, value):
+    lab.sql[field] = value
+    report = q.run(options(lane="limited-sql"), q.native)
+    assert report["status"] == "failed" and report["stage"] == "permissions"
+    assert not report["executed"] and "private-" not in json.dumps(report)
+    lab.catalog.cursor.assert_not_called()
+
+
+def test_limited_sql_requires_tty_and_explicit_missing_status(lab):
+    args = options(lane="limited-sql")
+    lab.tty = False
+    assert q.run(args, q.native)["status"] == "unavailable"
+    assert not lab.prompts
+    lab.tty = True
+    lab.configuration["status"] = "unknown"
+    assert q.run(args, q.native)["status"] == "failed"
+
+
+def test_limited_still_requires_windows(lab):
+    args = options(lane="limited")
+    assert q.run(args, q.native)["status"] == "failed"
+    lab.sql["authentication"] = "KERBEROS"
+    assert q.run(args, q.native)["status"] == "passed"
+    assert not lab.prompts
+
+
+@pytest.fixture
+def delayed(lab):
+    from saltext.mssql.utils import _odbc
+
+    lab.sql["authentication"] = "NTLM"
+    session = MagicMock()
+    session.pin = ("LAB", None, options().build, 51)
+    session.recovered = session.pin
+    session.error = RuntimeError("HYT00", "private-diagnostics")
+    session.statements = []
+    session.cursors = []
+
+    def cursor():
+        handle = MagicMock()
+        session.cursors.append(handle)
+        seconds = session.timeout
+
+        def execute(statement):
+            session.statements.append((seconds, statement))
+            if "SERVERPROPERTY" in statement and "@@SPID" in statement:
+                handle.fetchone.return_value = (
+                    session.pin if len(session.statements) == 1 else session.recovered
+                )
+            elif statement == "WAITFOR DELAY '00:00:03'":
+                if session.error is not None:
+                    raise session.error
+            else:
+                pytest.fail("unexpected SQL")
+
+        handle.execute.side_effect = execute
+        handle.nextset.return_value = False
+        return handle
+
+    session.cursor.side_effect = cursor
+    provider = SimpleNamespace(connect=lambda *a, **kw: session)
+    lab.connections.append(_odbc.open_connection(provider, "", 5))
+    return session
+
+
+def test_statement_timeout_and_same_session_recovery(lab, delayed):
+    report = q.run(options(lane="statement-timeout"), q.native)
+    assert report["status"] == "passed" and report["executed"] == 1
+    assert "statement-timeout" in q.LANES and report["lane"] == "statement-timeout"
+    assert report["sqlstate"] == "HYT00" and report["recovery"] == "verified"
+    assert "private-" not in json.dumps(report) and not lab.prompts
+    lab.catalog.close.assert_called_once()
+    before, wait, after = delayed.statements
+    assert wait == (1, "WAITFOR DELAY '00:00:03'")
+    assert before == after and 0 < before[0] <= 15
+    assert len(delayed.cursors) == 3
+    for cursor in delayed.cursors:
+        cursor.close.assert_called_once()
+    delayed.close.assert_called_once()
+
+
+@pytest.mark.parametrize("code", [None, "HYT01", "HY008", "08001", "[HYT00] detail"])
+def test_only_actual_statement_timeout_qualifies(delayed, code):
+    delayed.error = None if code is None else RuntimeError(code, "private-diagnostics HYT00")
+    report = q.run(options(lane="statement-timeout"), q.native)
+    assert report["status"] == "failed" and not report["executed"]
+    assert report["stage"] == "statement-timeout" and "sqlstate" not in report
+    assert "private-" not in json.dumps(report)
+    delayed.close.assert_called_once()
+
+
+def test_delay_requires_matching_session(delayed):
+    delayed.pin = ("other-host", None, options().build, 51)
+    report = q.run(options(lane="statement-timeout"), q.native)
+    assert report["status"] == "failed" and not report["executed"]
+    assert report["stage"] == "statement-identity"
+    assert len(delayed.statements) == 1 and "WAITFOR" not in delayed.statements[0][1]
+    delayed.close.assert_called_once()
+
+
+@pytest.mark.parametrize("recovered", [None, ("LAB", None, options().build, 52)])
+def test_timeout_without_same_session_recovery_fails(delayed, recovered):
+    delayed.recovered = recovered
+    report = q.run(options(lane="statement-timeout"), q.native)
+    assert report["status"] == "failed" and not report["executed"]
+    assert report["stage"] == "statement-recovery" and "recovery" not in report
+    delayed.close.assert_called_once()
+
+
+@pytest.mark.parametrize("lane", ["limited-sql", "statement-timeout"])
+def test_read_lanes_fail_before_prompts_or_sql(lab, lane, monkeypatch):
+    for overrides in ({"host": "other"}, {"write_to": q.write_target(options())}):
+        assert q.run(options(lane=lane, **overrides), q.native)["status"] == "failed"
+    monkeypatch.setenv("CI", "true")
+    assert q.run(options(lane=lane), q.native)["status"] == "failed"
+    assert not lab.prompts
+    lab.catalog.cursor.assert_not_called()
+
+
+def test_unknown_lane_cannot_fall_back_to_windows(lab):
+    lab.sql["authentication"] = "NTLM"
+    assert q.run(options(lane="statement_timeout"), q.native)["status"] == "failed"
+    lab.catalog.cursor.assert_not_called()
