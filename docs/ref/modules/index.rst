@@ -31,3 +31,8 @@ _________________
     win_mssql_media_mod
     win_mssql_sizing_mod
     win_mssql_snapshot_mod
+    win_mssql_audit_options_mod
+    win_mssql_database_options_mod
+    win_mssql_fci_mod
+    win_mssql_identity_mod
+    win_mssql_script_mod

@@ -52,3 +52,7 @@ _____________
     win_mssql_trace_flag_mod
     win_mssql_database_state_mod
     win_mssql_snapshot_mod
+    win_mssql_audit_options_mod
+    win_mssql_database_options_mod
+    win_mssql_identity_mod
+    win_mssql_script_mod

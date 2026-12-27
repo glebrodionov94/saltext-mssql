@@ -33,6 +33,11 @@ is not proof that a particular deployment has passed a live test.
    topics/instance-settings
    topics/windows-host
    topics/storage
+   topics/scripts
+   topics/identity
+   topics/fci
+   topics/database-options
+   topics/audit-options
    topics/snapshots
    topics/sizing
    topics/media

@@ -48,3 +48,8 @@ _________
     _media
     _sizing
     _snapshot
+    _audit_options
+    _database_options
+    _fci
+    _identity
+    _script

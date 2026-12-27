@@ -30,6 +30,11 @@ declaring each row complete. See the [pinned coverage ledger](../coverage/README
 | Sizing preview | `win_mssql_sizing` | [Scope and guards](sizing.md) |
 | Snapshots and isolation | `win_mssql_snapshot` | [Scope and guards](snapshots.md) |
 | Database transitions | `win_mssql_database_state` | [Scope and guards](database-state.md) |
+| Disabled FILE audit settings | `win_mssql_audit_options` | [Scope and guards](audit-options.md) |
+| FCI owner preflight | `win_mssql_fci` | [Scope and guards](fci.md) |
+| Signing principals and login language | `win_mssql_identity` | [Scope and guards](identity.md) |
+| Scoped database settings | `win_mssql_database_options` | [Scope and guards](database-options.md) |
+| Bound SQL markers | `win_mssql_script` | [Scope and guards](scripts.md) |
 | Storage | `win_mssql_storage.info/manage/managed` | [File and filegroup lifecycle](storage.md); SQL 2019 lab |
 | SqlDatabase | `win_mssql_database.present/absent/managed`, `win_mssql.database_list`, `win_mssql.database_info` | Single-query inventory; engine-aware compatibility checks, creation preview and verified property updates. Collation is creation-only; partial failures do not drop databases. |
 | SqlDatabaseDefaultLocation | `win_mssql_database_default_location.managed` | [Initial implementation](instance-settings.md) |
