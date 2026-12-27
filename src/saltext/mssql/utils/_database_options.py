@@ -1,7 +1,10 @@
 """Read, validate and plan database options on one pinned ODBC connection."""
 
+import os
 import re
 from collections.abc import Mapping
+from contextlib import closing
+from datetime import datetime
 
 from saltext.mssql.utils._sql import execute_query
 from saltext.mssql.utils._sql import quote_identifier
@@ -55,11 +58,14 @@ def _scoped(conn):
     return result
 
 
-def snapshot(conn, name):
+def snapshot(conn, name, instance_name):
     rows = execute_query(
         conn,
         """
-        SELECT name, database_id, create_date AS created, state_desc, is_read_only,
+        SELECT name, database_id, create_date AS created,
+               CONVERT(nvarchar(128), SERVERPROPERTY('ComputerNamePhysicalNetBIOS')) AS host,
+               COALESCE(CONVERT(nvarchar(128), SERVERPROPERTY('InstanceName')), N'MSSQLSERVER') AS instance,
+               state_desc, is_read_only,
                CASE WHEN HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DEFINITION') = 1
                          AND (owner_sid = SUSER_SID() OR HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW ANY DATABASE') = 1)
                     THEN 1 ELSE 0 END AS metadata_visible,
@@ -86,6 +92,26 @@ def snapshot(conn, name):
     if len(rows) != 1 or rows[0]["name"] != name:
         raise Refusal("Cannot resolve exact database identity")
     db = rows[0]
+    if (
+        not db["host"]
+        or db["host"].upper() != os.environ.get("COMPUTERNAME", "").upper()
+        or not db["instance"]
+        or db["instance"].upper() != instance_name.upper()
+    ):
+        raise Refusal("Cannot verify local SQL Server instance")
+    if type(db["database_id"]) is not int or not 0 < db["database_id"] < 32767:
+        raise Refusal("Cannot verify database ID")
+    try:
+        created = datetime.fromisoformat(db["created"])
+        # The in-batch style 121 comparison must not discard identity bits.
+        if (
+            created.tzinfo is not None
+            or created.microsecond % 1000
+            or created.isoformat() != db["created"]
+        ):
+            raise ValueError
+    except (ValueError, TypeError):
+        raise Refusal("Cannot verify database creation time") from None
     if db["metadata_visible"] != 1:
         raise Refusal("Require VIEW DEFINITION and database ownership or VIEW ANY DATABASE")
     match = re.fullmatch(r"(1[4-7])\.0\.([1-9][0-9]{3})\.[0-9]+", db["version"] or "")
@@ -233,7 +259,7 @@ def _defaults(conn, db, properties):
     groups = execute_query(
         conn,
         """
-        SELECT g.name, g.type, g.is_default, g.is_read_only,
+        SELECT g.name, g.data_space_id, g.type, g.is_default, g.is_read_only,
                CASE WHEN EXISTS (SELECT 1 FROM sys.database_files f
                                   WHERE f.data_space_id = g.data_space_id)
                      AND NOT EXISTS (SELECT 1 FROM sys.database_files f
@@ -248,7 +274,7 @@ def _defaults(conn, db, properties):
         catalogs = execute_query(
             conn,
             """
-            SELECT name, is_default,
+            SELECT name, fulltext_catalog_id, is_default,
                    HAS_PERMS_BY_NAME(QUOTENAME(name), 'FULLTEXT CATALOG', 'ALTER') AS can_alter
               FROM sys.fulltext_catalogs ORDER BY fulltext_catalog_id
             """,
@@ -264,6 +290,23 @@ def _defaults(conn, db, properties):
             raise Refusal("Ambiguous database default metadata")
         properties[key] = active[0] if active else None
     return {"filegroups": groups, "fulltext_catalogs": catalogs}
+
+
+def default_ids(current, desired):
+    """Pin requested default objects independently of mutable default flags."""
+    result = {}
+    for key, kind in _DEFAULTS.items():
+        if key not in desired:
+            continue
+        if kind == "FT":
+            rows, field = current["fulltext_catalogs"], "fulltext_catalog_id"
+        else:
+            rows, field = current["filegroups"], "data_space_id"
+        ids = [row[field] for row in rows if row["name"] == desired[key]]
+        if len(ids) != 1 or type(ids[0]) is not int or ids[0] <= 0:
+            raise Refusal("Cannot verify database default identity")
+        result[key] = ids[0]
+    return result
 
 
 def _default_sql(current, prefix, key, name):
@@ -296,7 +339,6 @@ def plan(current, desired):
         raise Refusal("Distribution and ledger databases are not supported")
     if (
         db["database_id"] <= 4
-        or not db["created"]
         or db["state_desc"] != "ONLINE"
         or db["is_read_only"] != 0
         or db["source_database_id"] is not None
@@ -344,3 +386,47 @@ def plan(current, desired):
         for key, sql in statements.items()
         if properties[key] != desired[key]
     ]
+
+
+# The options connection is already in the target database. Exclude only its own
+# activity; a session in another database can still hold locks in this one.
+_READY = """
+SELECT 1 AS ready FROM sys.databases AS d
+ WHERE d.database_id = DB_ID()
+   AND CONVERT(varbinary(256), d.name) = CONVERT(varbinary(256), CONVERT(nvarchar(128), ?))
+   AND d.database_id = ? AND CONVERT(varchar(23), d.create_date, 121) = ?
+   AND d.state = 0 AND d.is_read_only = 0 AND d.user_access = 0
+   AND d.replica_id IS NULL AND d.group_database_id IS NULL
+   AND HAS_PERMS_BY_NAME(NULL, NULL,
+       CASE WHEN CONVERT(int, SERVERPROPERTY('ProductMajorVersion')) >= 16
+            THEN 'VIEW SERVER PERFORMANCE STATE' ELSE 'VIEW SERVER STATE' END) = 1
+   AND NOT EXISTS (SELECT 1 FROM sys.dm_exec_sessions
+                    WHERE database_id = d.database_id AND is_user_process = 1 AND session_id <> @@SPID)
+   AND NOT EXISTS (SELECT 1 FROM sys.dm_exec_requests
+                    WHERE database_id = d.database_id AND session_id <> @@SPID)
+   AND NOT EXISTS (SELECT 1 FROM sys.dm_tran_locks
+                    WHERE resource_database_id = d.database_id AND request_session_id <> @@SPID)
+"""
+
+
+def require_idle(conn, db):
+    created = datetime.fromisoformat(db["created"]).isoformat(sep=" ", timespec="milliseconds")
+    params = (db["name"], db["database_id"], created)
+    rows = execute_query(conn, _READY, params)["rows"]
+    if len(rows) != 1 or type(rows[0]["ready"]) is not int or rows[0]["ready"] != 1:
+        raise Refusal(
+            "Require unchanged database identity, activity visibility and an idle database"
+        )
+    return params
+
+
+def alter(conn, params, sql):
+    batch = f"""IF NOT EXISTS ({_READY})
+BEGIN
+    THROW 50000, 'Database options preconditions changed', 1;
+END;
+{sql}"""
+    with closing(conn.cursor()) as cursor:
+        cursor.execute(batch, params)
+        while cursor.nextset():
+            pass

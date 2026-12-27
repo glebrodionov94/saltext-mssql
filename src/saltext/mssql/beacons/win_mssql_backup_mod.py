@@ -1,5 +1,6 @@
 """Beacon for stale or missing native SQL Server backups."""
 from __future__ import annotations
+from saltext.mssql.utils import _monitoring
 from saltext.mssql.utils._platform import is_windows
 
 __virtualname__ = "win_mssql_backup"
@@ -9,27 +10,47 @@ def __virtual__():
         return False, "win_mssql_backup beacon is supported only on Windows"
     return __virtualname__
 
-def validate(config):
-    if not isinstance(config, list):
-        return False, "Configuration for win_mssql_backup must be a list"
-    options = {}
-    for item in config:
-        if not isinstance(item, dict):
-            return False, "Each beacon option must be a dictionary"
-        options.update(item)
-    allowed = {"instance_name", "database_name", "full_max_age", "log_max_age", "emit_recovery"}
-    unknown = set(options) - allowed
-    if unknown:
-        return False, f"Unknown win_mssql_backup options: {sorted(unknown)}"
-    try:
-        if int(options.get("full_max_age", 86400)) < 1 or int(options.get("log_max_age", 1800)) < 1:
-            return False, "Backup age thresholds must be positive seconds"
-    except (TypeError, ValueError):
-        return False, "Backup age thresholds must be integer seconds"
-    return True, "Valid win_mssql_backup configuration"
+def _options(config):
+    return _monitoring.history_options(__virtualname__, config, database_name=None,
+                                       full_max_age=86400, log_max_age=1800, emit_recovery=True)
 
-def _transition(events, instance, database, kind, status, recover, **details):
-    key = f"win_mssql_backup:{(instance, database, kind)!r}"
+
+def validate(config):
+    try:
+        _options(config)
+    except ValueError as exc:
+        return False, str(exc)
+    return True, f"Valid {__virtualname__} configuration"
+
+
+def _check_rows(rows, database):
+    # Validate the entire read before committing any transition to Salt context.
+    if not isinstance(rows, list) or (database and len(rows) > 1):
+        raise ValueError("Invalid database inventory")
+    seen = set()
+    for row in rows:
+        name = row["database_name"]
+        if not isinstance(name, str) or not name.strip() or name in seen:
+            raise ValueError("Invalid database identity")
+        if database and database.casefold() != name.casefold():
+            raise ValueError("Unexpected database identity")
+        seen.add(name)
+        model = row["recovery_model"]
+        if row["state"] != "ONLINE" or model not in ("FULL", "BULK_LOGGED", "SIMPLE"):
+            continue
+        for prefix in ("full",) if model == "SIMPLE" else ("full", "log"):
+            age, finish = row[prefix + "_age"], row[prefix + "_finish"]
+            if age is None and finish is None:
+                continue
+            if type(age) is not int or age < 0:
+                raise ValueError("Invalid backup age")
+
+
+def _transition(events, options, database, kind, status, **details):
+    instance = options["instance_name"]
+    scope = (options["_beacon_name"], options["database_name"])
+    recover = options["emit_recovery"]
+    key = f"win_mssql_backup:{(scope, instance, database, kind)!r}"
     previous = __context__.get(key)
     __context__[key] = status
     if previous == status or (status == "healthy" and (previous is None or not recover)):
@@ -43,40 +64,42 @@ def _transition(events, instance, database, kind, status, recover, **details):
 
 def beacon(config):
     """Emit independent Full and Log incidents, preserving them across failed reads."""
-    options = {}
-    for item in config:
-        if isinstance(item, dict):
-            options.update(item)
+    try:
+        options = _options(config)
+    except ValueError:
+        return []
     instance = options.get("instance_name", "MSSQLSERVER")
     database = options.get("database_name")
-    recover = options.get("emit_recovery", True)
     events = []
     try:
-        result = __salt__["win_mssql.backup_freshness"](database_name=database, instance_name=instance)
+        result = __salt__["win_mssql.backup_freshness"](
+            database_name=database, instance_name=instance
+        )
         rows = result.get("databases")
-        if not result.get("result") or not isinstance(rows, list):
+        if result.get("result") is not True:
             raise ValueError("History unavailable")
+        _check_rows(rows, database)
     except Exception:
-        _transition(events, instance, database, "History", "unavailable", recover)
+        _transition(events, options, database, "History", "unavailable")
         return events
-    _transition(events, instance, database, "History", "healthy", recover)
+    _transition(events, options, database, "History", "healthy")
     if database and not rows:
-        _transition(events, instance, database, "Database", "unavailable", recover)
+        _transition(events, options, database, "Database", "unavailable")
     for row in rows:
-        name = row["database_name"]
+        name = database or row["database_name"]
         model = row["recovery_model"]
         online = row["state"] == "ONLINE" and model in ("FULL", "BULK_LOGGED", "SIMPLE")
-        _transition(events, instance, name, "Database", "healthy" if online else "unavailable", recover)
+        _transition(events, options, name, "Database", "healthy" if online else "unavailable")
         if not online:
             continue
-        for kind, default in (("Full", 86400), ("Log", 1800)):
+        for kind in ("Full", "Log"):
             if kind == "Log" and model == "SIMPLE":
-                _transition(events, instance, name, kind, "healthy", recover, reason="not_applicable")
+                _transition(events, options, name, kind, "healthy", reason="not_applicable")
                 continue
             prefix = kind.lower()
-            limit = int(options.get(prefix + "_max_age", default))
+            limit = options[prefix + "_max_age"]
             age = row[prefix + "_age"]
             status = "missing" if age is None else ("stale" if age > limit else "healthy")
-            _transition(events, instance, name, kind, status, recover, age_seconds=age,
+            _transition(events, options, name, kind, status, age_seconds=age,
                         max_age_seconds=limit, last_backup=row[prefix + "_finish"])
     return events

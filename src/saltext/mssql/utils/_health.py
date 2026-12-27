@@ -122,10 +122,10 @@ def read(cursor, kind, opts):
 
 
 def _replication_condition(opts, row):
-    if row is None or len(row) != 3:
+    if not isinstance(row, tuple) or len(row) != 3:
         return "unavailable"
     latency, age, status = row
-    if age is None or not 0 <= age <= opts["max_age"]:
+    if type(status) is not int or type(age) not in (int, float) or not 0 <= age <= opts["max_age"]:
         return "unavailable"
     # A retry or failure can carry the previous latency or no latency at all.
     if status == 5:
@@ -133,7 +133,7 @@ def _replication_condition(opts, row):
     if status == 6:
         return "failed"
     # Only Succeed, In progress and Idle provide usable latency evidence.
-    if status not in (2, 3, 4) or latency is None or latency < 0:
+    if status not in (2, 3, 4) or type(latency) is not int or latency < 0:
         return "unavailable"
     return "lag" if latency >= opts["threshold"] else "healthy"
 
@@ -173,6 +173,8 @@ def _condition(kind, opts, row):
         if type(row[0]) is not int or row[0] not in (0, 1, 2):
             return "unavailable"
         return "healthy" if row[0] == 0 else "not_started"
+    if type(row[0]) is not int or row[0] not in (0, 1):
+        return "unavailable"
     return "healthy" if row[0] == opts["expected"] else "drift"
 
 

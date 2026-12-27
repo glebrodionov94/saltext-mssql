@@ -1,7 +1,9 @@
 """Bounded local SQL Server samples for Salt beacons."""
+import math
 import re
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from decimal import Decimal
 from threading import BoundedSemaphore
 
 from saltext.mssql.utils import _connection, _health
@@ -18,32 +20,59 @@ _METRICS = {
 _PER_DB = {"database", "storage", "transaction_log"}
 
 
-def _options(kind, config):
+def _policy(name, config, defaults):
+    opts = dict(instance_name="MSSQLSERVER", beacon_module=name, _beacon_name=name,
+                interval=30, **defaults)
     if not isinstance(config, list):
         raise ValueError("Expected a list")
-    name = "win_mssql_" + kind
-    opts = dict(instance_name="MSSQLSERVER", interval=30, timeout=5, tag=kind,
-                emit_recovery=True, beacon_module=name, _beacon_name=name)
-    if kind in _health.CHECKS:
-        opts.update(_health.defaults(kind))
-    if kind in _PER_DB:
-        opts["databases"] = None
-    if kind in _METRICS and kind != "database":
-        opts["threshold"] = _METRICS[kind][2]
     seen = set()
     for item in config:
         if not isinstance(item, dict) or item.keys() - opts.keys() or seen.intersection(item):
             raise ValueError("Unknown or duplicate beacon option")
         seen.update(item)
         opts.update(item)
-    if opts["beacon_module"] != name or type(opts["emit_recovery"]) is not bool:
-        raise ValueError("Invalid beacon module or recovery flag")
+    if opts["beacon_module"] != name:
+        raise ValueError("Invalid beacon module")
     for key, pattern in (("instance_name", r"[A-Za-z_][A-Za-z0-9_$]{0,15}"),
-                         ("tag", r"[A-Za-z0-9_-]{1,64}"),
                          ("_beacon_name", r"[A-Za-z0-9_-]{1,64}")):
         if not isinstance(opts[key], str) or not re.fullmatch(pattern, opts[key]):
             raise ValueError(f"Invalid {key}")
-    for key, limit in (("interval", 86400), ("timeout", 30), ("threshold", 2147483647)):
+    if type(opts["interval"]) is not int or not 1 <= opts["interval"] <= 86400:
+        raise ValueError("Invalid interval")
+    return opts
+
+
+def history_options(name, config, **defaults):
+    """Validate Salt metadata and policy for synchronous history readers."""
+    opts = _policy(name, config, defaults)
+    for key, default in defaults.items():
+        value = opts[key]
+        if type(default) is bool and type(value) is not bool:
+            raise ValueError(f"Expected boolean {key}")
+        if type(default) is int and (type(value) is not int or value < 1):
+            raise ValueError(f"Expected positive integer {key}")
+    database = opts.get("database_name")
+    if database is not None and (not isinstance(database, str) or not database.strip()
+                                 or len(database) > 128 or "\0" in database):
+        raise ValueError("Invalid database name")
+    return opts
+
+
+def _options(kind, config):
+    name = "win_mssql_" + kind
+    defaults = dict(timeout=5, tag=kind, emit_recovery=True)
+    if kind in _health.CHECKS:
+        defaults.update(_health.defaults(kind))
+    if kind in _PER_DB:
+        defaults["databases"] = None
+    if kind in _METRICS and kind != "database":
+        defaults["threshold"] = _METRICS[kind][2]
+    opts = _policy(name, config, defaults)
+    if type(opts["emit_recovery"]) is not bool:
+        raise ValueError("Invalid recovery flag")
+    if not isinstance(opts["tag"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", opts["tag"]):
+        raise ValueError("Invalid tag")
+    for key, limit in (("timeout", 30), ("threshold", 2147483647)):
         value = opts.get(key, 1)
         if type(value) is not int or not 1 <= value <= limit:
             raise ValueError(f"Invalid {key}")
@@ -109,7 +138,25 @@ def _sample(kind, opts, pillar):
             if kind in _health.CHECKS:
                 return {"instance": _health.read(cursor, kind, opts)}
             cursor.execute(sql, *names)
-            return {key: float(value) for key, value in cursor.fetchmany(32) if value is not None}
+            values = {}
+            for key, value in cursor.fetchmany(33):
+                # Ambiguous observations are not evidence of recovery.
+                values[key] = None if key in values else value
+            return values
+
+
+def _metric_value(kind, value):
+    if type(value) not in (int, float, Decimal):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    if not math.isfinite(number) or number < 0:
+        return None
+    if kind == "database" and number not in (0, 1):
+        return None
+    return number
 
 
 def _submit(kind, opts, salt):
@@ -135,7 +182,7 @@ def _events(kind, opts, states, sample):
     instance = opts["instance_name"]
     events = []
     for resource in opts.get("databases", ("instance",)):
-        value = sample.get(resource)
+        value = _metric_value(kind, sample.get(resource))
         incident, unavailable = states.get(resource, (False, False))
         if value is None:
             states[resource] = (incident, True)
@@ -179,6 +226,10 @@ def poll(kind, config, context, salt):
         except Exception:
             sample = {}
         events = _events(kind, opts, entry["states"], sample)
+    elif "future" in entry:
+        # A previous dispatch failed. Its outage may have been deferred to avoid
+        # combining the completed sample and the next failed read in one poll.
+        events = _events(kind, opts, entry["states"], {})
     entry["future"] = _submit(kind, opts, salt)
     if entry["future"] is None and not events:
         return _events(kind, opts, entry["states"], {})

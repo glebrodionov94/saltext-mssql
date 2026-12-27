@@ -13,8 +13,9 @@ from saltext.mssql.utils._storage import ident
 
 
 _CATALOG = """
-SELECT d.name, d.database_id, d.source_database_id, d.state_desc, d.is_read_only,
+SELECT {lookup}d.name, d.database_id, d.source_database_id, d.state_desc, d.is_read_only,
        CONVERT(nvarchar(33), d.create_date, 126) AS create_date, d.user_access,
+       CONVERT(nvarchar(36), r.database_guid) AS database_guid,
        CONVERT(nvarchar(36), d.replica_id) AS replica_id,
        d.snapshot_isolation_state, d.is_read_committed_snapshot_on,
        CONVERT(int, SERVERPROPERTY('ProductMajorVersion')) AS major,
@@ -24,11 +25,13 @@ SELECT d.name, d.database_id, d.source_database_id, d.state_desc, d.is_read_only
         JOIN sys.dm_tran_session_transactions AS st ON dt.transaction_id = st.transaction_id
         WHERE dt.database_id = d.database_id AND st.is_user_transaction = 1) AS active_transactions
 FROM sys.databases AS d
+LEFT JOIN sys.database_recovery_status AS r ON r.database_id = d.database_id
 WHERE d.name = ? OR {selector}
 ORDER BY d.database_id
 """
 _FILES = """
-SELECT file_id, name, type_desc, physical_name, state_desc, is_sparse
+SELECT file_id, CONVERT(nvarchar(36), file_guid) AS file_guid, name, type_desc,
+       physical_name, state_desc, is_sparse
 FROM sys.master_files WHERE database_id = ? ORDER BY file_id
 """
 
@@ -36,14 +39,21 @@ FROM sys.master_files WHERE database_id = ? ORDER BY file_id
 def inventory(conn, source, target=None):
     """Resolve names exactly even on case/accent-insensitive server collations."""
     selector = "d.name = ?" if target else "d.source_database_id = DB_ID(?)"
-    sql = _CATALOG.format(selector=selector)
-    rows = _sql.execute_query(conn, sql, (source, target or source))["rows"]
+    lookup = "DB_ID(?) AS target_id, " if target else ""
+    sql = _CATALOG.format(selector=selector, lookup=lookup)
+    params = (target, source, target) if target else (source, source)
+    rows = _sql.execute_query(conn, sql, params)["rows"]
     matches = [row for row in rows if row["name"] == source]
     if len(matches) != 1 or matches[0]["source_database_id"] is not None:
         raise Refusal("Expected an exact, visible source database, not a snapshot")
     db = matches[0]
     if db["is_admin"] != 1:
         raise Refusal("Snapshot operations require sysadmin for complete metadata")
+    if target:
+        resolved = db["target_id"]
+        others = [row["database_id"] for row in rows if row is not db]
+        if resolved == db["database_id"] or others != ([] if resolved is None else [resolved]):
+            raise Refusal("Cannot verify snapshot target identity")
     snapshots = []
     for row in rows:
         if row is db:
@@ -55,25 +65,61 @@ def inventory(conn, source, target=None):
         layout = _sql.execute_query(conn, _FILES, (row["database_id"],))["rows"]
         snapshots.append({**row, "files": layout})
     files = _sql.execute_query(conn, _FILES, (db["database_id"],))["rows"]
+    # File lookups use recyclable numeric IDs. Do not mix two catalog generations.
+    latest = _sql.execute_query(conn, sql, params)["rows"]
+    if _metadata(rows) != _metadata(latest):
+        raise Refusal("Snapshot inventory changed during file lookup; inspect the catalog again")
+    counts = {row["database_id"]: row["active_transactions"] for row in latest}
+    for item in [db, *snapshots]:
+        item["active_transactions"] = counts[item["database_id"]]
     return {"database": db, "files": files, "snapshots": snapshots}
+
+
+def _metadata(rows):
+    return [{k: v for k, v in row.items() if k != "active_transactions"} for row in rows]
 
 
 def _literal(value):
     return "N'" + value.replace("'", "''") + "'"
 
 
-def _guard(db, ddl):
+def _file_guard(name, files):
+    """Match every source file exactly, including logs omitted from the CREATE list."""
+    expected = []
+    for item in files:
+        kind = 0 if item["type_desc"] == "ROWS" else 1
+        logical = item["name"].encode("utf-16le").hex()
+        path = item["physical_name"].encode("utf-16le").hex()
+        expected.append(
+            f"({int(item['file_id'])}, {_literal(item['file_guid'])}, {kind}, 0x{logical}, 0x{path})"
+        )
+    return f"""
+      AND DB_ID({_literal(name)}) IS NULL
+      AND (SELECT COUNT(*) FROM sys.master_files WHERE database_id = d.database_id) = {len(files)}
+      AND (SELECT COUNT(*) FROM sys.master_files AS f
+           JOIN (VALUES {', '.join(expected)}) AS e(id, guid, kind, logical_name, path_bytes)
+             ON f.file_id = e.id AND f.file_guid = e.guid AND f.type = e.kind
+            AND CONVERT(varbinary(256), f.name) = e.logical_name
+            AND CONVERT(varbinary(520), f.physical_name) = e.path_bytes
+           WHERE f.database_id = d.database_id AND f.state = 0 AND f.is_sparse = 0) = {len(files)}"""
+
+
+def _guard(db, ddl, extra=""):
     """Recheck source and workload in the DDL batch, without an explicit transaction."""
     if db["active_transactions"] != 0:
         raise Refusal("Active user transactions; retry in a quiet maintenance window")
     return f"""
 IF @@TRANCOUNT = 0 AND EXISTS (
     SELECT 1 FROM sys.databases AS d
-    WHERE d.database_id = {int(db['database_id'])} AND d.name = {_literal(db['name'])}
+    JOIN sys.database_recovery_status AS r ON r.database_id = d.database_id
+    WHERE d.database_id = {int(db['database_id'])}
+      AND r.database_guid = {_literal(db['database_guid'])}
+      AND CONVERT(varbinary(256), d.name) = CONVERT(varbinary(256), {_literal(db['name'])})
       AND CONVERT(nvarchar(33), d.create_date, 126) = {_literal(db['create_date'])}
       AND d.state = 0 AND d.is_read_only = 0 AND d.user_access = 0
       AND d.source_database_id IS NULL AND d.replica_id IS NULL
       AND d.snapshot_isolation_state = {int(db['snapshot_isolation_state'])}
+      AND d.is_read_committed_snapshot_on = {int(db['is_read_committed_snapshot_on'])}{extra}
       AND NOT EXISTS (SELECT 1 FROM sys.dm_tran_database_transactions AS dt
           JOIN sys.dm_tran_session_transactions AS st ON dt.transaction_id = st.transaction_id
           WHERE dt.database_id = d.database_id AND st.is_user_transaction = 1))
@@ -93,6 +139,8 @@ def plan(data, action, **args):
     if (db["database_id"] <= 4 or db["state_desc"] != "ONLINE" or db["is_read_only"] != 0
             or db["user_access"] != 0 or db["replica_id"] is not None):
         raise Refusal("Require a writable ONLINE multi-user database outside an AG")
+    if not db["database_guid"]:
+        raise Refusal("Cannot verify source database identity")
     if db["snapshot_isolation_state"] not in (0, 1):
         raise Refusal("Snapshot isolation state is unknown or in transition")
     if action == "isolation":
@@ -138,10 +186,16 @@ def _create(data, name, files):
     db = data["database"]
     if db["engine"] not in (2, 3):
         raise Refusal("Native snapshots require EngineEdition 2 or 3 in this module")
-    rows = [f for f in data["files"] if f["type_desc"] == "ROWS"]
+    source = data["files"]
+    rows = [f for f in source if f["type_desc"] == "ROWS"]
+    if (not any(f["type_desc"] == "LOG" for f in source)
+            or len({f["file_id"] for f in source}) != len(source)
+            or len({f["file_guid"] for f in source}) != len(source)
+            or any(not f["file_guid"] for f in source)):
+        raise Refusal("Incomplete source file identity or missing log")
     if (not rows or rows[0]["file_id"] != 1 or any(
             f["type_desc"] not in ("ROWS", "LOG") or f["state_desc"] != "ONLINE"
-            or f["is_sparse"] != 0 for f in data["files"])):
+            or f["is_sparse"] != 0 for f in source)):
         raise Refusal("Require online, non-sparse ROWS and LOG source files only")
     if not isinstance(files, Mapping) or set(files) != {f["name"] for f in rows}:
         raise Refusal("Map exactly the logical ROWS file names, excluding the log")
@@ -164,4 +218,4 @@ def _create(data, name, files):
         clauses.append(f"(NAME = {_literal(logical)}, FILENAME = {_literal(path)})")
     ddl = f"CREATE DATABASE {ident(name)} ON {', '.join(clauses)} AS SNAPSHOT OF {ident(db['name'])}"
     changes = {"created": {"name": name, "source": db["name"], "files": paths}}
-    return changes, _guard(db, ddl)
+    return changes, _guard(db, ddl, _file_guard(name, source))

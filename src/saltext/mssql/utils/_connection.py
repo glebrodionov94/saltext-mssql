@@ -105,6 +105,41 @@ def _authentication(cfg):
     raise InvalidProfile("authentication must be 'windows' or 'sql'")
 
 
+def _connection_profile(pillar, instance_name):
+    try:
+        root = pillar_root({} if pillar is None else pillar)
+        return _profile(_instance_options(root, instance_name))
+    except InvalidProfile:
+        raise
+    except Exception:
+        pass
+    raise InvalidProfile("Cannot read SQL Server Pillar profile")
+
+
+def _login_timeout(value):
+    try:
+        seconds = max(1, int(value))
+    except (ValueError, TypeError, OverflowError):
+        pass
+    else:
+        # pyodbc reads the login timeout as a signed C long on Windows.
+        if seconds <= 2**31 - 1:
+            return seconds
+    raise ValueError("Invalid login timeout")
+
+
+def _provider():
+    try:
+        import pyodbc
+
+        return pyodbc
+    except ImportError:
+        error = RuntimeError("pyodbc is missing; install saltext-mssql dependencies.")
+    except Exception:
+        error = _odbc.ODBCError("ODBC provider initialization failed")
+    raise error
+
+
 def connect(
     instance_name: str = "MSSQLSERVER",
     pillar: Mapping[str, Any] | None = None,
@@ -116,24 +151,17 @@ def connect(
     """Connect only to a SQL Server instance on this Minion."""
     require_windows()
     server = _local_server(instance_name)
-    try:
-        root = pillar_root({} if pillar is None else pillar)
-        configured, trust, auth = _profile(_instance_options(root, instance_name))
-    except InvalidProfile:
-        raise
-    except Exception:
-        raise InvalidProfile("Cannot read SQL Server Pillar profile") from None
-    if not isinstance(database, str) or not database.strip() or "\x00" in database:
+    configured, trust, auth = _connection_profile(pillar, instance_name)
+    if (
+        not isinstance(database, str)
+        or not database.strip()
+        or "\x00" in database
+        or len(database) > 128
+    ):
         raise ValueError("Invalid database name")
-    try:
-        timeout = max(1, int(timeout))
-    except (ValueError, TypeError, OverflowError):
-        raise ValueError("Invalid login timeout") from None
-    try:
-        import pyodbc
-    except ImportError:
-        raise RuntimeError("pyodbc is missing; install saltext-mssql dependencies.") from None
-    available = _odbc.installed_drivers(pyodbc) if drivers is None else drivers
+    timeout = _login_timeout(timeout)
+    pyodbc = _provider()
+    available = _odbc.installed_drivers(pyodbc, drivers)
     driver = configured or next((x for x in _DRIVERS if x in available), None)
     if not driver or driver not in available:
         raise RuntimeError("Required Microsoft ODBC Driver 18 or 17 not found")

@@ -27,13 +27,16 @@ def lab(monkeypatch):
     from saltext.mssql.states import win_mssql_database_options_mod as state
     from saltext.mssql.utils import _database_options as options
 
+    monkeypatch.setenv("COMPUTERNAME", "SQLHOST")
     conn = MagicMock()
     conn.cursor.return_value.nextset.return_value = False
     data = {
         "db": {
             "name": "L]ab",
             "database_id": 9,
-            "created": "2026-01-02",
+            "host": "sqlhost",
+            "instance": "MSSQLSERVER",
+            "created": "2026-01-02T01:02:03.123000",
             "version": "15.0.2000.5",
             "engine": 2,
             "state_desc": "ONLINE",
@@ -67,6 +70,7 @@ def lab(monkeypatch):
         "groups": [
             {
                 "name": "PRIMARY",
+                "data_space_id": 1,
                 "type": "FG",
                 "is_default": True,
                 "is_read_only": False,
@@ -76,6 +80,8 @@ def lab(monkeypatch):
         "catalogs": [],
         "tracking": [],
         "writes": [],
+        "checks": [],
+        "guard": [{"ready": 1}],
         "opts": {"test": True},
         "module": module,
         "state": state,
@@ -84,7 +90,12 @@ def lab(monkeypatch):
 
     def query(connection, sql, params=()):
         assert connection is conn and sql.count("?") == len(params)
-        if "is_ledger_on" in sql:
+        if "sys.dm_exec_sessions" in sql:
+            data["checks"].append((sql, params))
+            if "on_check" in data:
+                data["on_check"]()
+            rows = data["guard"]
+        elif "is_ledger_on" in sql:
             assert int(data["db"]["version"].split(".")[0]) >= 16
             rows = [{"ledger": data["db"]["ledger"]}]
         elif "sys.databases" in sql:
@@ -103,7 +114,9 @@ def lab(monkeypatch):
             raise AssertionError(sql)
         return {"rows": deepcopy(rows)}
 
-    def write(sql):
+    def write(batch, params):
+        assert params == data["checks"][0][1]
+        sql = batch.split("END;\n", 1)[1]
         data["writes"].append(sql)
         if "apply" in data:
             data["apply"](sql)
@@ -122,7 +135,7 @@ def lab(monkeypatch):
 
 @pytest.mark.parametrize("major", [14, 15, 16, 17])
 def test_compatibility_inventory(lab, major):
-    lab["db"].update(version=f"{major}.0.2000.5", compatibility_level=major * 10)
+    lab["db"].update(version=f"{major}.0.2000.5", compatibility_level=major * 10, instance="dev")
     result = lab["module"].info("L]ab", instance_name="DEV")
     assert result["result"] is True
     assert result["compatibility_levels"] == list(range(100, major * 10 + 1, 10))
@@ -130,6 +143,7 @@ def test_compatibility_inventory(lab, major):
     assert result["properties"]["snapshot_isolation"] == "OFF"
     assert result["properties"]["ledger"] is (False if major >= 16 else None)
     assert result["database"]["version"] == lab["db"]["version"]
+    assert result["database"]["created"] == "2026-01-02T01:02:03.123000"
     lab["connect"].assert_called_once_with("DEV", {}, 15, "L]ab")
     lab["conn"].close.assert_called_once()
     assert not lab["writes"]
@@ -212,7 +226,9 @@ def test_state_lifecycle(lab):
 @pytest.mark.parametrize("failure", ["ignored", "replaced", "deferred", "connection"])
 def test_uncertain_write(lab, failure):
     if failure == "replaced":
-        lab["apply"] = lambda sql: lab["db"].update(compatibility_level=140, created="recreated")
+        lab["apply"] = lambda sql: lab["db"].update(
+            compatibility_level=140, created="2026-01-02T01:02:03.127000"
+        )
     if failure == "deferred":
         lab["conn"].cursor.return_value.nextset.side_effect = RuntimeError("password-secret")
     if failure == "connection":
@@ -349,13 +365,16 @@ def defaults(lab):
         lab["groups"].append(
             {
                 "name": name,
+                "data_space_id": len(lab["groups"]) + 1,
                 "type": kind,
                 "is_read_only": False,
                 "is_default": name == "Fs1",
                 "online": 1,
             }
         )
-    lab["catalogs"] = [{"name": "Text]1", "is_default": False, "can_alter": 1}]
+    lab["catalogs"] = [
+        {"name": "Text]1", "fulltext_catalog_id": 5, "is_default": False, "can_alter": 1}
+    ]
     return {
         "default_filegroup": "G]roup",
         "default_filestream_filegroup": "Fs2",
@@ -478,3 +497,165 @@ def test_statistics_and_optimizer_apply(lab):
 def test_bad_identifier(lab, identifier):
     assert not lab["module"].info(identifier)["result"]
     lab["connect"].assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"host": "OTHER"},
+        {"instance": "OTHER"},
+        {"host": None},
+        {"database_id": 9.5},
+        {"database_id": 32767},
+        {"created": "not a date"},
+        {"created": "2026-01-02T01:02:03.123456"},
+    ],
+)
+def test_refuse_unverified_identity(lab, metadata):
+    lab["db"].update(metadata)
+    for preview in (True, False):
+        result = lab["module"].manage("L]ab", {"maxdop": 2}, test=preview, confirm=True)
+        assert result["result"] is False and not result["changes"]
+    assert not lab["writes"]
+
+
+@pytest.mark.parametrize(
+    "guard", [[], [{"ready": None}], [{"ready": 0}], [{"ready": 1.0}], [{"ready": 1}] * 2]
+)
+def test_active_or_unobservable_database(lab, guard):
+    lab["guard"] = guard
+    for preview in (True, False):
+        lab["opts"]["test"] = preview
+        result = lab["state"].managed("L]ab", {"maxdop": 2}, confirm=True)
+        assert result["result"] is False and result["changes"] == {}
+        assert not lab["writes"]
+        assert lab["state"].managed("L]ab", {"maxdop": 0}, confirm=True)["result"] is True
+    assert len(lab["checks"]) == 2
+
+
+def test_activity_and_identity_checked_in_alter_batch(lab):
+    lab["apply"] = lambda sql: lab["scoped"][0].update(value=2)
+    result = lab["module"].manage("L]ab", {"maxdop": 2}, test=False, confirm=True)
+    assert result["result"] and len(lab["writes"]) == 1
+    check, params = lab["checks"][0]
+    assert params == ("L]ab", 9, "2026-01-02 01:02:03.123")
+    assert "DB_ID()" in check and "CONVERT(varbinary" in check
+    assert "VIEW SERVER PERFORMANCE STATE" in check and "VIEW SERVER STATE" in check
+    assert "sys.dm_exec_requests" in check and "sys.dm_tran_locks" in check
+    assert check.count("<> @@SPID") == 3
+    batch, bound = lab["conn"].cursor.return_value.execute.call_args.args
+    assert bound == params and check in batch
+    assert batch.index("IF NOT EXISTS") < batch.index("THROW") < batch.index("ALTER DATABASE")
+    assert "ROLLBACK" not in batch and "KILL" not in batch
+
+
+@pytest.mark.parametrize("drift", ["changed", "missing", "converged"])
+def test_keep_only_verified_step_on_pending_drift(lab, drift):
+    def apply(sql):
+        lab["db"]["compatibility_level"] = 140
+        if drift == "missing":
+            lab["scoped"].pop(0)
+        else:
+            lab["scoped"][0]["value"] = 2 if drift == "converged" else 3
+
+    lab["apply"] = apply
+    lab["opts"]["test"] = False
+    result = lab["state"].managed(
+        "L]ab", {"compatibility_level": 140, "maxdop": 2}, confirm=True
+    )
+    assert result["result"] is False
+    assert result["changes"] == {"compatibility_level": {"old": 150, "new": 140}}
+    assert lab["writes"] == ["ALTER DATABASE [L]]ab] SET COMPATIBILITY_LEVEL = 140"]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        None,
+        {},
+        {"result": "False", "changes": {"maxdop": {}}},
+        {"result": True, "changes": []},
+        {"result": True, "changes": {"maxdop": {}}},
+        {"result": True, "changes": {"maxdop": {"old": 0, "new": 3}}},
+        {"result": True, "changes": {}, "error": "blocked"},
+        {"result": False, "changes": {}},
+        {"result": False, "changes": {"maxdop": {"old": 0, "new": 2}}, "error": "blocked"},
+        RuntimeError("credential-secret"),
+    ],
+)
+def test_state_preview_fails_closed(lab, response):
+    call = MagicMock(return_value=response)
+    if isinstance(response, Exception):
+        call.side_effect = response
+    lab["state"].__salt__["win_mssql_database_options.manage"] = call
+    result = lab["state"].managed("L]ab", {"maxdop": 2}, confirm=True)
+    assert result["result"] is False and result["changes"] == {}
+    assert "credential-secret" not in str(result) and "already match" not in result["comment"]
+    assert call.call_args.kwargs["test"] is True
+    assert call.call_args.kwargs["confirm"] is False
+
+
+@pytest.mark.parametrize("test,confirm", [(None, True), (False, 1), (False, False), (True, 1)])
+def test_state_invalid_consent_never_dispatches(lab, test, confirm):
+    call = MagicMock(return_value={"result": True, "changes": {}})
+    lab["state"].__salt__["win_mssql_database_options.manage"] = call
+    lab["opts"]["test"] = test
+    result = lab["state"].managed("L]ab", {"maxdop": 2}, confirm=confirm)
+    assert result["result"] is False and not result["changes"]
+    call.assert_not_called()
+
+
+@pytest.mark.parametrize("drift", ["identity", "retention"])
+def test_revalidate_after_activity_probe_before_first_write(lab, drift):
+    row = {"retention_period": 2, "retention_period_units": 3, "is_auto_cleanup_on": True}
+    lab["tracking"] = [row]
+    if drift == "identity":
+        lab["on_check"] = lambda: lab["db"].update(database_id=10)
+    else:
+        lab["on_check"] = lambda: row.update(retention_period=7)
+    result = lab["module"].manage(
+        "L]ab", {"change_tracking": tracking(3)}, test=False, confirm=True
+    )
+    assert result["result"] is False and not result["changes"]
+    assert not lab["writes"]
+
+
+def test_activity_between_steps_stops_after_verified_progress(lab):
+    def apply(sql):
+        lab["db"]["compatibility_level"] = 140
+        lab["guard"] = []
+
+    lab["apply"] = apply
+    result = lab["module"].manage(
+        "L]ab", {"compatibility_level": 140, "maxdop": 2}, test=False, confirm=True
+    )
+    assert result["result"] is False
+    assert result["changes"] == {"compatibility_level": {"old": 150, "new": 140}}
+    assert len(lab["writes"]) == 1
+
+
+@pytest.mark.parametrize("key", ["default_filegroup", "default_fulltext_catalog"])
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_replaced_default_target_is_not_verified(lab, key, when):
+    desired = {key: defaults(lab)[key]}
+    if key == "default_filegroup":
+        target, field = lab["groups"][1], "data_space_id"
+    else:
+        target, field = lab["catalogs"][0], "fulltext_catalog_id"
+
+    def replace():
+        target[field] += 10
+
+    def apply(sql):
+        if when == "after":
+            replace()
+        if key == "default_filegroup":
+            lab["groups"][0]["is_default"] = False
+        target["is_default"] = True
+
+    if when == "before":
+        lab["on_check"] = replace
+    lab["apply"] = apply
+    result = lab["module"].manage("L]ab", desired, test=False, confirm=True)
+    assert result["result"] is False and not result["changes"]
+    assert len(lab["writes"]) == (0 if when == "before" else 1)

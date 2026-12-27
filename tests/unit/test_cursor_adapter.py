@@ -52,4 +52,4 @@ def test_monitoring_uses_bounded_fetch(adapter, monkeypatch, rows, expected):
     monkeypatch.setattr(_monitoring._connection, "connect", lambda **kwargs: connection)
     opts = {"instance_name": "MSSQLSERVER", "timeout": 5}
     assert _monitoring._sample("instance", opts, {}) == expected
-    raw.fetchmany.assert_called_once_with(32)
+    raw.fetchmany.assert_called_once_with(33)  # Allow one additional row to detect a duplicate observation

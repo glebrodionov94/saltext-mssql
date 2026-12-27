@@ -1,0 +1,1 @@
+Require an unambiguous local Always On instance and a running, non-disabled WSFC service before enabling. Reject stale or malformed WMI observations and verify the instance and setting after a change without retrying the write.
