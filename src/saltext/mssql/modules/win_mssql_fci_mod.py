@@ -33,6 +33,10 @@ def service_preflight(instance_name="MSSQLSERVER"):
 
     Return result=True only for consistent online local ownership and a
     running Database Engine. Passive or unknown ownership fails before SCM.
+    Both snapshots must identify the same engine and online group by ID,
+    with matching group membership and online direct dependencies. Only a
+    flat AND expression with one matching Network Name is supported. Missing
+    or conflicting scope fails closed, without returning provider metadata.
     This is not authorization: control_supported and changed are always
     False. No restart, failover or remote service operation is available.
 

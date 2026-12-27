@@ -1,6 +1,7 @@
 """Read-only local Report Server key lifecycle prerequisites. No key material or credentials."""
 
 from saltext.mssql.utils import _rs_catalog_provider
+from saltext.mssql.utils import _rs_retirement
 from saltext.mssql.utils._platform import is_windows as _is_windows
 
 __virtualname__ = "win_mssql_rs_keys"
@@ -54,7 +55,9 @@ def plan(action, name="SSRS"):
     if action == "remove_key":
         return _rs_catalog_provider.failure("Refusing deletion of a report server key registration")
     if action == "remove_encrypted_information":
-        return _rs_catalog_provider.failure("Refusing to delete protected data, subscription data and keys")
+        return _rs_catalog_provider.failure(
+            "Refusing to delete protected data, subscription data and keys"
+        )
     if not isinstance(action, str) or action not in _METHODS:
         return _rs_catalog_provider.failure("Select backup, rotate or restore")
     report = _rs_catalog_provider.inspect(name, _METHODS.values())
@@ -72,3 +75,21 @@ def plan(action, name="SSRS"):
     if action == "rotate":
         required.append(_METHODS["backup"])
     return _rs_catalog_provider.review(report, action, required, _CHECKS[action], blockers=blockers)
+
+
+def assess_retirement(action, installation_id, name="SSRS"):
+    """
+    Assess remove_key or remove_encrypted_information without authorizing removal.
+
+    Supply the independently inventoried local installation GUID, never a key.
+    Only the read-only ListReportServersInDatabase method can be invoked. Returns
+    result=False and empty changes even on a match: backup recovery and remaining
+    access cannot be proved. Review blockers, missing methods and manual checks.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_rs_keys.assess_retirement action=remove_key installation_id=10101010-aaaa-bbbb-cccc-111111111111 name=SSRS
+    """
+    return _rs_retirement.assess(action, installation_id, name)

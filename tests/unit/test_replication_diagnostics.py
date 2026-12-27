@@ -30,7 +30,7 @@ def test_replication_probe_classification(code, expected, monkeypatch, caplog):
 
     def read(connection, query):
         if "SYSUTCDATETIME" in query:
-            return [{"observed_at_utc": "now", "is_admin": 1}]
+            return [{"observed_at_utc": "now", "is_admin": 1, "unsafe_link": 0}]
         if "sp_get_distributor" in query:
             return [{"installed": 0, "distribution server": None}]
         if "sp_MS_replication_installed" in query:

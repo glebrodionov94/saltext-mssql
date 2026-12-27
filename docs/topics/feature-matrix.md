@@ -203,3 +203,12 @@ removal](rs-identity.md) is not account creation. [Offline media preflight](rs-p
 never runs setup. [Packaging checks](packaging.md) describe an example rather
 than an active hosted job. [Monitoring](monitoring.md) distinguishes invalid
 health samples from genuine recovery.
+
+### Read-only assessments and safeguards
+
+[Key retirement](rs-retirement.md) never deletes keys or encrypted data.
+[Local HTTP checks](rs-ops.md) do not test authenticated access.
+[Peer evidence](ag-readiness.md) and [FCI preflight](fci.md) do not authorize
+failover or a restart. [Replication management](distribution-reporting.md)
+rejects unverifiable Distributor links and inconsistent ownership evidence.
+The ledger counts related inspections as partial, not production coverage.

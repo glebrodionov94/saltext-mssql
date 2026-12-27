@@ -1,0 +1,1 @@
+Guard local replication against remote Distributor links, redirected snapshot directories, hidden dependencies and database replacement. Suppress provider diagnostics and avoid fetching Publisher credentials.

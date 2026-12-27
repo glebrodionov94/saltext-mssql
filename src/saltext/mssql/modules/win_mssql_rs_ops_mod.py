@@ -3,6 +3,7 @@
 import contextlib
 
 from saltext.mssql.utils import _connection
+from saltext.mssql.utils import _rs_access
 from saltext.mssql.utils import _rs_catalog_provider as _catalog
 from saltext.mssql.utils import _rs_ops as _ops
 from saltext.mssql.utils import _rs_ops_provider as _local
@@ -149,3 +150,22 @@ def web_service(name, enabled, confirm=False, test=False):
         salt-call --local win_mssql_rs_ops.web_service name=SSRS enabled=True confirm=True test=True
     """
     return _service.web(name, enabled, confirm, test)
+
+
+def accessibility(name, application, port, path, timeout=5, confirm=False):
+    """
+    Probe one registered local SSRS or PBIRS HTTP endpoint with anonymous HEAD.
+
+    Requires confirm=True, an exact ReportServerWebService or ReportServerWebApp
+    registration on 127.0.0.1 and its case-sensitive /Directory/ path. The HTTP
+    timeout is 1-10 whole seconds. No redirects, proxies, cookies or credentials.
+    A valid response gives result=True and reachable=True even for 401 or 503.
+    Inspect http_status and authorization separately; content health is unknown.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_rs_ops.accessibility name=SSRS application=ReportServerWebService port=8080 path=/ReportServer/ confirm=True
+    """
+    return _rs_access.check(name, application, port, path, timeout, confirm)

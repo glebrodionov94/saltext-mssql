@@ -16,6 +16,12 @@ def __virtual__():
     return __virtualname__
 
 
+def _failure(exc):
+    if isinstance(exc, _rep.ReplicationError):
+        return str(exc)
+    return "Local replication operation failed. Inspect the configuration before retrying"
+
+
 def info(instance_name="MSSQLSERVER", database="distribution"):
     """
     Return credential-free metadata for the local Distributor.
@@ -31,7 +37,7 @@ def info(instance_name="MSSQLSERVER", database="distribution"):
         with closing(connect(instance_name, __pillar__, 15, "master")) as conn:
             return {"result": True, **_rep.snapshot(conn, _rep.check(conn), database)}
     except Exception as exc:
-        return {"result": False, "error": str(exc)}
+        return {"result": False, "error": _failure(exc)}
 
 
 def _secret(profile):
@@ -44,7 +50,7 @@ def _secret(profile):
             raise ValueError
         return value
     except Exception:
-        raise ValueError("Check the protected replication password profile") from None
+        raise _rep.ReplicationError("Check the protected replication password profile") from None
 
 
 def _execute(conn, action, arguments, password):
@@ -56,14 +62,14 @@ def _execute(conn, action, arguments, password):
     try:
         with closing(conn.cursor()) as cursor:
             cursor.execute(
-                f"DECLARE @rc int; EXEC @rc = sys.sp_{action} {bindings}; "
+                f"{_rep.WRITE_GUARD} DECLARE @rc int; EXEC @rc = sys.sp_{action} {bindings}; "
                 "IF @rc <> 0 THROW 50000, 'Replication procedure failed', 1;",
                 tuple(params.values()),
             )
             while cursor.nextset():
                 pass
     except Exception:
-        raise RuntimeError(f"sp_{action} failed. Inspect local replication metadata before retrying") from None
+        raise _rep.ReplicationError(f"sp_{action} failed. Inspect local replication metadata before retrying") from None
 
 
 def manage(
@@ -81,8 +87,18 @@ def manage(
     """
     completed = []
     try:
-        if type(test) is not bool or not (test or confirm is True):
-            raise ValueError("Use test=True or confirm=True")
+        if not all(isinstance(flag, bool) for flag in (test, confirm, allow_drop)):
+            raise _rep.ReplicationError("test, confirm and allow_drop must be booleans")
+        if not (test or confirm):
+            raise _rep.ReplicationError("Use test=True or confirm=True")
+        if ensure == "absent" and (working_directory is not None or admin_link_profile is not None):
+            raise _rep.ReplicationError("Do not supply a directory or password profile for removal")
+        if admin_link_profile is not None and (
+            not isinstance(admin_link_profile, str) or not admin_link_profile
+            or admin_link_profile.strip() != admin_link_profile or not admin_link_profile.isprintable()
+        ):
+            raise _rep.ReplicationError("Specify a replication password profile name")
+        _connection._local_server(instance_name)
         path = _rep.validate(database, working_directory, ensure, allow_drop)
         with closing(connect(instance_name, __pillar__, 15, "master")) as conn:
             server = _rep.check(conn)
@@ -103,17 +119,25 @@ def manage(
                 # Replication procedures commit independently. Never replay a completed procedure.
                 before = _rep.snapshot(conn, server, database)
                 if _rep.plan(before, database, path, ensure) != steps[index:] or before != current:
-                    raise RuntimeError("Distribution configuration changed during planning")
+                    raise _rep.ReplicationError("Distribution configuration changed during planning")
+                if action in ("adddistpublisher", "changedistpublisher"):
+                    _rep.validate(database, path, ensure, allow_drop)
                 _execute(conn, action, params, password)
                 password = None
                 completed.append("sp_" + action)
                 current = _rep.snapshot(conn, server, database)
+                if action == "dropdistributiondb" and current["database_collision"]:
+                    raise _rep.ReplicationError("A database still occupies the distribution name")
+                if action not in ("adddistributiondb", "dropdistributiondb") and any(
+                    before[key] != current[key] for key in ("database_id", "database_created")
+                ):
+                    raise _rep.ReplicationError("Distribution database identity changed")
                 if _rep.plan(current, database, path, ensure) != steps[index + 1:]:
-                    raise RuntimeError("Unexpected distribution state after " + completed[-1])
+                    raise _rep.ReplicationError("Unexpected distribution state after " + completed[-1])
             return {"result": True, "changes": changes, "comment": "Verified local distribution"}
     except Exception as exc:
         return {"result": False, "changes": {"completed": completed} if completed else {},
-                "error": str(exc)}
+                "error": _failure(exc)}
 
 
 def report(instance_name="MSSQLSERVER"):
