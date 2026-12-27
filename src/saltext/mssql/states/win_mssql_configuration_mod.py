@@ -33,7 +33,8 @@ def managed(name, value, instance_name="MSSQLSERVER"):
             option, value, option["pending_options"], reader, instance_name
         )
         restart = not option["is_dynamic"] and option["value_in_use"] != desired
-        suffix = "; restart required" if restart else ""
+        restart_notice = f"; restart required for SQL Server instance {instance_name!r}"
+        suffix = restart_notice if restart else ""
         if not changes:
             ret["comment"] = f"SQL Server option {name!r} is already configured{suffix}"
             return ret
@@ -52,7 +53,7 @@ def managed(name, value, instance_name="MSSQLSERVER"):
         else:
             ret["comment"] = f"SQL Server option {name!r} is already configured"
         if result.get("pending_restart"):
-            ret["comment"] += "; restart required"
+            ret["comment"] += restart_notice
         return ret
     except Exception as exc:
         ret.update(result=False, comment=str(exc))

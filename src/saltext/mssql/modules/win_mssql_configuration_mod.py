@@ -141,7 +141,10 @@ def _read(name, instance, reader):
         raise ValueError(_READ_ERROR)
     if not info.get("exists"):
         raise ValueError(f"Unknown configuration option {name!r}")
-    return {**info["option"], "pending_options": info.get("pending_options", {})}
+    option = info["option"]
+    if type(option.get("value")) is not int or type(option.get("value_in_use")) is not int:
+        raise ValueError(_READ_ERROR)
+    return {**option, "pending_options": info.get("pending_options", {})}
 
 
 def _advanced(instance, reader):

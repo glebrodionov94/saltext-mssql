@@ -16,7 +16,9 @@ memory:
     - max_memory_mb: 32768
 ```
 
-Generic options can be managed with:
+## Mapping DSC `SqlConfiguration` to Salt
+
+Use `win_mssql_configuration.managed` for one option per state. For example:
 
 ```yaml
 remote_access:
@@ -24,6 +26,14 @@ remote_access:
     - name: remote access
     - value: 1
 ```
+
+| DSC property | Salt equivalent |
+| --- | --- |
+| `ServerName` | Target the minion running SQL Server. Connections are local only. |
+| `InstanceName` | `instance_name` defaults to `MSSQLSERVER` if omitted. |
+| `OptionName` | `name` (defaults to the state ID in SLS). |
+| `OptionValue` | `value` is required. Omission does not reset the option. |
+| `RestartService`, `RestartTimeout` | Neither is a Salt module argument. Schedule any restart and timeout in the formula using standard Salt service states. |
 
 ## Before changing an option
 
@@ -54,10 +64,11 @@ other differences with the responsible administrator, rather than issuing a
 blanket `RECONFIGURE` to clear the check.
 
 The generic state accepts integers or decimal integer strings within the catalog
-bounds, not booleans or floats. `test=True` previews a change without writing;
-an unchanged option returns success with empty changes even if another option
-is pending. Applying the state authorizes the write. Calling `set_option`
-directly requires literal `confirm=True` and has **no preview**.
+bounds, not booleans or floats. With `test=True`, `managed` reports a planned
+change as `result: null` without writing. Applying the state authorizes the
+write. An unchanged repeat returns `result: true` and empty `changes` without
+writing, even if another option is pending. The execution function `set_option`
+requires literal `confirm=True` and has **no preview**.
 
 ## Activation and recovery
 
@@ -65,8 +76,10 @@ The module checks the catalog before each `sp_configure` and again before
 `RECONFIGURE`, including temporary changes to `show advanced options`. An
 already enabled flag stays enabled. Managing that flag directly reconciles both
 configured and active values. A static option whose configured and active values
-differ reports a required restart even on a no-op; Salt never restarts SQL Server
-here. Unexpected dynamic discrepancies fail verification, not a restart check.
+differ yields `pending_restart: true` on successful `set_option`. The state
+names the instance alongside `restart required` in its comment even on an unchanged repeat. Neither
+restarts SQL Server. A formula watching only state changes will miss that repeat.
+Unexpected dynamic discrepancies fail verification, not a restart check.
 
 After a failure, read both the target and the flag again before retrying. Writes
 are not transactional. A temporary flag is restored on a fresh connection only
