@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from typing import Any
 
+from saltext.mssql.utils import _preflight
 from saltext.mssql.utils import _availability
 from saltext.mssql.utils import _ha
 from saltext.mssql.utils import _ha_service
@@ -34,6 +35,40 @@ def _query(statement, parameters=(), instance_name="MSSQLSERVER", database="mast
 def _error(exc: Exception) -> dict[str, Any]:
     log.warning("win_mssql operation failed: %s", exc)
     return {"result": False, "error": str(exc), "error_type": type(exc).__name__}
+
+def prerequisites(instance_name="MSSQLSERVER", database_name=None):
+    """Report Windows identities and effective SQL prerequisites without writes.
+
+    Result indicates probe success, not authorization. Inspect each requirement.
+    Specify a database to evaluate its backup permission.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql.prerequisites instance_name=MSSQLSERVER database_name=ERP
+    """
+    if not isinstance(instance_name, str) or not re.fullmatch(r"[A-Za-z0-9_$#]{1,16}", instance_name):
+        return {"result": False, "error": "Invalid local instance"}
+    windows = _preflight.windows(instance_name)
+    sql = None
+    try:
+        if database_name is not None and (not isinstance(database_name, str) or not database_name.strip()):
+            raise ValueError("Invalid database")
+        with closing(connect(instance_name, __pillar__, 5, database_name or "master")) as conn:
+            conn.timeout = 5
+            rows = execute_query(conn, _preflight.SQL)["rows"]
+        if len(rows) == 1:
+            sql = rows[0]
+    except Exception:
+        # Never pass driver exception text or connection parameters to Salt.
+        pass
+    return {
+        "result": sql is not None, "instance_name": instance_name, "windows": windows, "sql": sql,
+        "error": None if sql is not None else "SQL prerequisite probe unavailable",
+        "requirements": _preflight.requirements(sql, windows, database_name is not None),
+    }
+
 
 def discover():
     """
