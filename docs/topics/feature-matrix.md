@@ -20,7 +20,7 @@ declaring each row complete.
 | SQL Agent Jobs / Steps / Schedules | `win_mssql_agent_job.*`, `win_mssql_agent_schedule.*` | [Initial implementation](agent-jobs.md) (local jobs, T-SQL, daily and weekly schedules) |
 | SqlAlias | `win_mssql_alias.present/absent` | [Initial implementation](instance-settings.md) |
 | SqlConfiguration | `win_mssql_configuration.managed` | Numeric ODBC reads; temporary advanced flag cleanup and verification. Serialize changes: RECONFIGURE is instance-wide. On failure check the target before retrying; manual_intervention_required refers to flag restoration only. |
-| SqlDatabase | `win_mssql_database.present/absent/managed`, `win_mssql.database_list`, `win_mssql.database_info` | Initial implementation with single-query database and file inventory |
+| SqlDatabase | `win_mssql_database.present/absent/managed`, `win_mssql.database_list`, `win_mssql.database_info` | Single-query inventory; engine-aware compatibility checks, creation preview and verified property updates. Collation is creation-only; partial failures do not drop databases. |
 | SqlDatabaseDefaultLocation | `win_mssql_database_default_location.managed` | [Initial implementation](instance-settings.md) |
 | SqlDatabaseMail | `win_mssql_database_mail.managed/absent` | [Initial implementation](instance-settings.md) |
 | SqlDatabaseObjectPermission | `win_mssql_database_object_permission.managed` | [Initial implementation](permissions.md) |

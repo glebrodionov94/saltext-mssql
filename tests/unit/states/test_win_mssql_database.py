@@ -5,6 +5,7 @@ from saltext.mssql.utils._sql import quote_identifier
 
 def test_present_is_idempotent_when_database_matches(monkeypatch):
     monkeypatch.setattr(state, "__salt__", {
+        "win_mssql.server_info": lambda **kw: {"result": True, "server": {"product_version": "16.0.1000.6"}},
         "win_mssql.database_info": lambda *args, **kwargs: {
             "result": True, "exists": True,
             "database": {
