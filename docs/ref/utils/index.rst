@@ -73,3 +73,7 @@ _________
     _rs_backup_scope
     _server_details
     _session_summary
+    _database_mail_access
+    _script_file
+    _script_marker
+    _startup_parameters

@@ -142,3 +142,7 @@ have a fail-safe operator. Use an isolated test instance only.
 
 - SqlServerDsc [SqlAgentOperator](https://github.com/dsccommunity/SqlServerDsc/blob/e7eef6a22ee8ed56ef55cb9d316322c1e84d8c21/source/DSCResources/DSC_SqlAgentOperator/DSC_SqlAgentOperator.psm1) and [SqlAgentAlert](https://github.com/dsccommunity/SqlServerDsc/blob/e7eef6a22ee8ed56ef55cb9d316322c1e84d8c21/source/Classes/020.SqlAgentAlert.ps1)
 - Microsoft Learn [sp_add_operator](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-add-operator-transact-sql), [sp_update_alert](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-update-alert-transact-sql) and [sp_add_notification](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-add-notification-transact-sql)
+
+## Inventory
+
+`win_mssql_agent.operator_list` and `win_mssql_agent.alert_list` read operators and alerts respectively in name and ID order. They require SELECT on the corresponding msdb tables, not a running Agent. An empty list is different from a failed read. No message bodies or commands are returned.

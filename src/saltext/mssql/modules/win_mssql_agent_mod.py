@@ -867,3 +867,75 @@ def _job_details(conn, jobs, section, limit):
         if section == "schedules":
             detail["enabled"] = bool(detail["enabled"])
         job[section].append(detail)
+
+
+def operator_list(instance_name="MSSQLSERVER"):
+    """
+    Return local SQL Agent operators in ``operators``, ordered by name and ID.
+
+    Each entry has the same name, email_address and enabled fields as
+    ``operator_info``. Requires SELECT on msdb.dbo.sysoperators and SQL Server
+    2012+ with Agent support. Agent XPs need not be enabled. An empty list
+    means the read succeeded; permission or query failures return result=False.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.operator_list instance_name=MSSQLSERVER
+    """
+    try:
+        _text(instance_name, "instance_name", 16)
+    except ValueError:
+        return {"result": False, "error": "Invalid instance_name"}
+    try:
+        with closing(connect(instance_name, __pillar__, 10, "msdb")) as conn:
+            _capabilities(conn)
+            sql = """
+                SELECT name, email_address, CAST(enabled AS bit) AS enabled
+                FROM dbo.sysoperators ORDER BY name, id
+            """
+            operators = execute_query(conn, sql)["rows"]
+        return {"result": True, "operators": operators}
+    except Exception:
+        return {
+            "result": False,
+            "error": "Agent operator inventory unavailable; check msdb SELECT permissions",
+        }
+
+
+def alert_list(instance_name="MSSQLSERVER"):
+    """
+    Return local SQL Agent alerts in ``alerts``, ordered by name and ID.
+
+    Each entry has the ``alert_info`` fields: name, message_id, severity and
+    enabled. Requires SQL Server 2012+ with Agent support and SELECT on
+    msdb.dbo.sysalerts. An empty list means no rows; a failed read returns
+    ``result=False`` without inventory. No message text or commands are read.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.alert_list instance_name=MSSQLSERVER
+    """
+    sql = """
+        SELECT name, ISNULL(message_id, 0) AS message_id, ISNULL(severity, 0) AS severity,
+               CAST(enabled AS bit) AS enabled
+        FROM dbo.sysalerts ORDER BY name, id
+    """
+    try:
+        _text(instance_name, "instance_name", 16)
+    except ValueError:
+        return {"result": False, "error": "Invalid instance_name"}
+    try:
+        with closing(connect(instance_name, __pillar__, 10, "msdb")) as conn:
+            _capabilities(conn)
+            fields = ("name", "message_id", "severity", "enabled")
+            alerts = [
+                {field: row[field] for field in fields}
+                for row in execute_query(conn, sql)["rows"]
+            ]
+        return {"result": True, "alerts": alerts}
+    except Exception:
+        return {"result": False, "error": "Cannot read Agent alerts; check msdb SELECT permissions"}

@@ -96,3 +96,43 @@ verified target changes while still returning failure.
 Memory changes should be planned together. When changing both minimum and
 maximum memory, apply the safe order to avoid temporarily configuring a minimum
 above the maximum or a maximum below the minimum.
+
+## Manage several options together
+
+`win_mssql_configuration.settings` groups several single-option requests in
+one state. This is a Salt convenience beyond the `SqlConfiguration` example
+above. The state ID (`name`) is a label, not an option or instance selector.
+Use only one owner for each setting: do not also manage these options with
+`managed`, a memory state or a MAXDOP state.
+
+```yaml
+workload_limits:
+  win_mssql_configuration.settings:
+    - instance_name: MSSQLSERVER
+    - options:
+        min server memory (MB): 2048
+        max server memory (MB): 32768
+        max degree of parallelism: 4
+```
+
+Supply a nonempty dictionary with unique, case-insensitive catalog names and
+integer values or decimal integer strings. Omitted options are not reset.
+One `options` snapshot supplies the bounds, advanced flag and pending checks
+for the whole plan. Invalid input, unsafe memory bounds or a conflicting
+pending change block the batch before writes, even if the conflicting option
+also appears in the dictionary. A raised minimum that exceeds the old maximum
+requires raising the maximum first. When lowering both, the minimum goes first.
+
+Use a boolean test flag. Preview returns `result: null` for a planned update
+and `changes` keyed by catalog name with `old` and `new` values. A matching
+request returns `result: true` and empty changes without writing. A static
+option needing a restart goes last; split multiple such updates across
+separately approved restart windows. Check the restart notice even on repeat.
+The state does not restart services.
+
+Keep exclusive access throughout. Apply calls `set_option` separately for
+each change, retaining its fresh checks and temporary flag handling, then
+reads the catalog again to verify all requested options. This is **not a
+transaction**. On a failed write the state stops, retains provider-reported
+changes and does not retry or roll back. Failed final verification also returns
+`result: false`. Inspect the catalog and advanced flag before proceeding.
