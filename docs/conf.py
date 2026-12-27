@@ -97,6 +97,7 @@ extensions = [
     "sphinx_inline_tabs",
 ]
 
+myst_heading_anchors = 3
 myst_enable_extensions = [
     "colon_fence",
     "deflist",
@@ -159,13 +160,8 @@ napoleon_use_ivar = False
 napoleon_use_param = True
 napoleon_use_rtype = True
 
-# ----- Intersphinx Config ---------------------------------------------------------------------------------------->
-intersphinx_mapping = {
-    "python": ("https://docs.python.org/3", None),
-    "pytest": ("https://docs.pytest.org/en/stable", None),
-    "salt": ("https://docs.saltproject.io/en/latest", None),
-}
-# <---- Intersphinx Config -----------------------------------------------------------------------------------------
+# Autodoc resolves standard library types in signatures against this inventory.
+intersphinx_mapping = {"python": ("https://docs.python.org/3", None)}
 
 # ----- Autodoc Config ---------------------------------------------------------------------------------------------->
 autodoc_default_options = {"member-order": "bysource"}

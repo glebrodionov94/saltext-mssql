@@ -11,24 +11,34 @@ _________
 
     _agent_plans
     _agent_state
+    _audit
     _availability
     _connection
     _database_mail
     _discovery
     _endpoint
+    _fleet
     _ha
     _ha_service
     _ha_state
+    _health
     _instance_registry
     _instance_state
+    _monitoring
+    _odbc
     _permission_state
     _permissions
     _platform
+    _preflight
+    _query
     _replication
     _reporting
     _reporting_provider
+    _restore
+    _security
     _sql
     _startup
+    _storage
     _types
     _windows_provider
     _windows_settings

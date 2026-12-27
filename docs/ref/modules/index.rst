@@ -10,7 +10,9 @@ _________________
     :toctree:
 
     win_mssql_agent_mod
+    win_mssql_audit_mod
     win_mssql_backup_mod
+    win_mssql_backup_policy_mod
     win_mssql_configuration_mod
     win_mssql_database_mail_mod
     win_mssql_ha_mod
@@ -20,5 +22,7 @@ _________________
     win_mssql_permission_mod
     win_mssql_replication_mod
     win_mssql_reporting_mod
+    win_mssql_restore_mod
     win_mssql_security_mod
+    win_mssql_storage_mod
     win_mssql_windows_mod

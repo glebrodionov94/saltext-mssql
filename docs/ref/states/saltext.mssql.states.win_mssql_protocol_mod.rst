@@ -3,3 +3,4 @@
 
 .. automodule:: saltext.mssql.states.win_mssql_protocol_mod
     :members:
+    :undoc-members:

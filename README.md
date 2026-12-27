@@ -2,10 +2,10 @@
 
 Windows-only Salt Extension for local Microsoft SQL Server management.
 
-> **Development status:** under active development. The current branch contains
-> an initial functional core, not a production-ready 1.0.0 release. Use the
-> [feature matrix](docs/topics/feature-matrix.md) to track completed and pending
-> SqlServerDsc porting work.
+**Development snapshot, not a 1.0 release.** Start with the
+[support matrix and test evidence](docs/topics/support.md),
+[SqlServerDsc migration and loader reference](docs/topics/migration.md) and
+[operations and recovery runbook](docs/topics/operations.md).
 
 `saltext-mssql` manages an already-installed SQL Server Database Engine from
 the Salt Minion running on the same Windows host. The Salt Master orchestrates
@@ -13,16 +13,13 @@ Minions and aggregates results; it never connects to SQL Server directly.
 
 ## Scope
 
-- Local SQL Server discovery, inventory, configuration, and diagnostics.
-- Databases, files, logins, users, roles, permissions, and endpoints.
-- Always On Availability Groups, replicas, listeners, and replication.
-- SQL Server Agent jobs, schedules, alerts, operators, and history.
-- Backup, restore, verification, and backup history.
-- SQL Server Reporting Services / Power BI Report Server configuration where supported.
-- Salt Execution Modules, States, Beacons, Grains, Runners, Returners, and orchestration.
-
-The complete porting contract is tracked in
-[the SqlServerDsc feature matrix](docs/topics/feature-matrix.md).
+The [porting matrix](docs/topics/feature-matrix.md) tracks intended coverage,
+not verified support. Start with discovery and read-only inventory. Qualify
+configuration, database and [principal changes](docs/topics/principals.md),
+Agent, audit, backup and [restore chains](docs/topics/restore.md) separately.
+[File and filegroup management](docs/topics/storage.md) is an explicit state,
+not a side effect of inventory. Always On, replication, reporting and fleet
+workflows need their own test environments.
 
 ## Restrictions
 
@@ -33,30 +30,58 @@ The complete porting contract is tracked in
 - Does not use third-party S3 clients, SDKs, command-line tools, or uploaders.
 - S3 backup/restore uses only the native SQL Server S3-compatible connector when supported by the installed version and edition.
 
-## Requirements
+## Quickstart: inspect a Windows lab instance
 
-- Windows Minion on the same host as SQL Server.
-- Salt 3006–3008 and Python 3.11+.
-- Microsoft ODBC Driver 18 for SQL Server (preferred) or Driver 17.
-- SQL permissions appropriate to the operations being performed.
+Use a Windows Minion with Python 3.11+, Salt 3006+ and `pyodbc>=5.2,<6`
+(package requirements, not a tested version range). Install Microsoft ODBC
+Driver 18 or 17 separately. The recorded live checks used Salt 3008.2 and
+Driver 17. Start with Windows authentication, encryption and certificate
+validation. Review [identity and permissions](docs/topics/security.md#read-only-permission-preflight)
+before granting access. For SQL logins, [resolve connection credentials](docs/topics/security.md#resolve-once-when-compiling-pillar)
+in protected Pillar. Never pass passwords on the command line. The extension
+rejects unresolved SDB references in connection profiles.
 
-## Installation
+For an isolated onedir trial, use Salt's Python, not the system `py` launcher.
+In a fresh PowerShell session set `$wheel` to the verified local `saltext.mssql`
+wheel, `$target` to a new private directory and `$conf` to an absolute, isolated
+Salt configuration directory (local file and Pillar roots, private cache and logs).
+Set `$odbcWheel` to a verified `pyodbc` wheel matching Salt's Python and
+architecture. Run outside the checkout; this installs neither a system ODBC
+driver nor packages into the Minion service.
 
 ```powershell
-py -m pip install saltext.mssql
-salt-call --local win_mssql.discover
-salt-call --local win_mssql.inventory
+$python = 'C:\Program Files\Salt Project\Salt\Scripts\python.exe'
+if (!$target -or (Test-Path -LiteralPath $target)) { throw 'Choose a new target' }
+if (!(Test-Path -LiteralPath $conf -PathType Container)) { throw 'Check the private config' }
+& $python -m pip install --no-index --no-deps --target $target $wheel $odbcWheel
+if ($LASTEXITCODE) { throw 'Wheel installation failed' }
+$env:PYTHONPATH = $target
+salt-call --local -c $conf sys.list_functions win_mssql
+salt-call --local -c $conf win_mssql.discover
 ```
 
-See [installation](docs/topics/installation.md) and [architecture](docs/topics/architecture.md).
+Stop if discovery fails, the expected local instance is missing or the driver
+is unavailable. `inventory` probes **all** discovered instances. Only run it
+if authorized for all of them. Substitute your exact local instance name below.
+
+```powershell
+salt-call --local -c $conf win_mssql.inventory max_workers=1
+salt-call --local -c $conf win_mssql.prerequisites instance_name=MSSQLSERVER
+```
+
+Check the instance's `probe_status`, `server_info`, build and edition, not
+just the outer `result`. Repeat the preflight through the intended Minion
+before deployment: an interactive login is not the service identity. See
+[installation prerequisites](docs/topics/installation.md) and
+[architecture](docs/topics/architecture.md).
 
 ## Database inventory
 
 Use a single Salt call per Minion to retrieve all visible databases with
-their owners and files. For example, on an instance named ERP, run
+their owners and files. For the default instance, run
 
 ```powershell
-salt-call win_mssql.database_list instance_name=ERP detailed=True --out=json
+salt-call --local -c $conf win_mssql.database_list instance_name=MSSQLSERVER detailed=True --out=json
 ```
 
 The default list skips the file catalog. The detailed list adds `owner`
@@ -70,23 +95,55 @@ lookup and the `files` key. For a full inventory, replace loops over
 `database_info` with the detailed list above.
 
 To inspect server versions on a multi-instance host, run
-`salt-call win_mssql.inventory max_workers=4`. Discovery runs once per
+`salt-call --local -c $conf win_mssql.inventory max_workers=4`. Discovery runs once per
 invocation. Up to four local probes run concurrently with independent
 connections and five-second login and statement timeouts. Results stay in
 discovery order and include per-instance errors. Set `max_workers=1` for
 sequential polling.
 
-## Example
+For file growth, limits and default filegroup, use `win_mssql_storage.info`
+on the selected database. Do not copy inventory sizes into a recurring
+`win_mssql_storage.managed` state: `size` is an exact target, not a minimum.
+
+For [custom reads](docs/topics/query.md), provision `saltext_mssql_reader` in
+the target database first. `win_mssql.query` accepts a restricted SELECT;
+it does not fall back to the connection login. `win_mssql.execute` is a
+separate, immediate operation under that login, not a read workaround.
+
+## Preview a disposable database
+
+Save as `lab_db.sls` in the private file root. Replace the name with a
+unique, verified unused lab name. Choose a compatibility level supported by
+the target engine or omit it. The example uses SQL Server 2019.
 
 ```yaml
-erp_database:
+lab_database:
   win_mssql_database.present:
-    - name: ERP
+    - name: SaltLab_Example
     - instance_name: MSSQLSERVER
-    - recovery_model: FULL
-    - compatibility_level: 160
+    - compatibility_level: 150
 ```
 
+```powershell
+salt-call --local -c $conf --retcode-passthrough state.apply lab_db test=True
+```
+
+Expect `result: null` and a creation plan; independently confirm the database
+is still absent. Stop on failure or unexpected state. Follow the
+[operations runbook](docs/topics/operations.md) before any apply or cleanup.
+
+## Recovery planning
+
+Use `win_mssql_restore.restore_chain` with `test=True` to check an ordered
+chain of checksummed backups and the proposed `move` paths on an isolated
+instance. Preview reads the media; it does not restore data. Use a new name
+and unused files. `stop_at` requires SQL Server 2022+ and qualifying log
+metadata. The separate `win_mssql_backup.restore_database` call has **no
+preview**. Do not automate either action as recurring highstate.
+
+## Related guides
+
+See [instance configuration](docs/topics/configuration.md) for active versus configured settings.
 See [direct permissions](docs/topics/permissions.md) for server, database, schema, object
 and endpoint policies.
 
@@ -97,11 +154,26 @@ See [distribution and reporting](docs/topics/distribution-reporting.md) for loca
 See [instance settings](docs/topics/instance-settings.md) for aliases, directories, startup trace flags and Database Mail.
 See [Windows host configuration](docs/topics/windows-host.md) for SQL TLS, service identities and firewall rules.
 
-States are designed to be idempotent and support Salt test mode. Destructive
-operations such as database deletion require explicit opt-in.
+See [backup policies](docs/topics/backup-policy.md), [audit](docs/topics/audit.md),
+[monitoring](docs/topics/monitoring.md), [fleet](docs/topics/fleet.md) and
+[guarded examples](docs/topics/examples.md).
 
-## Development
+For release evidence, distinguish [installed loader checks](docs/topics/loader-checks.md),
+[native SQL qualification](docs/topics/native-qualification.md) and
+[dedicated host and topology checks](docs/topics/lab-gates.md).
+
+## Contributing
 
 This repository is generated and maintained with the official
 [salt-extension-copier](https://github.com/salt-extensions/salt-extension-copier)
 template. Keep `.copier-answers.yml` and use Copier for template updates.
+
+In an isolated development environment with the project and its `docs`
+extra installed, build the reference from the repository root:
+
+```powershell
+python -m sphinx -n -W --keep-going -E -b html docs docs/_build/html
+```
+
+Review the rendered API and draft changelog. Do not publish credentials,
+connection strings, raw Salt returns or vulnerability details in public issues.

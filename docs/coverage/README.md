@@ -1,12 +1,8 @@
----
-orphan: true
----
-
 # SqlServerDsc evidence ledger
 
 [Issue 5](https://github.com/glebrodionov94/saltext-mssql/issues/5) · [Family matrix](../topics/feature-matrix.md) · [Boundaries](../topics/architecture.md)
 
-Join [upstream.tsv](upstream.tsv) and [ledger.tsv](ledger.tsv) by **kind + name**.
+Join {download}`upstream.tsv <upstream.tsv>` and {download}`ledger.tsv <ledger.tsv>` by **kind + name**.
 The baseline is [SqlServerDsc at e7eef6a22ee8ed56ef55cb9d316322c1e84d8c21](https://github.com/dsccommunity/SqlServerDsc/tree/e7eef6a22ee8ed56ef55cb9d316322c1e84d8c21).
 Paths in the first table are relative to that tree. For a permalink use
 `https://github.com/dsccommunity/SqlServerDsc/blob/e7eef6a22ee8ed56ef55cb9d316322c1e84d8c21/` plus the path.
