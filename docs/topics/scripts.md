@@ -19,6 +19,24 @@ install-admin-procedures:
 
 Direct calls with `confirm=True` execute each time. The state records success locally in the minion cache by instance, database and state name. A changed file runs again only with `run_on_change: true`. Cache loss can replay SQL; a restored database can still have an old marker. Protect the cache. Use independently idempotent scripts. A failure can leave completed batches committed. Inspect the database before clearing an uncertain marker; never blindly retry. `GO` separates batches on one session, preserving temporary tables and Agent tokens. The ODBC budget is not a hard process deadline.
 
+### Inspect the local file marker
+
+```powershell
+salt-call --local win_mssql_script.history name=install-admin-procedures database=master instance_name=MSSQLSERVER
+```
+
+`result` reports whether the lookup succeeded, not whether SQL succeeded.
+`marker` is null if missing. Otherwise it contains `status` and `sha256` only.
+The state writes `uncertain` before execution, then `applied` on success.
+An unresolved `uncertain` blocks automatic retries. Invalid markers fail the lookup.
+
+`transitions` lists the last 16 marker writes, oldest first, without SQL text.
+Legacy markers have no backfill. Missing history returns `[]`; unreadable or
+invalid history returns null. Direct calls, previews and unchanged runs add nothing.
+The private cache files are replaced atomically but separately. History may lag,
+have gaps or outlive a removed marker. It is not an audit log and never controls
+execution. This read-only command neither contacts SQL Server nor changes the cache.
+
 ## Restricted markers
 
 Это ограниченная замена `Invoke-SqlScript`, `SqlScript` и `SqlScriptQuery`,

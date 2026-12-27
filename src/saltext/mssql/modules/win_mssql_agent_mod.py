@@ -939,3 +939,191 @@ def alert_list(instance_name="MSSQLSERVER"):
         return {"result": True, "alerts": alerts}
     except Exception:
         return {"result": False, "error": "Cannot read Agent alerts; check msdb SELECT permissions"}
+
+
+def job_status(name, instance_name="MSSQLSERVER"):
+    """
+    Return local job activity for the current Agent session only.
+
+    Result indicates a successful read, not successful job execution. Status is
+    idle, queued, running, succeeded, failed, canceled or unknown. Times are
+    server local. Requires msdb catalog and sys.dm_server_services visibility.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.job_status name=Inventory
+    """
+    from saltext.mssql.utils import _job_status
+
+    return _job_status.status(name, instance_name, __pillar__, connect, execute_query)
+
+
+def wait_job(name, instance_name="MSSQLSERVER", timeout=300, interval=2, run_id=None):
+    """
+    Follow an active local job, or supply the run_id from start_job to include
+    a fast completion or a pending manual request. Only a new linked successful
+    summary returns result=True. This never starts, retries or cancels a job.
+
+    Timeout and interval are integers from 1 to 86400 seconds. A timeout does
+    not imply job failure. Use the same instance and serialize submissions:
+    the job UUID, Agent session and prior summary ID are not a caller ID.
+    Requires the same permissions as job_status and retained summary history.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.wait_job name=Inventory timeout=60 interval=2
+    """
+    from saltext.mssql.utils import _job_status
+
+    return _job_status.wait(
+        name, instance_name, timeout, interval, run_id, __pillar__, connect, execute_query
+    )
+
+
+def _control_job(action, name, instance_name, confirm, test):
+    from saltext.mssql.utils import _job_control
+
+    try:
+        _job_control.validate(name, instance_name, confirm, test)
+    except ValueError:
+        return {
+            "result": False,
+            "changes": {},
+            "error": "Require valid names, boolean flags and confirm=True or test=True",
+        }
+    submitted = False
+    try:
+        with closing(connect(instance_name, __pillar__, 10, "msdb")) as conn:
+            if _capabilities(conn)["agent_xps"] != 1:
+                raise RuntimeError
+            job = _job_control.inspect_job(conn, execute_query, action, name)
+            changes = {action: job["job_id"]}
+            if test:
+                return {"result": None, "accepted": False, "changes": changes}
+            submitted = True
+            _job_control.submit(conn, action, job)
+    except Exception:
+        return {
+            "result": False,
+            "changes": {},
+            "error": (
+                "SQL Agent request failed or outcome uncertain; inspect activity before retrying"
+                if submitted
+                else "Check Agent availability, sysadmin, EXECUTE and exact local job state"
+            ),
+        }
+    result = {"result": True, "accepted": True, "changes": changes}
+    if action == "start_job":
+        result["run_id"] = f"{job['job_id']}:{job['session_id']}:{job['history_id']}"
+    return result
+
+
+def start_job(name, instance_name="MSSQLSERVER", confirm=False, test=False):
+    """
+    Request an enabled, idle local job by exact name. Requires sysadmin and
+    ``confirm=True`` unless previewing. Acceptance is not completion. Pass the
+    returned ``run_id`` to ``wait_job``; exclude concurrent starts and history
+    cleanup because the token is a history watermark, not a reservation.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' win_mssql_agent.start_job name=Nightly test=True
+    """
+    return _control_job("start_job", name, instance_name, confirm, test)
+
+
+def stop_job(name, instance_name="MSSQLSERVER", confirm=False, test=False):
+    """
+    Request cancellation of a running local job by exact name. Requires sysadmin
+    and ``confirm=True`` unless previewing. Acceptance does not mean the job has
+    stopped. Exclude concurrent restarts; SQL Agent targets a job, not a run.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' win_mssql_agent.stop_job name=Nightly test=True
+    """
+    return _control_job("stop_job", name, instance_name, confirm, test)
+
+
+def schedule_list(instance_name="MSSQLSERVER", include_jobs=False):
+    """
+    Return all visible Agent schedules in ``schedules``, ordered by name and ID.
+
+    Disabled and detached schedules retain the ``schedule_info`` fields.
+    Requires SQL Server 2012+ with Agent support and SELECT on msdb.dbo.sysschedules
+    and msdb.dbo.sysjobschedules. Set ``include_jobs=True`` to add a ``jobs`` list
+    of job_id, name and enabled per schedule (requires SELECT on msdb.dbo.sysjobs).
+    An empty list means no visible rows. Failed reads or inconsistent attachment
+    counts return ``result=False`` without inventory. No step commands are read.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.schedule_list instance_name=MSSQLSERVER include_jobs=True
+    """
+    if not isinstance(include_jobs, bool):
+        return {"result": False, "error": "include_jobs must be boolean"}
+    try:
+        _text(instance_name, "instance_name", 16)
+    except ValueError:
+        return {"result": False, "error": "Invalid instance_name"}
+    sql = """
+        SELECT s.schedule_id, s.name, CAST(s.enabled AS bit) AS enabled,
+               s.freq_type, s.freq_interval, s.freq_subday_type, s.freq_subday_interval,
+               s.freq_relative_interval, s.freq_recurrence_factor, s.active_start_time,
+               s.active_end_time, s.active_start_date, s.active_end_date,
+               ISNULL(x.job_count, 0) AS job_count
+        FROM dbo.sysschedules s
+        LEFT JOIN (
+            SELECT schedule_id, COUNT(*) AS job_count
+            FROM dbo.sysjobschedules GROUP BY schedule_id
+        ) x ON x.schedule_id = s.schedule_id
+        ORDER BY s.name, s.schedule_id
+    """
+    fields = (
+        "schedule_id", "name", "enabled", "freq_type", "freq_interval", "freq_subday_type",
+        "freq_subday_interval", "freq_relative_interval", "freq_recurrence_factor",
+        "active_start_time", "active_end_time", "active_start_date", "active_end_date", "job_count",
+    )
+    try:
+        with closing(connect(instance_name, __pillar__, 10, "msdb")) as conn:
+            _capabilities(conn)
+            schedules = [
+                {field: row[field] for field in fields}
+                for row in execute_query(conn, sql)["rows"]
+            ]
+            if include_jobs:
+                links = """
+                    SELECT x.schedule_id, j.job_id, j.name, CAST(j.enabled AS bit) AS enabled
+                    FROM dbo.sysjobschedules x
+                    JOIN dbo.sysjobs j ON j.job_id = x.job_id
+                    ORDER BY x.schedule_id, j.name, j.job_id
+                """
+                by_id = {item["schedule_id"]: item for item in schedules}
+                for item in schedules:
+                    item["jobs"] = []
+                for row in execute_query(conn, links)["rows"]:
+                    by_id[row["schedule_id"]]["jobs"].append(
+                        {
+                            "job_id": str(row["job_id"]).lower(),
+                            "name": row["name"],
+                            "enabled": row["enabled"],
+                        }
+                    )
+                if any(len(item["jobs"]) != item["job_count"] for item in schedules):
+                    raise ValueError("Incomplete schedule attachments")
+        return {"result": True, "schedules": schedules}
+    except Exception:
+        return {
+            "result": False,
+            "error": "Cannot read Agent schedules; check msdb SELECT permissions",
+        }

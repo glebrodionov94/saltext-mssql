@@ -21,8 +21,8 @@ def db(monkeypatch):
 
     def query(conn, sql):
         data = fixture.query(conn, sql)
-        if "help_principalprofile" in sql and not getattr(fixture, "missing_columns", False):
-            data["columns"].extend(["principal_id", "principal_name", "is_default"])
+        if "help_principalprofile" in sql and getattr(fixture, "missing_columns", False):
+            data["columns"] = ["profile_id"]
         return data
 
     monkeypatch.setattr(baseline.mail, "execute_query", query)
@@ -115,8 +115,10 @@ def test_public_access_preview_apply_repeat(db, default):
 
 def test_public_default_cannot_replace_another(db):
     db.existing(grants=[dict(_PUBLIC, profile_id=4, is_default=1)])
+    db.answers[1][1].append(dict(_PROFILE, profile_id=4, name="Other"))
     result = state.managed(**_CONFIG, public_profile=True, default_profile=True)
     assert result["result"] is False and not db.commands()
+    assert "another public default" in result["comment"]
 
 
 def test_public_grant_does_not_authorize_other_principals(db):
@@ -189,3 +191,84 @@ def test_missing_principal_columns_cannot_authorize_access(db):
     result = api.manage(**_CONFIG, public_profile=True, test=True)
     assert result["result"] is False
     db.cursor.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("default", [False, True])
+def test_info_distinguishes_direct_grants_and_existing_sequence(db, default):
+    db.caps["major"] = 15
+    grants = [dict(_PUBLIC, is_default=default),
+              dict(_PUBLIC, principal_id=9, principal_name="private-user", is_default=True)]
+    db.data(_ACCOUNT, _PROFILE, [dict(_LINK, sequence_number=7)], grants)
+    result = api.info("Ops", "Alerts")
+    assert result["result"] is True
+    assert result["sequence_number"] == 7
+    assert result["public_profile"] is True and result["default_profile"] is default
+    assert result["private_grants"] is True
+    assert "private-user" not in str(result)
+    _private(result)
+    db.cursor.execute.assert_not_called()
+
+
+def test_info_does_not_infer_public_access_from_private_default(db):
+    db.data(_ACCOUNT, _PROFILE, [], [dict(_PUBLIC, principal_id=9, principal_name="other", is_default=True)])
+    result = api.info("Ops", "Alerts")
+    assert result["granted"] and result["private_grants"]
+    assert result["public_profile"] is result["default_profile"] is False
+    assert result["sequence_number"] is None
+
+
+def test_sql2019_authenticated_rotation_and_default_promotion_pin_existing_ids(db):
+    db.caps["major"] = 15
+    args = dict(_CONFIG, **_AUTH, public_profile=True, default_profile=True, enable_ssl=True)
+    existing = (_ACCOUNT, _PROFILE, [dict(_LINK, sequence_number=4)])
+    promoted = [dict(_PUBLIC, is_default=1)]
+    db.opts["test"] = True
+    db.data(*existing, [_PUBLIC])
+    preview = state.managed(**args, update_password=True)
+    assert preview["result"] is None
+    _private(preview)
+    db.cursor.execute.assert_not_called()
+    db.opts["test"] = False
+    db.data(*existing, [_PUBLIC])
+    db.data(*existing, promoted)
+    applied = state.managed(**args, update_password=True)
+    assert applied["result"] is True and applied["changes"] == preview["changes"]
+    _private(applied)
+    db.data(*existing, promoted)
+    repeat = state.managed(**args)
+    assert repeat["result"] is True and not repeat["changes"]
+    (account_sql, account_params), (grant_sql, grant_params) = db.commands()
+    assert "@account_id = ?" in account_sql and 7 in account_params
+    assert "@account_name" not in account_sql
+    assert "@profile_id = ?" in grant_sql and 3 in grant_params
+    assert "@profile_name" not in grant_sql
+    assert _AUTH["password"] in account_params
+    _private((account_sql, grant_sql, grant_params))
+    db.conn.commit.assert_called_once()
+
+
+@pytest.mark.parametrize("link", [dict(_LINK, sequence_number=True), dict(_LINK, sequence_number=1.0)])
+def test_invalid_sequence_never_authorizes_rotation(db, link):
+    db.data(_ACCOUNT, _PROFILE, [link], [_PUBLIC])
+    response = state.managed(**_CONFIG, **_AUTH, public_profile=True, update_password=True)
+    assert response["result"] is False and not db.commands()
+    _private(response)
+
+
+def test_unresolved_link_cannot_be_adopted_on_authenticated_create(db):
+    db.data(links=[_LINK])
+    db.answers.append(("help_principalprofile", []))
+    result = api.manage(**_CONFIG, **_AUTH, public_profile=True, test=True)
+    assert result["result"] is False and not result["changes"]
+    db.cursor.execute.assert_not_called()
+
+
+def test_binding_drift_during_authenticated_rotation_rolls_back(db):
+    db.data(_ACCOUNT, _PROFILE, [_LINK], [_PUBLIC])
+    db.data(_ACCOUNT, _PROFILE, [dict(_LINK, sequence_number=2)], [_PUBLIC])
+    response = state.managed(**_CONFIG, **_AUTH, public_profile=True, update_password=True)
+    assert response["result"] is False and not response["changes"]
+    assert len(db.commands()) == 1
+    db.conn.rollback.assert_called_once()
+    db.conn.commit.assert_not_called()
+    _private(response)

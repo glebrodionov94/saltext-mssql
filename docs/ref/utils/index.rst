@@ -77,3 +77,9 @@ _________
     _script_file
     _script_marker
     _startup_parameters
+    _agent_mail
+    _mail_history
+    _mail_test_send
+    _job_status
+    _job_control
+    _tempdb_manage

@@ -1,7 +1,8 @@
-"""Read local SQL Server tempdb file settings and allocation."""
+"""Inspect and manage local SQL Server tempdb files."""
 
 from contextlib import closing
 
+from saltext.mssql.utils import _tempdb_manage as _manage
 from saltext.mssql.utils._connection import connect
 from saltext.mssql.utils._platform import is_windows
 from saltext.mssql.utils._sql import execute_query
@@ -83,9 +84,54 @@ def info(instance_name="MSSQLSERVER"):
     """
     try:
         with closing(connect(instance_name, __pillar__, 15, "tempdb")) as conn:
-            return _inventory(execute_query(conn, _FILES)["rows"])
+            return _read(conn, managing=False)
     except Exception:
         return {
             "result": False,
             "error": "Cannot read tempdb files; check access and catalog visibility",
         }
+
+
+def _read(conn, managing=True):
+    rows = execute_query(conn, _FILES)["rows"]
+    if managing:
+        _manage.check_rows(rows)
+    return _inventory(rows)
+
+
+def manage(files, instance_name="MSSQLSERVER", confirm=False, test=False):
+    """Manage explicit existing tempdb files on local standalone SQL Server 2019.
+
+    Use positive whole size_mb (startup size, increases only) and/or growth_mb.
+    Require sysadmin and exclusive administration. Use confirm=True to apply.
+    Return result (None for planned changes, True for verified success or no-op,
+    False on failure), changes and comment. Partial writes are not rolled back.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_tempdb.manage files='{"tempdev": {"growth_mb": 64}}' test=True
+    """
+    changes = {}
+    attempted = False
+    try:
+        _manage.validate(files, instance_name, confirm, test)
+        with closing(connect(instance_name, __pillar__, 15, "tempdb")) as conn:
+            conn.timeout = 60
+            before = _manage.snapshot(conn, instance_name, _read)
+            delta = _manage.plan(before, files)
+            if not delta:
+                return {"result": True, "changes": {}, "comment": "Tempdb already matches"}
+            if test:
+                return {"result": None, "changes": delta, "comment": "Would modify tempdb files"}
+            attempted = True
+            _manage.apply(conn, instance_name, _read, before, delta, changes)
+        return {"result": True, "changes": changes, "comment": "Verified tempdb files"}
+    except _manage.Refusal as exc:
+        message = str(exc)
+    except Exception:
+        message = "Cannot inspect tempdb files"
+    if attempted:
+        message = "Tempdb update failed or uncertain; inspect files before retrying"
+    return {"result": False, "changes": changes, "comment": message}

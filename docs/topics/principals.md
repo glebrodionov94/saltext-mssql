@@ -134,3 +134,24 @@ app_readers:
     - exact: true
     - allow_remove: true
 ```
+
+## Find orphaned SQL users after a restore
+
+```bash
+salt-call --local win_mssql_database_user.orphaned database=Sales instance_name=ERP
+```
+
+This read-only check follows Microsoft's [orphaned user query](https://learn.microsoft.com/en-us/sql/sql-server/failover-clusters/troubleshoot-orphaned-users-sql-server).
+It compares instance-authenticated SQL users in `sys.database_principals`
+with SQL logins in `sys.server_principals` by SID, not name. A renamed or
+disabled login still matches. A recreated login with a different SID does not.
+Built-ins, contained users, `WITHOUT LOGIN`, Windows users and groups,
+certificate and key principals are out of scope.
+
+Use an account with server `VIEW ANY DEFINITION` and database `VIEW DEFINITION`
+and no individual metadata denials. The two scope checks cannot detect every
+object-level `DENY`; hidden logins could otherwise look missing. Avoid concurrent
+principal changes. Failed checks return `result: false` and `error`, not an empty
+inventory. On success, `database` identifies the target and `users` lists only
+`name` records in database sort order. An empty list means no matching orphans.
+The bulk query returns no SIDs and never repairs mappings.

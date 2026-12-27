@@ -25,6 +25,10 @@ def info(name, profile_name, instance_name="MSSQLSERVER"):
     """
     Return account and profile settings without SMTP credentials.
 
+    ``sequence_number`` is null without a link. ``public_profile`` and
+    ``default_profile`` describe the direct public grant only; ``private_grants``
+    reports other principals without naming them. Reads are not atomic.
+
     CLI Example:
 
     .. code-block:: bash
@@ -36,12 +40,18 @@ def info(name, profile_name, instance_name="MSSQLSERVER"):
         _mail.text(profile_name, "profile")
         with closing(connect(instance_name, __pillar__, 10, "msdb")) as conn:
             status = _mail.capabilities(conn)
-            current = _mail.snapshot(conn, name, profile_name)
+            current = _mail.snapshot(conn, name, profile_name, access_requested=True)
+            pid = current["profile_id"]
+            grants = current["grants"]
             public = (
                 "account", "profile", "external_credentials", "linked", "other_accounts",
                 "other_profiles", "granted", "next_sequence", "logging_level",
             )
             return {"result": True, "enabled": status["enabled"], "broker": status["broker"],
+                    "sequence_number": current["associations"].get((current["account_id"], pid)),
+                    "public_profile": (pid, 0) in grants,
+                    "default_profile": grants.get((pid, 0), False),
+                    "private_grants": any(p == pid and principal != 0 for p, principal in grants),
                     **{key: current[key] for key in public}}
     except Exception as exc:
         return {"result": False, "error": _error(exc)}
@@ -230,3 +240,96 @@ def list(instance_name="MSSQLSERVER"):
     except Exception:
         return {"result": False, "error": "Cannot read Database Mail inventory. "
                 "Check sysadmin access and msdb metadata."}
+
+
+def history(instance_name="MSSQLSERVER", hours=24, limit=100, status=None):
+    """Return recent Database Mail item metadata, newest request first.
+
+    Requires sysadmin on SQL Server 2012+ with Database Mail support. Use
+    integer hours (1-168), limit (1-500) and optionally sent, unsent, retrying
+    or failed as status. Times are server-local ISO timestamps.
+
+    Success returns result=True, visibility=all (all users' retained items),
+    items and truncated (more matches than limit). No message content is
+    queried. A sent status does not establish delivery to the recipient.
+    Failure returns result=False and a safe error without partial items.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_database_mail.history hours=12 limit=50 status=failed
+    """
+    from saltext.mssql.utils import _mail_history
+
+    try:
+        _mail_history.validate(instance_name, hours, limit, status)
+        with closing(connect(instance_name, __pillar__, 10, "msdb")) as conn:
+            conn.timeout = 10
+            _mail.capabilities(conn)
+            return _mail_history.read(conn, hours, limit, status)
+    except Exception:
+        return {"result": False, "error": "Cannot read Database Mail history. "
+                "Check arguments, sysadmin access and msdb metadata."}
+
+
+def queue(instance_name="MSSQLSERVER"):
+    """Return Database Mail status and the mail and status queues in msdb.
+
+    ``enabled`` reports Database Mail XPs and ``broker`` reports msdb Service
+    Broker. If either is off, ``status`` and ``queues`` are None (not sampled).
+    Otherwise ``status`` is STARTED or STOPPED and each queue has a monitor
+    ``state`` and message ``length``. These separate reads do not prove delivery.
+    Requires sysadmin. Unavailable or incomplete data returns ``result=False``.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_database_mail.queue instance_name=MSSQLSERVER
+    """
+    try:
+        with closing(connect(instance_name, __pillar__, 10, "msdb")) as conn:
+            flags = _mail.capabilities(conn)
+            if not flags["enabled"] or not flags["broker"]:
+                return dict(result=True, **flags, status=None, queues=None)
+            (row,) = _mail._rows(conn, "EXEC dbo.sysmail_help_status_sp", "status")
+            status = row["status"]
+            if status not in ("STARTED", "STOPPED"):
+                raise ValueError("Invalid Database Mail status")
+            queues = {}
+            for item in _mail._rows(conn, "SET NOCOUNT ON; EXEC dbo.sysmail_help_queue_sp",
+                                    "queue_type", "length", "state"):
+                kind, length, state = item["queue_type"], item["length"], item["state"]
+                if kind in queues or type(length) is not int or length < 0:
+                    raise ValueError("Duplicate queue or invalid length")
+                if state not in ("INACTIVE", "NOTIFIED", "RECEIVES_OCCURRING"):
+                    raise ValueError("Invalid queue monitor state")
+                queues[kind] = {"length": length, "state": state}
+            if set(queues) != {"mail", "status"}:
+                raise ValueError("Unexpected Database Mail queues")
+            return dict(result=True, **flags, status=status, queues=queues)
+    except Exception:
+        return {"result": False, "error": "Cannot read Database Mail queues. "
+                "Check sysadmin access and msdb metadata."}
+
+
+def send_test(profile_name, recipient, instance_name="MSSQLSERVER", confirm=False, test=False):
+    """Queue one fixed Database Mail test message, not a delivery check.
+
+    Requires sysadmin, enabled XPs and msdb Service Broker, an exact linked
+    profile, running queues and one plain ASCII mailbox. Preview (test=True)
+    returns result=None without sending. Each confirmed call queues a new
+    message and returns result=True and mailitem_id on acceptance. Failures
+    return result=False and error. Inspect msdb before repeating an uncertain
+    request. Protect the recipient in Salt job arguments and history.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_database_mail.send_test profile_name=Alerts recipient=ops@example.org test=True
+    """
+    from saltext.mssql.utils import _mail_test_send
+
+    return _mail_test_send.run(connect, __pillar__, profile_name, recipient, instance_name, confirm, test)

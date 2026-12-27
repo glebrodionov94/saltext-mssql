@@ -33,9 +33,17 @@ class DatabaseMailTests(unittest.TestCase):
         self.answers = []
 
     def data(self, account=None, profile=None, links=(), grants=(), level="2"):
+        accounts = [account] if account else []
+        profiles = [profile] if profile else []
+        # Shared-object fixtures include both endpoints in the catalog.
+        if account and profile:
+            for aid in {link["account_id"] for link in links} - {account["account_id"]}:
+                accounts.append(dict(_ACCOUNT, account_id=aid, name=f"OtherAccount{aid}"))
+            for pid in {link["profile_id"] for link in links} - {profile["profile_id"]}:
+                profiles.append(dict(_PROFILE, profile_id=pid, name=f"OtherProfile{pid}"))
         self.answers.extend([
-            ("help_account", [account] if account else []),
-            ("help_profile", [profile] if profile else []),
+            ("help_account", accounts),
+            ("help_profile", profiles),
             ("help_profileaccount", list(links)),
             ("help_configure", [{"paramname": "LoggingLevel", "paramvalue": level}]),
         ])
@@ -55,7 +63,7 @@ class DatabaseMailTests(unittest.TestCase):
             "help_account": ["account_id", "name", "username"],
             "help_profile": ["profile_id", "name"],
             "help_profileaccount": ["profile_id", "account_id", "sequence_number"],
-            "help_principalprofile": ["profile_id"],
+            "help_principalprofile": ["profile_id", "principal_id", "principal_name", "is_default"],
             "help_configure": ["paramname", "paramvalue"],
         }
         return {"rows": rows, "columns": columns[action]}
@@ -375,7 +383,7 @@ class DatabaseMailTests(unittest.TestCase):
         self.assertEqual(set(result), {
             "result", "enabled", "broker", "account", "profile", "external_credentials",
             "linked", "other_accounts", "other_profiles", "granted", "next_sequence",
-            "logging_level",
+            "logging_level", "sequence_number", "public_profile", "default_profile", "private_grants",
         })
 
     def test_deferred_provider_failure_rolls_back_without_disclosure(self):

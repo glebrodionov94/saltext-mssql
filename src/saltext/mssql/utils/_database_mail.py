@@ -128,7 +128,12 @@ def snapshot(conn, name, profile_name, previous=None, username=None, access_requ
         raise MailError("Missing or ambiguous Database Mail logging level")
     account_id = account["account_id"] if account else None
     profile_id = profile["profile_id"] if profile else None
+    account_ids = {row["account_id"] for row in accounts}
+    profile_ids = {row["profile_id"] for row in profiles}
     for row in links:
+        if (row["account_id"] not in account_ids or row["profile_id"] not in profile_ids
+                or type(row["sequence_number"]) is not int):
+            raise MailError("Inconsistent Database Mail association")
         _check_reference(row, "account", account_id, name)
         _check_reference(row, "profile", profile_id, profile_name)
     associations = {
@@ -215,7 +220,9 @@ def plan(current, name, profile_name, ensure, email_address, mail_server_name, d
     result = Plan()
     account, profile = current["account"], current["profile"]
     grant = access.reconcile(current, public_profile, default_profile, MailError)
-    link = {"account_name": name, "profile_name": profile_name}
+    # Do not resolve existing identities again under the server collation.
+    account_ref = {"account_id": current["account_id"]} if account else {"account_name": name}
+    profile_ref = {"profile_id": current["profile_id"]} if profile else {"profile_name": profile_name}
     if authenticated:
         if current["other_accounts"] or current["other_profiles"] or (current["granted"] and not public_profile):
             raise MailError("SMTP authentication requires a dedicated pair")
@@ -270,15 +277,15 @@ def plan(current, name, profile_name, ensure, email_address, mail_server_name, d
         if account and update_password:
             result.changes["password_updated"] = True
             if wanted == account:
-                result.calls.append(("update_account", dict(account_name=name, **wanted)))
+                result.calls.append(("update_account", dict(account_ref, **wanted)))
     result.add("account", account, wanted, "update_account" if account else "add_account",
-               account_name=name, **wanted)
+               **account_ref, **wanted)
     desired_profile = {"description": description if description is not None
                        else (profile or {}).get("description", "")}
     result.add("profile", profile, desired_profile, "update_profile" if profile else "add_profile",
-               profile_name=profile_name, **desired_profile)
+               **profile_ref, **desired_profile)
     result.add("linked", current["linked"], True, "add_profileaccount",
-               sequence_number=current["next_sequence"], **link)
+               sequence_number=current["next_sequence"], **account_ref, **profile_ref)
     if result.calls and current["other_profiles"]:
         raise MailError("Refusing to change a pair whose account is used by another profile")
     if result.calls and current["granted"] and not public_profile:
@@ -290,7 +297,7 @@ def plan(current, name, profile_name, ensure, email_address, mail_server_name, d
         if not current["granted"]:
             result.changes["granted"] = {"old": False, "new": True}
         result.add("default_profile", False if current["granted"] else None, grant, procedure,
-                   profile_name=profile_name, principal_name="public", is_default=grant)
+                   **profile_ref, principal_name="public", is_default=grant)
     if logging_level is not None:
         level = str(logging_level).lower()
         if level not in _LEVELS:

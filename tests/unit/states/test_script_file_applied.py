@@ -4,6 +4,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
+from saltext.mssql.modules import win_mssql_script_mod as api
 from saltext.mssql.states import win_mssql_script_mod as state
 
 SOURCE = "salt://sql/install.sql"
@@ -135,3 +136,62 @@ def test_marker_publication_failure(provider, tmp_path, monkeypatch, phase):
     if phase == "applied":
         assert state.applied("id", source=SOURCE)["result"] is False
         assert provider.call_count == 2
+
+
+@pytest.fixture
+def history(provider, monkeypatch):
+    monkeypatch.setattr(api, "__opts__", state.__opts__, raising=False)
+    return api.history
+
+
+def test_history_read_only_legacy(history, provider, tmp_path):
+    assert history("id") == {"result": True, "marker": None, "transitions": []}
+    assert not list(tmp_path.iterdir())
+    path = state._marker.marker_path(tmp_path, "MSSQLSERVER", "master", "id")
+    path.parent.mkdir()
+    for status in ("applied", "uncertain"):
+        path.write_text(f"{status} {SHA}")
+        assert history("id", instance_name="mssqlserver") == {
+            "result": True, "marker": {"status": status, "sha256": SHA}, "transitions": []
+        }
+        assert history("id", database="other")["marker"] is None
+        assert list(path.parent.iterdir()) == [path]
+    path.write_text("sentinel")
+    for report in (history("id"), history(""), history("id", database=None)):
+        assert report["result"] is False and "sentinel" not in str(report)
+    provider.assert_not_called()
+
+
+def test_history_transitions(history, provider):
+    expected = []
+    for i in range(10):
+        digest = f"{i:064x}"
+        provider.return_value["sha256"] = digest
+        assert state.applied("id", source=SOURCE, run_on_change=True)["changes"]
+        expected.extend({"status": s, "sha256": digest} for s in ("uncertain", "applied"))
+    provider.side_effect = [OK, RuntimeError("sentinel")]
+    assert state.applied("id", source=SOURCE, run_on_change=True)["result"] is False
+    expected.append({"status": "uncertain", "sha256": SHA})
+    assert history("id") == {"result": True, "marker": expected[-1], "transitions": expected[-16:]}
+    assert state.applied("id", source=SOURCE)["result"] is False
+    assert provider.call_count == 22
+
+
+def test_history_failure_never_controls_replay(history, provider, tmp_path, monkeypatch):
+    original = state._marker.os.replace
+
+    def replace(src, dst):
+        if dst.suffix == ".history":
+            raise OSError("sentinel")
+        original(src, dst)
+
+    monkeypatch.setattr(state._marker.os, "replace", replace)
+    assert state.applied("id", source=SOURCE)["changes"]
+    marker, = tmp_path.rglob("*.marker")
+    assert {p.suffix for p in marker.parent.iterdir()} == {".lock", ".marker"}
+    marker.with_suffix(".history").write_text("sentinel")
+    assert history("id") == {
+        "result": True, "marker": {"status": "applied", "sha256": SHA}, "transitions": None
+    }
+    assert not state.applied("id", source=SOURCE)["changes"]
+    assert sum(c.kwargs["confirm"] for c in provider.call_args_list) == 1
