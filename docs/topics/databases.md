@@ -7,6 +7,34 @@ Only `result: true` with `exists: false` means verified absence. To prove
 absence even for offline databases, the login needs ALTER ANY DATABASE or
 CREATE DATABASE in master. Restrict access to detailed paths and owner names.
 
+## Inventory in one SQL statement
+
+```bash
+salt-call --local win_mssql_database.list include_system=False include_size=True
+salt-call --local win_mssql_database.list include_files=True include_size=True include_options=True include_backup=True
+salt-call --local win_mssql_database.info master include_size=True include_options=True include_backup=True
+```
+
+Compare `databases[]` with `database` using the same switches. `info` includes
+files by default and retains the top-level `files` for compatibility. On `list`,
+`include_files` overrides `detailed` (default false). `include_system=False`
+excludes IDs 1 through 4. Each call issues one SELECT, not one per database.
+The following sections are omitted by default:
+
+- `options`: auto close/shrink, automatic statistics settings, read committed
+  snapshot, snapshot isolation state and page verification.
+- `size`: `data_mb`, `log_mb`, `total_mb` in MiB from visible ROWS and LOG
+  files in `sys.master_files`. These are allocated sizes, not used space;
+  tempdb reports startup sizes. Missing either file class yields null.
+- `backup`: `full_finish`, `differential_finish`, `log_finish` in server local
+  time from local `msdb.dbo.backupset` grouped by database GUID, excluding
+  snapshot, copy-only and damaged backups. Null timestamps mean no matching
+  retained history; null section means no visible GUID. This is not a recovery
+  guarantee. Reading history requires permissions and may scan a large table;
+  query failures return `result: false`, never a partial list.
+
+## Managing a database
+
 ```yaml
 ERP:
   win_mssql_database.present:
