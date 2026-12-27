@@ -17,11 +17,17 @@ def catalog(monkeypatch):
     def query(sql, params=(), instance_name="MSSQLSERVER", database="master"):
         assert sql.count("?") == len(params)
         if "AS visible" in sql:
-            rows = [{"visible": data["visible"]}]
+            rows = [{"visible": data["visible"], "database_name": data.get("actual_db", database),
+                     "database_id": data.get("database_id", 7)}]
         elif "_permissions" in sql:
             rows = data.get("grants_on_role", [])
         elif "role_members" in sql:
-            rows = [{"name": name} for name in data["members"]]
+            rows = data.get("member_rows")
+            if rows is None:
+                rows = [
+                    {"name": name, "member_principal_id": data["principals"][database, name]["principal_id"]}
+                    for name in data["members"]
+                ]
         else:
             row = data["principals"].get((database, params[0]))
             rows = [row] if row else []
@@ -46,7 +52,8 @@ def catalog(monkeypatch):
 
 
 def principal(catalog, name="app", kind="S", db="master", **properties):
-    row = dict(name=name, type=kind, principal_id=300, is_fixed_role=False, **properties)
+    row = dict(name=name, type=kind, principal_id=300 + len(catalog["principals"]), is_fixed_role=False,
+               sid=name.encode().hex(), create_date="2025-01-01T00:00:00", **properties)
     catalog["principals"][db, name] = row
     return row
 
@@ -97,7 +104,8 @@ def test_user_remap_and_schema(catalog):
     preview = user.present("app", "Lab", **desired)
     assert preview["result"] is None and not catalog["writes"]
     catalog["opts"]["test"] = False
-    catalog["apply"] = lambda sql: row.update(login_name="new", default_schema_name="sales")
+    catalog["apply"] = lambda sql: row.update(login_name="new", default_schema_name="sales",
+                                               sid=catalog["principals"]["master", "new"]["sid"])
     assert user.present("app", "Lab", **desired)["changes"] == preview["changes"]
     assert user.present("app", "Lab", **desired)["changes"] == {}
     assert catalog["writes"] == [("Lab", "ALTER USER [app] WITH LOGIN = [new], DEFAULT_SCHEMA = [sales]")]
@@ -302,3 +310,313 @@ def test_invalid_policy_combination_when_metadata_hidden(catalog):
     principal(catalog, is_policy_checked=1, is_expiration_checked=None)
     result = login.present("app", check_policy=False)
     assert result["result"] is False and not catalog["writes"]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("is_disabled", None), ("is_disabled", "0"), ("principal_id", 0),
+    ("principal_id", True), ("sid", None), ("create_date", None),
+    ("sid", "not-hex"), ("sid", " "), ("create_date", "unknown"),
+])
+def test_invalid_login_evidence_cannot_authorize_alter(catalog, field, value):
+    row = principal(catalog, is_disabled=False)
+    row[field] = value
+    catalog["opts"]["test"] = False
+    result = login.enabled("app") if value == "0" else login.disabled("app")
+    assert result["result"] is False and not catalog["writes"]
+
+
+@pytest.mark.parametrize("field,value", [("is_fixed_role", None), ("is_fixed_role", 0.0)])
+def test_unknown_fixed_flag_cannot_authorize_drop(catalog, field, value):
+    principal(catalog, "team", "R")[field] = value
+    catalog["opts"]["test"] = False
+    result = role.absent("team", allow_drop=True)
+    assert result["result"] is False and not catalog["writes"]
+
+
+def test_database_catalog_spelling_must_match_before_drop(catalog):
+    principal(catalog, db="Lab")
+    catalog["actual_db"] = "Láb"
+    catalog["opts"]["test"] = False
+    result = user.absent("app", "Lab", allow_drop=True)
+    assert result["result"] is False and not catalog["writes"]
+
+
+@pytest.mark.parametrize("value", [2, "0", 0.0])
+def test_invalid_expiration_cannot_authorize_policy_change(catalog, value):
+    principal(catalog, is_policy_checked=0, is_expiration_checked=value)
+    catalog["opts"]["test"] = False
+    result = login.present("app", check_policy=True)
+    assert result["result"] is False and not catalog["writes"]
+
+
+@pytest.mark.parametrize("principal_name", ["team", "alice", "bob"])
+@pytest.mark.parametrize("field,value", [
+    ("principal_id", 902), ("sid", "cafebabe"), ("create_date", "2026-01-02T00:00:00"),
+])
+def test_replacement_stops_role_sequence(catalog, principal_name, field, value):
+    principal(catalog, "team", "R")
+    principal(catalog, "alice")
+    principal(catalog, "bob")
+
+    def apply(sql):
+        catalog["members"].add("alice" if "[alice]" in sql else "bob")
+        catalog["principals"]["master", principal_name][field] = value
+
+    catalog.update(apply=apply)
+    catalog["opts"]["test"] = False
+    result = role.present("team", members=["alice", "bob"])
+    assert result["result"] is False and not result["changes"]
+    assert catalog["writes"] == [("master", "ALTER SERVER ROLE [team] ADD MEMBER [alice]")]
+
+
+def test_replacement_before_first_write(catalog, monkeypatch):
+    row = principal(catalog, is_disabled=False)
+    query = security._query
+    reads = []
+
+    def replacing_query(*args):
+        if args[1] == ("app",):
+            if reads:
+                row["sid"] = "bbcc"
+            reads.append(True)
+        return query(*args)
+
+    monkeypatch.setattr(security, "_query", replacing_query)
+    catalog["opts"]["test"] = False
+    result = login.disabled("app")
+    assert result["result"] is False and not catalog["writes"]
+
+
+def test_replacement_cannot_verify_alter(catalog):
+    row = principal(catalog, is_disabled=False)
+    catalog["apply"] = lambda sql: row.update(is_disabled=True, sid="aabb")
+    catalog["opts"]["test"] = False
+    result = login.disabled("app")
+    assert result["result"] is False and not result["changes"]
+    assert len(catalog["writes"]) == 1
+
+
+@pytest.mark.parametrize("kind,auth,login_name", [
+    ("S", 3, "old"), ("U", 1, "old"), ("S", True, "old"), ("S", 1, "new"),
+])
+def test_mapping_rejects_inconsistent_login_evidence(catalog, kind, auth, login_name):
+    principal(catalog, db="Lab", kind=kind, authentication_type=auth,
+              login_name=login_name, default_schema_name="dbo")
+    principal(catalog, "new", kind)
+    catalog["opts"]["test"] = False
+    result = user.present("app", "Lab", "new", "sales", allow_remap=True)
+    assert result["result"] is False and not catalog["writes"]
+
+
+@pytest.mark.parametrize("kind,auth,mapped,valid", [
+    ("S", 0, None, True), ("S", 2, None, False), ("S", 1, "app", False),
+    ("U", 3, None, False), ("S", None, None, False), ("S", 0, "app", False),
+])
+def test_without_login_requires_loginless_readback(catalog, kind, auth, mapped, valid):
+    catalog["opts"]["test"] = False
+    catalog["apply"] = lambda sql: principal(catalog, db="Lab", kind=kind,
+                                            login_name=mapped, authentication_type=auth)
+    result = user.present("app", "Lab")
+    assert result["result"] is valid and bool(result["changes"]) is valid
+    assert catalog["writes"] == [("Lab", "CREATE USER [app] WITHOUT LOGIN")]
+    # Omitted mapping on existing users still means unmanaged.
+    assert user.present("app", "Lab")["changes"] == {}
+    assert len(catalog["writes"]) == 1
+
+
+def test_remap_requires_target_sid_not_just_name(catalog):
+    row = principal(catalog, db="Lab", login_name="old", authentication_type=1)
+    principal(catalog, "new")
+    catalog["opts"]["test"] = False
+    catalog["apply"] = lambda sql: row.update(login_name="new")
+    result = user.present("app", "Lab", "new", allow_remap=True)
+    assert result["result"] is False and not result["changes"]
+    assert len(catalog["writes"]) == 1
+
+
+@pytest.mark.parametrize("operation,args", [
+    (security.drop_login, ("renamed",)),
+    (security.set_login_enabled, ("renamed", False)),
+    (security.set_server_role_member, ("team", "renamed")),
+    (security.drop_server_role, ("team",)),
+    (security.create_server_role, ("new", "")),
+    (security.create_database_user, ("new", "Lab", "")),
+    (security.map_database_user, ("app", "app", "Lab")),
+    (security.drop_database_user, ("dbo", "Lab")),
+    (security.create_database_role, ("new", "Lab", "")),
+    (security.drop_database_role, ("team", "Lab")),
+    (security.set_database_role_member, ("team", "dbo", "Lab")),
+    (security.create_login, (" app",)),
+])
+def test_direct_ddl_cannot_bypass_principal_guards(catalog, operation, args):
+    principal(catalog, "renamed", is_disabled=False)["principal_id"] = 1
+    principal(catalog, "team", "R")["is_fixed_role"] = True
+    principal(catalog, "team", "R", "Lab")["is_fixed_role"] = True
+    principal(catalog, "dbo", db="Lab")["principal_id"] = 1
+    principal(catalog, "app")
+    principal(catalog, "app", db="Lab", authentication_type=2, login_name=None)
+    result = operation(*args, confirm=True)
+    assert result["result"] is False and not catalog["writes"]
+
+
+@pytest.mark.parametrize("operation,args", [
+    (security.create_login, ("new",)), (security.drop_login, ("app",)),
+    (security.set_login_enabled, ("app", False)),
+    (security.set_server_role_member, ("team", "app")),
+    (security.create_database_user, ("new", "Lab")),
+])
+def test_direct_ddl_requires_visible_metadata(catalog, operation, args):
+    principal(catalog, is_disabled=False)
+    principal(catalog, "team", "R")
+    catalog["visible"] = None
+    assert operation(*args, confirm=True)["result"] is False
+    assert not catalog["writes"]
+
+
+@pytest.mark.parametrize("name", [r"NT SERVICE\Example", r"NT AUTHORITY\Example", "##example##"])
+def test_protected_names_are_guarded_even_before_creation(catalog, name):
+    catalog["opts"]["test"] = False
+    assert login.present(name)["result"] is False and not catalog["writes"]
+
+
+def test_membership_only_never_transfers_ownership(catalog):
+    principal(catalog, "team", "R", owner="ops")
+    principal(catalog, "app")
+    result = security.manage_principal("team", "server_role", test=False, confirm=True,
+                                       options={"membership_only": True, "owner": "app"})
+    assert result["result"] is False and not catalog["writes"]
+
+
+@pytest.mark.parametrize("member_rows", [
+    [{"name": "app", "member_principal_id": 754}],
+    [{"name": "app", "member_principal_id": 301}] * 2,
+    [{"name": "app", "member_principal_id": None}],
+])
+def test_ambiguous_member_evidence_blocks_removal(catalog, member_rows):
+    principal(catalog, "team", "R")
+    principal(catalog)
+    catalog["member_rows"] = member_rows
+    catalog["opts"]["test"] = False
+    result = role.member_absent("team", "app", allow_remove=True)
+    assert result["result"] is False and not catalog["writes"]
+
+
+@pytest.mark.parametrize("db,permission_class", [("master", 101), ("Lab", 4)])
+def test_permissions_on_role_scoped_before_owner_change(catalog, monkeypatch, db, permission_class):
+    row = principal(catalog, "team", "R", db, owner="ops")
+    principal(catalog, "app", db=db)
+    query = security._query
+    probes = []
+
+    def recorded(sql, params, instance, database):
+        if "_permissions" in sql:
+            probes.append((database, params))
+            assert "class = ? AND major_id = ?" in sql
+            assert "grantee_principal_id" not in sql
+            return {"rows": [{"permission_on_role": 1}]}
+        return query(sql, params, instance, database)
+
+    monkeypatch.setattr(security, "_query", recorded)
+    catalog["opts"]["test"] = False
+    result = (role.present("team", owner="app") if db == "master" else
+              dbrole.present("team", db, owner="app"))
+    assert probes == [(db, (permission_class, row["principal_id"]))]
+    assert result["result"] is False and "permissions ON" in result["comment"]
+    assert not catalog["writes"]
+
+
+@pytest.mark.parametrize("database_id", [None, 0, True, 9])
+def test_database_replacement_before_user_create(catalog, monkeypatch, database_id):
+    query = security._query
+
+    def replaced(*args):
+        rows = query(*args)
+        catalog["database_id"] = database_id
+        return rows
+
+    monkeypatch.setattr(security, "_query", replaced)
+    catalog["opts"]["test"] = False
+    result = user.present("app", "Lab")
+    assert result["result"] is False and not catalog["writes"]
+
+
+@pytest.mark.parametrize("columns", [[], ["name", "name"]])
+def test_unreadable_catalog_is_not_absence(monkeypatch, columns):
+    from unittest.mock import Mock
+
+    connection = Mock()
+    run = Mock(return_value={"result": False})
+    monkeypatch.setattr(security, "__pillar__", {}, raising=False)
+    monkeypatch.setattr(security, "connect", lambda *args: connection)
+    monkeypatch.setattr(security, "_run", run)
+
+    def read(conn, sql, params):
+        if "AS visible" in sql:
+            return {"columns": ["visible"], "rows": [{"visible": 1}]}
+        return {"columns": columns, "rows": []}
+
+    monkeypatch.setattr(security, "execute_query", read)
+    result = security.create_server_role("team", confirm=True)
+    assert result["result"] is False
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("database", [None, "Lab"])
+def test_created_role_must_not_be_fixed_before_granting_membership(catalog, database):
+    db = database or "master"
+    principal(catalog, db=db)
+    catalog["opts"]["test"] = False
+
+    def apply(sql):
+        if "CREATE" in sql:
+            principal(catalog, "team", "R", db)["is_fixed_role"] = True
+        else:
+            catalog["members"].add("app")
+
+    catalog["apply"] = apply
+    result = (dbrole.present("team", db, members=["app"]) if database else
+              role.present("team", members=["app"]))
+    assert result["result"] is False and not result["changes"]
+    assert len(catalog["writes"]) == 1 and not catalog["members"]
+
+
+@pytest.mark.parametrize("operation,args,db,statement", [
+    (security.drop_login, ("app",), "master", "DROP LOGIN [app]"),
+    (security.create_database_user, ("u", "Lab", "app"), "Lab", "CREATE USER [u] FOR LOGIN [app]"),
+    (security.map_database_user, ("u1", "app", "Lab"), "Lab", "ALTER USER [u1] WITH LOGIN = [app]"),
+    (security.drop_database_user, ("u1", "Lab"), "Lab", "DROP USER [u1]"),
+    (security.create_database_role, ("new", "Lab", "u1"), "Lab", "CREATE ROLE [new] AUTHORIZATION [u1]"),
+    (security.drop_database_role, ("team", "Lab"), "Lab", "DROP ROLE [team]"),
+    (security.set_database_role_member, ("team", "u1", "Lab"), "Lab", "ALTER ROLE [team] ADD MEMBER [u1]"),
+    (security.set_server_role_member, ("team", "app"), "master", "ALTER SERVER ROLE [team] ADD MEMBER [app]"),
+])
+def test_direct_ddl_keeps_scope_and_action(catalog, operation, args, db, statement):
+    principal(catalog)
+    principal(catalog, "u1", db="Lab", login_name="old", authentication_type=1)
+    principal(catalog, "team", "R", db)
+    result = operation(*args, confirm=True)
+    assert result["result"] is True
+    assert catalog["writes"] == [(db, statement)]
+
+
+def test_direct_map_cannot_create_missing_user(catalog):
+    principal(catalog)
+    result = security.map_database_user("missing", "app", "Lab", confirm=True)
+    assert result["result"] is False and not catalog["writes"]
+
+
+
+def test_role_cannot_become_fixed_between_member_changes(catalog):
+    row = principal(catalog, "team", "R")
+    principal(catalog, "alice")
+    principal(catalog, "bob")
+
+    def apply(sql):
+        catalog["members"].add("alice" if "[alice]" in sql else "bob")
+        row["is_fixed_role"] = True
+
+    catalog["apply"] = apply
+    catalog["opts"]["test"] = False
+    result = role.present("team", members=["alice", "bob"])
+    assert result["result"] is False and not result["changes"]
+    assert len(catalog["writes"]) == 1

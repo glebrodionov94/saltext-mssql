@@ -1,0 +1,1 @@
+Check online CPU and NUMA inventory before read-only sizing, apply MAXDOP limits per node and reserve worker stacks before estimating maximum SQL Server memory. Distinguish unsupported targets from configured values and flag explicit overrides outside the estimates.

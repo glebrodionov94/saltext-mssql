@@ -1,0 +1,1 @@
+Reject SQL Agent schedule and attachment ownership conflicts, verify disabled job creation and schedule retention on detach, and keep operator, alert and notification changes transactional through readback.

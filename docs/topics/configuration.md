@@ -25,10 +25,54 @@ remote_access:
     - value: 1
 ```
 
-The execution module checks the option's supported minimum and maximum values.
-Advanced options are temporarily enabled when necessary and restored to their
-previous setting. Options that are not dynamic may require a SQL Server service
-restart; the state reports this rather than claiming immediate activation.
+## Before changing an option
+
+Reserve exclusive configuration access for the entire operation. `RECONFIGURE`
+acts on the **whole instance**. No catalog check can prevent another session from
+staging a change between the last check and the command. Do not run these states
+in parallel with another administrator, job or configuration tool.
+
+Read the current values before applying:
+
+```bash
+salt 'sql-lab' win_mssql_configuration.options
+salt 'sql-lab' win_mssql_configuration.option_info name='remote access'
+```
+
+`option_info` returns the requested `option` and `pending_options`, a mapping of
+other names to configured and active value pairs. A difference does not prove a
+change is awaiting activation. The guard conservatively blocks writes even for
+unrelated static differences. It recognizes the dynamic memory defaults of 0
+configured and 16 MB minimum or 2147483647 MB maximum effective. Investigate
+other differences with the responsible administrator, rather than issuing a
+blanket `RECONFIGURE` to clear the check.
+
+The generic state accepts integers or decimal integer strings within the catalog
+bounds, not booleans or floats. `test=True` previews a change without writing;
+an unchanged option returns success with empty changes even if another option
+is pending. Applying the state authorizes the write. Calling `set_option`
+directly requires literal `confirm=True` and has **no preview**.
+
+## Activation and recovery
+
+The module checks the catalog before each `sp_configure` and again before
+`RECONFIGURE`, including temporary changes to `show advanced options`. An
+already enabled flag stays enabled. Managing that flag directly reconciles both
+configured and active values. A static option whose configured and active values
+differ reports a required restart even on a no-op; Salt never restarts SQL Server
+here. Unexpected dynamic discrepancies fail verification, not a restart check.
+
+After a failure, read both the target and the flag again before retrying. Writes
+are not transactional. A temporary flag is restored on a fresh connection only
+when safe. Cleanup permits the exact static target difference verified after a
+successful `RECONFIGURE`; it will not activate another pending option or retry a
+failed target activation. The flag may therefore remain enabled. `cleanup_error`
+reports the separate cleanup failure; `manual_intervention_required` concerns
+unverified flag restoration only. A false value does **not** prove the target
+was rolled back. If only cleanup fails, the state retains independently
+verified target changes while still returning failure.
+
+## Memory ordering
 
 Memory changes should be planned together. When changing both minimum and
 maximum memory, apply the safe order to avoid temporarily configuring a minimum

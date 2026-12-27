@@ -228,3 +228,11 @@ qualified coverage. [Report key backup assessment](rs-backup.md) does not
 export key material. [AG readiness](ag-readiness.md) distinguishes a disabled
 feature from a failed read. [Replication diagnostics](distribution-reporting.md)
 classify missing components during a probe, not arbitrary procedure failures.
+
+### Reconciliation and ownership
+
+[Configuration](configuration.md) checks pending changes before RECONFIGURE.
+[Sizing](sizing.md) is read-only and accounts for asymmetric NUMA and stack
+reserves. [Agent](agent-jobs.md) and [scheduled backups](backup-policy.md)
+check related owners and schedules. [Principal reconciliation](principals.md)
+requires complete identity evidence and exclusive administration.

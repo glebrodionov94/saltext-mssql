@@ -1,5 +1,9 @@
 """Private principal catalog and minimal direct-change planner."""
 
+import datetime
+import re
+from typing import NamedTuple
+
 from saltext.mssql.utils._sql import quote_identifier
 
 
@@ -14,20 +18,40 @@ def ident(name):
     return quote_identifier(name)
 
 
-def inspect_scope(query, database, server):
-    if server:
+def _bit(value):
+    if type(value) not in (int, bool) or value not in (0, 1):
+        raise Refusal("Missing or invalid principal flag")
+    return bool(value)
+
+
+def inspect_scope(query, database, identities):
+    if database is None:
         rows = query("SELECT HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW ANY DEFINITION') AS visible")
     else:
         rows = query("""SELECT HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DEFINITION')
-                        AS visible WHERE DB_ID(?) = DB_ID()""", (database,), database)
-    if len(rows) != 1 or rows[0]["visible"] != 1:
+                        AS visible, DB_NAME() AS database_name, DB_ID() AS database_id
+                        WHERE DB_ID(?) = DB_ID()""", (database,), database)
+    if len(rows) != 1 or not _bit(rows[0]["visible"]):
         raise Refusal("Insufficient metadata visibility: require VIEW [ANY] DEFINITION")
+    if database is not None:
+        db_id = rows[0]["database_id"]
+        if (rows[0]["database_name"] != database or type(db_id) is not int or db_id <= 0
+                or identities.setdefault((database, None), db_id) != db_id):
+            raise Refusal("Missing or mismatched database identity")
 
 
-def lookup(query, name, database=None):
+class _Identity(NamedTuple):
+    principal_id: int
+    kind: str
+    created: str
+    sid: str
+    fixed: bool
+
+
+def lookup(query, name, database, identities):
     ident(name)
     if database is None:
-        sql = """SELECT p.name, p.type, p.principal_id, p.is_fixed_role, p.is_disabled,
+        sql = """SELECT p.name, p.type, p.principal_id, p.sid, p.create_date, p.is_fixed_role, p.is_disabled,
                    p.default_database_name, s.is_policy_checked, s.is_expiration_checked,
                    o.name AS owner
                  FROM sys.server_principals p
@@ -35,18 +59,37 @@ def lookup(query, name, database=None):
                  LEFT JOIN sys.server_principals o ON p.owning_principal_id = o.principal_id
                  WHERE p.name = ?"""
     else:
-        sql = """SELECT p.name, p.type, p.principal_id, p.is_fixed_role, p.default_schema_name,
+        sql = """SELECT p.name, p.type, p.principal_id, p.sid, p.create_date, p.is_fixed_role, p.default_schema_name,
                    p.authentication_type, s.name AS login_name, o.name AS owner
                  FROM sys.database_principals p
                  LEFT JOIN sys.server_principals s ON p.sid = s.sid AND s.type IN ('S','G','U')
                  LEFT JOIN sys.database_principals o ON p.owning_principal_id = o.principal_id
                  WHERE p.name = ?"""
     rows = query(sql, (name,), database or "master")
+    key = (database, name)
     if not rows:
+        if key in identities:
+            raise Refusal("Principal disappeared during reconciliation")
         return None
     if len(rows) != 1 or rows[0]["name"] != name:
         raise Refusal("Ambiguous principal or catalog name spelling differs")
-    return rows[0]
+    row = rows[0]
+    if (type(row["principal_id"]) is not int or row["principal_id"] <= 0
+            or not isinstance(row["sid"], str) or not row["sid"]
+            or not isinstance(row["create_date"], str) or not row["create_date"]):
+        raise Refusal("Missing or invalid principal identity")
+    # execute_query normalizes SQL varbinary and datetime to hex and ISO text.
+    if not re.fullmatch(r"(?:[0-9a-f]{2}){1,85}", row["sid"]):
+        raise Refusal("Invalid principal SID")
+    try:
+        datetime.datetime.fromisoformat(row["create_date"])
+    except ValueError:
+        raise Refusal("Invalid principal creation time") from None
+    fixed = row["type"] == "R" and _bit(row["is_fixed_role"])
+    identity = _Identity(row["principal_id"], row["type"], row["create_date"], row["sid"], fixed)
+    if identities.setdefault(key, identity) != identity:
+        raise Refusal("Principal identity changed during reconciliation")
+    return row
 
 
 def login_plan(name, row, options):
@@ -61,6 +104,10 @@ def login_plan(name, row, options):
     defaults = {"default_database": "master", "check_policy": True, "check_expiration": False}
     columns = {"default_database": "default_database_name", "check_policy": "is_policy_checked",
                "check_expiration": "is_expiration_checked"}
+    if row and actual == "sql" and any(options.get(k) is not None
+                                       for k in ("check_policy", "check_expiration")):
+        _bit(row["is_policy_checked"])
+        _bit(row["is_expiration_checked"])
     values = {}
     changes = {}
     clauses = []
@@ -82,9 +129,6 @@ def login_plan(name, row, options):
         if new != old:
             changes[key] = {"old": old, "new": new}
             clauses.append(f"{key.upper()} = {literal}")
-    if actual == "sql" and any(options.get(k) is not None for k in ("check_policy", "check_expiration")):
-        if values["check_policy"] is None or values["check_expiration"] is None:
-            raise Refusal("Policy and expiration metadata must both be visible")
     if actual == "sql" and values["check_expiration"] and not values["check_policy"]:
         raise Refusal("Disabling policy requires expiration off; manage both explicitly")
     if not row:
@@ -95,16 +139,25 @@ def login_plan(name, row, options):
     return [("updated", changes, f"ALTER LOGIN {ident(name)} WITH " + ", ".join(clauses))]
 
 
-def user_plan(query, name, row, options):
+def user_plan(query, name, row, options, identities, created):
     login = options.get("login_name")
     schema = options.get("default_schema")
     if login is not None:
-        inspect_scope(query, None, True)
-        target = lookup(query, login)
+        inspect_scope(query, None, identities)
+        target = lookup(query, login, None, identities)
         if not target or target["type"] not in ("S", "G", "U"):
             raise Refusal("Missing or incompatible target login")
-        if row and (target["type"] != row["type"] or row["authentication_type"] not in (1, 3)):
-            raise Refusal("Cannot change authentication type or map contained/loginless users")
+        if row:
+            expected = 1 if target["type"] == "S" else 3
+            auth = row["authentication_type"]
+            if target["type"] != row["type"] or type(auth) is not int or auth != expected:
+                raise Refusal("Cannot change authentication type or map contained/loginless users")
+            if (row["login_name"] == login) != (row["sid"] == target["sid"]):
+                raise Refusal("Inconsistent login mapping metadata")
+    elif row and created:
+        auth = row["authentication_type"]
+        if row["type"] != "S" or type(auth) is not int or auth != 0 or row["login_name"] is not None:
+            raise Refusal("Expected a new user WITHOUT LOGIN")
     if not row:
         sql = f"CREATE USER {ident(name)}"
         sql += f" FOR LOGIN {ident(login)}" if login is not None else " WITHOUT LOGIN"
@@ -128,24 +181,34 @@ def user_plan(query, name, row, options):
 
 def direct_members(query, row, database):
     if not row:
-        return set()
+        return {}
     scope = "database" if database else "server"
-    rows = query(f"""SELECT p.name FROM sys.{scope}_role_members rm
+    rows = query(f"""SELECT p.name, rm.member_principal_id FROM sys.{scope}_role_members rm
                      LEFT JOIN sys.{scope}_principals p ON p.principal_id = rm.member_principal_id
                      WHERE rm.role_principal_id = ?""", (row["principal_id"],), database or "master")
-    if any(not item["name"] for item in rows):
-        raise Refusal("Incomplete membership visibility")
-    return {item["name"] for item in rows}
+    members = {}
+    ids = set()
+    for item in rows:
+        name, member_id = item["name"], item["member_principal_id"]
+        ident(name)
+        if (type(member_id) is not int or member_id <= 0 or member_id in ids
+                or member_id == row["principal_id"] or name in members):
+            raise Refusal("Incomplete or ambiguous membership visibility")
+        members[name] = member_id
+        ids.add(member_id)
+    return members
 
 
-def role_plan(query, name, row, database, options, noun):
+def role_plan(query, name, row, database, options, noun, identities):
     owner = options.get("owner")
     members = direct_members(query, row, database)
     todo = []
+    if options.get("membership_only") and owner is not None:
+        raise Refusal("Membership-only operations cannot change ownership")
     if not row and options.get("membership_only"):
         raise Refusal("Role does not exist")
     if owner is not None:
-        target = lookup(query, owner, database)
+        target = lookup(query, owner, database, identities)
         if not target or owner == name or target["type"] not in ("S", "G", "U", "R"):
             raise Refusal("Invalid role owner")
     if not row:
@@ -156,7 +219,7 @@ def role_plan(query, name, row, database, options, noun):
             raise Refusal("Fixed role or owner not visible")
         # ALTER AUTHORIZATION can discard permissions ON (not granted TO) a role.
         scope, class_id = ("database", 4) if database else ("server", 101)
-        if query(f"SELECT 1 FROM sys.{scope}_permissions WHERE class = ? AND major_id = ?",
+        if query(f"SELECT 1 AS permission_on_role FROM sys.{scope}_permissions WHERE class = ? AND major_id = ?",
                  (class_id, row["principal_id"]), database or "master"):
             raise Refusal("Resolve direct permissions ON this role before transferring ownership")
         todo.append(("owner", {"old": row["owner"], "new": owner},
@@ -175,22 +238,28 @@ def role_plan(query, name, row, database, options, noun):
             seen.add(member)
             if member not in members and any(m.casefold() == member.casefold() for m in members):
                 raise Refusal("Member spelling differs from the catalog")
+            target = lookup(query, member, database, identities)
+            if member in members and (not target or target["principal_id"] != members[member]):
+                raise Refusal("Incomplete membership visibility")
             if (member in members) == (action == "ADD"):
                 continue
             if action == "DROP" and options.get("allow_remove") is not True:
                 raise Refusal("Removing membership requires allow_remove=True")
-            target = lookup(query, member, database)
-            if not target or target["type"] not in ("S", "U", "G", "R") or protected(target, database):
+            if not target or target["type"] not in ("S", "U", "G", "R") or protected(member, target, database):
                 raise Refusal("Missing, protected or incompatible member")
             todo.append((f"{action.lower()}:{member}", {"member": member, "present": action == "ADD"},
                          f"ALTER {noun} {ident(name)} {action} MEMBER {ident(member)}"))
     return todo
 
 
-def protected(row, database):
+def protected(name, row, database):
+    if name.lower() == "public":
+        return True
     if database:
-        return row["principal_id"] <= 4 or row["name"].lower() in ("sys", "information_schema")
-    return row["principal_id"] == 1 or row["name"].upper().startswith(
+        return (row is not None and row["principal_id"] <= 4) or name.lower() in (
+            "dbo", "guest", "sys", "information_schema"
+        )
+    return (row is not None and row["principal_id"] == 1) or name.upper().startswith(
         ("##", "NT SERVICE\\", "NT AUTHORITY\\")
     )
 
@@ -206,7 +275,7 @@ _FIELDS = {
 _NOUN = {"login": "LOGIN", "user": "USER", "server_role": "SERVER ROLE", "database_role": "ROLE"}
 
 
-def plan(query, name, kind, database, options):
+def plan(query, name, kind, database, options, identities, *, created=False):
     ident(name)
     if kind not in _FIELDS or not isinstance(options, dict):
         raise Refusal("Unknown principal kind or invalid options")
@@ -221,12 +290,14 @@ def plan(query, name, kind, database, options):
     allowed = {"absent", "allow_drop"} if absent else _FIELDS[kind]
     if options.keys() - allowed:
         raise Refusal("Unknown or conflicting principal options")
-    inspect_scope(query, database, database is None)
-    row = lookup(query, name, database)
+    inspect_scope(query, database, identities)
+    row = lookup(query, name, database, identities)
     is_role = kind.endswith("_role")
     noun = _NOUN[kind]
     if row and row["type"] not in (("R",) if is_role else ("S", "U", "G")):
         raise Refusal("Wrong principal type")
+    if created and is_role and row and row["is_fixed_role"]:
+        raise Refusal("Expected a new user-defined role, not a fixed role")
     if absent:
         if not row:
             return []
@@ -239,17 +310,17 @@ def plan(query, name, kind, database, options):
         if not row or len(options) != 1:
             raise Refusal("Enable or disable an existing login separately")
         enabled = options["enabled"]
-        if enabled != bool(row["is_disabled"]):
+        if enabled != _bit(row["is_disabled"]):
             return []
         action = "ENABLE" if enabled else "DISABLE"
         todo = [("enabled", {"old": not enabled, "new": enabled}, f"ALTER LOGIN {ident(name)} {action}")]
     elif kind == "login":
         todo = login_plan(name, row, options)
     elif kind == "user":
-        todo = user_plan(query, name, row, options)
+        todo = user_plan(query, name, row, options, identities, created)
     else:
-        todo = role_plan(query, name, row, database, options, noun)
-    if todo and ((row and protected(row, database)) or name.lower() == "public"):
+        todo = role_plan(query, name, row, database, options, noun, identities)
+    if todo and protected(name, row, database):
         raise Refusal("Protected principal")
     return todo
 

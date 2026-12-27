@@ -1,0 +1,1 @@
+Prevent principal changes with incomplete metadata or mismatched identities. Recheck role members, user mappings and newly created principals before reporting success or continuing, and enforce catalog guards on direct security operations.
