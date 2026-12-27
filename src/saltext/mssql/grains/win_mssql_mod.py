@@ -1,10 +1,8 @@
 """Local SQL Server inventory grains for Windows Minions."""
 from __future__ import annotations
-import logging
-from saltext.mssql.utils._discovery import discover_instances, installed_odbc_drivers
+from saltext.mssql.utils._discovery import cached_snapshot as _cached_snapshot
 from saltext.mssql.utils._platform import is_windows
 
-log = logging.getLogger(__name__)
 __virtualname__ = "win_mssql"
 
 def __virtual__():
@@ -12,12 +10,6 @@ def __virtual__():
         return False, "win_mssql grains are supported only on Windows"
     return __virtualname__
 
-def win_mssql():
-    """Return lightweight local instance and ODBC driver inventory."""
-    try:
-        instances = discover_instances()
-        drivers = installed_odbc_drivers()
-        return {"win_mssql": {"installed": bool(instances), "instances": instances, "odbc_drivers": drivers}}
-    except Exception as exc:
-        log.warning("Unable to collect win_mssql grains: %s", exc)
-        return {"win_mssql": {"installed": False, "error": str(exc)}}
+def win_mssql(refresh=False):
+    """Return a local-only snapshot cached for 60 seconds per process."""
+    return {"win_mssql": _cached_snapshot(refresh)}

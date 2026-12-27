@@ -5,6 +5,7 @@ import ntpath
 import re
 from typing import Any
 from saltext.mssql.utils._connection import connect
+from saltext.mssql.utils._discovery import s3_capability as _s3_capability
 from saltext.mssql.utils._platform import is_windows
 from saltext.mssql.utils._sql import execute_query, quote_identifier
 
@@ -35,36 +36,19 @@ def _sql_literal(value: str) -> str:
     return "N'" + str(value).replace("'", "''") + "'"
 
 def capabilities(instance_name="MSSQLSERVER"):
-    """Detect native S3 backup support from the local SQL Server build and edition."""
+    """Detect native S3 backup support from live local SQL Server metadata."""
     try:
         info = __salt__["win_mssql.server_info"](instance_name)
-        if not info.get("result"):
-            return {"result": False, "error": info.get("error", "Unable to inspect SQL Server")}
-        server = info.get("server", {})
-        version = str(server.get("product_version") or "")
-        try:
-            major = int(version.split(".", 1)[0])
-        except (TypeError, ValueError):
-            major = 0
-        edition = str(server.get("edition") or "")
-        express = "express" in edition.casefold() or server.get("engine_edition") == 4
-        supported = major >= 16 and not express
-        reason = None
-        if major < 16:
-            reason = "Native S3 backup requires SQL Server 2022 (16.x) or later."
-        elif express:
-            reason = "SQL Server Express editions do not support native S3 backup."
-        return {
-            "result": True,
-            "instance_name": instance_name,
-            "product_version": version,
-            "edition": edition,
-            "s3_backup_supported": supported,
-            "reason": reason,
-        }
-    except Exception as exc:
-        log.warning("Unable to detect native SQL Server S3 capability: %s", exc)
-        return {"result": False, "error": str(exc)}
+        if info.get("result"):
+            server = info["server"]
+            return {"result": True, "instance_name": instance_name,
+                    "product_version": server.get("product_version"), "edition": server.get("edition"),
+                    **_s3_capability(server)}
+    except Exception:
+        pass
+    return {"result": False, "error": "SQL Server metadata unavailable",
+            "s3_status": "unavailable", "s3_backup_supported": False}
+
 
 def _device(destination, instance_name):
     if not isinstance(destination, str) or not destination.strip():
