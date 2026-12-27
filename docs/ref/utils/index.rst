@@ -16,6 +16,7 @@ _________
     _configuration
     _connection
     _database
+    _database_copy
     _database_mail
     _discovery
     _endpoint

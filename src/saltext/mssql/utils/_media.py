@@ -176,3 +176,4 @@ def apply(conn, plan, report):
             position=1,
         ),
     )
+    return current  # verified file identity for optional caller cleanup
