@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 
 from saltext.mssql.utils._platform import require_windows
@@ -262,6 +263,44 @@ _ERRORS = {
 }
 
 
+def _plain(value):
+    return isinstance(value, str) and bool(value) and not re.search(r"[;=\r\n]", value)
+
+
+def _valid_snapshot(kind, data):
+    if (set(data) != {"revision", "admin", "state"} or type(data["admin"]) is not bool
+            or not isinstance(data["revision"], str) or not data["revision"]):
+        return False
+    state = data["state"]
+    if kind == "firewall" and state is None:
+        return True
+    if not isinstance(state, dict):
+        return False
+    if kind == "firewall":
+        fields = {"service", "protocol", "port", "enabled", "profiles", "remote_addresses"}
+        return (
+            set(state) == fields and type(state["enabled"]) is bool
+            and all(_plain(state[k]) for k in ("service", "protocol", "port"))
+            and all(isinstance(state[k], list) and all(_plain(v) for v in state[k])
+                    for k in ("profiles", "remote_addresses"))
+        )
+    if not _plain(state.get("account")):
+        return False
+    if kind == "account":
+        return set(state) == {"account", "service", "certificate"} and _plain(state["service"])
+    return (
+        set(state) == {"account", "strict", "thumbprint", "force_encryption", "key_read"}
+        and type(state["strict"]) is bool and type(state["force_encryption"]) is bool
+        and (state["key_read"] is None or type(state["key_read"]) is bool)
+        and isinstance(state["thumbprint"], str)
+        and re.fullmatch(r"(?:[a-fA-F0-9]{40})?", state["thumbprint"]) is not None
+    )
+
+
+class ProviderError(RuntimeError):
+    """A controlled diagnostic with no native exception text."""
+
+
 def run(kind, request, *, revision=None, password=None):
     """The password never enters command arguments, process environment or error text."""
     require_windows()
@@ -282,14 +321,17 @@ def run(kind, request, *, revision=None, password=None):
         if result.returncode:
             raise RuntimeError
         response = json.loads(result.stdout.decode("utf-8-sig"))
-        if not isinstance(response, dict):
-            raise ValueError
     except Exception:
-        raise RuntimeError(f"Local {kind} provider failed. Inspect Windows configuration") from None
+        response = None
+    if not isinstance(response, dict):
+        raise ProviderError(f"Local {kind} provider failed. Inspect Windows configuration")
     if "error" in response:
-        raise RuntimeError(_ERRORS.get(response["error"], "Windows provider rejected the request"))
-    if writing and response.get("written") is not True:
-        raise RuntimeError("The provider did not confirm the change")
-    if not writing and (not response.get("revision") or "state" not in response):
-        raise RuntimeError("Invalid snapshot from the Windows provider")
+        code = response["error"]
+        reason = _ERRORS.get(code) if isinstance(code, str) else None
+        raise ProviderError(reason or "Windows provider rejected the request")
+    if writing:
+        if response.get("written") is not True:
+            raise ProviderError("The provider did not confirm the change")
+    elif not _valid_snapshot(kind, response):
+        raise ProviderError("Invalid snapshot from the Windows provider")
     return response

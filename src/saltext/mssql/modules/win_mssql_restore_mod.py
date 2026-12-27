@@ -1,4 +1,4 @@
-"""Preflight native SQL Server restore chains on a local Windows instance."""
+"""Inspect backup files and preflight native SQL Server restore chains on a local Windows instance."""
 
 from contextlib import closing as _closing
 
@@ -13,6 +13,34 @@ def __virtual__():
     if not _is_windows():
         return False, "win_mssql_restore requires a Windows Minion"
     return __virtualname__
+
+
+def file_list(source, position=1, instance_name="MSSQLSERVER", timeout=600):
+    """List files in one backup set without restoring or verifying the database.
+
+    Use a drive-qualified disk path and one-based position, or a supported native
+    S3 URL with one set and no credentials. Timeout is 1-86400 seconds per query.
+    Return result, device, position and files with logical and physical names,
+    type, ID, size in bytes and presence. On failure return an error and no files.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt 'sql-lab' win_mssql_restore.file_list source=C:/Lab/base.bak position=2 timeout=60
+    """
+    try:
+        _restore.validate_connection(instance_name, timeout)
+        item = _restore.device(source, position)
+        with _closing(_connect(instance_name, __pillar__, 30, "master")) as conn:
+            conn.timeout = timeout
+            files = _restore.file_inventory(conn, item)
+        return dict(result=True, device="URL" if item["url"] else "DISK",
+                    position=position, files=files)
+    except _restore.Refusal as exc:
+        return dict(result=False, files=[], error=str(exc))
+    except Exception:
+        return dict(result=False, files=[], error="Unable to read backup file metadata")
 
 
 def restore_chain(name, source_database, media, move, stop_at=None, instance_name="MSSQLSERVER",

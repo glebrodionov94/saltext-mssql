@@ -57,10 +57,17 @@ _PROBE = """SELECT CASE
     WHEN COALESCE(HAS_PERMS_BY_NAME(NULL,NULL,'VIEW ANY DEFINITION'),0)=0 THEN 'unavailable'
     {visibility}
     ELSE 'ready' END"""
-_DMV = """WHEN COALESCE(HAS_PERMS_BY_NAME(NULL,NULL,CASE WHEN
-    CONVERT(int,SERVERPROPERTY('ProductMajorVersion')) >= 16
-    THEN 'VIEW SERVER PERFORMANCE STATE' ELSE 'VIEW SERVER STATE' END),0)=0
-    THEN 'unavailable'"""
+# SQL Server 2022 splits state visibility by view, not by beacon name.
+_STATE_RIGHTS = {
+    "ag": "VIEW SERVER PERFORMANCE STATE",
+    "audit": "VIEW SERVER SECURITY STATE",
+    "endpoint": "VIEW SERVER SECURITY STATE",
+    "security": "VIEW SERVER PERFORMANCE STATE",
+}
+_MODERN = """WHEN CONVERT(int,SERVERPROPERTY('ProductMajorVersion')) >= 16
+    AND COALESCE(HAS_PERMS_BY_NAME(NULL,NULL,'{permission}'),0)=0 THEN 'unavailable'"""
+_LEGACY_DMV = """WHEN CONVERT(int,SERVERPROPERTY('ProductMajorVersion')) < 16
+    AND COALESCE(HAS_PERMS_BY_NAME(NULL,NULL,'VIEW SERVER STATE'),0)=0 THEN 'unavailable'"""
 _EDITION = """WHEN CONVERT(int,SERVERPROPERTY('EngineEdition')) NOT IN (2,3)
     OR CONVERT(nvarchar(128),SERVERPROPERTY('Edition')) LIKE '%Web%' THEN 'unsupported'"""
 
@@ -74,21 +81,25 @@ def read(cursor, kind, opts):
           WHEN CONVERT(int,SERVERPROPERTY('ProductMajorVersion')) < 13
           AND SERVERPROPERTY('EngineEdition')=2 THEN 'unsupported'
           WHEN SERVERPROPERTY('IsHadrEnabled')=0 THEN 'unconfigured'"""
-        visibility = _DMV
-    elif kind == "audit":
-        visibility = _DMV
+    if kind in _STATE_RIGHTS:
+        visibility = _MODERN.format(permission=_STATE_RIGHTS[kind])
+        if kind in ("ag", "audit"):
+            visibility += "\n" + _LEGACY_DMV
     elif kind == "replication":
         capability = _EDITION
         visibility = """WHEN COALESCE(HAS_PERMS_BY_NAME(NULL,NULL,'VIEW ANY DATABASE'),0)=0
           THEN 'unavailable'
+          WHEN EXISTS (SELECT 1 FROM sys.databases WHERE name=?
+                       AND (state <> 0 OR state IS NULL OR is_distributor IS NULL))
+          THEN 'unavailable'
           WHEN NOT EXISTS (SELECT 1 FROM sys.databases WHERE name=? AND is_distributor=1)
           THEN 'unconfigured'"""
-        args = (opts["distribution_database"],)
+        args = (opts["distribution_database"],) * 2
         query = query.format(db=args[0])  # Strict simple identifier checked before submission.
     cursor.execute(_PROBE.format(capability=capability, visibility=visibility), *args)
     status = cursor.fetchone()[0]
     if status != "ready":
-        return status
+        return status if status in ("unconfigured", "unsupported") else "unavailable"
     cursor.execute(query, opts["target"])
     row = cursor.fetchone()
     return tuple(row) if row is not None else "unconfigured"
@@ -105,13 +116,17 @@ def _condition(kind, opts, row):
         if row[0] >= opts["threshold"]:
             return "lag"
     elif kind == "ag":
+        if row[0] == 0:  # RESOLVING is itself a confirmed unhealthy role.
+            return "unhealthy"
         if row[1] is None or row[0] not in _ROLES:
             return "unavailable"
-        if row[0] == 0 or row[1] != 2:
+        if row[1] != 2:
             return "unhealthy"
     elif kind == "audit":
         if not row[0]:
             return "disabled"
+        if row[1] is None:  # LEFT JOIN did not supply the runtime status.
+            return "unavailable"
         if row[1] != 1:
             return "failed"
     elif kind == "endpoint" and row[0] != 0:

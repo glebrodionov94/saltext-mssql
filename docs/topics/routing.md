@@ -32,6 +32,11 @@
 
 ```powershell
 salt-call --local win_mssql_routing.info group=SalesAG instance_name=MSSQLSERVER
+```
+
+Следующие примеры сравнения предназначены для подтверждённой `PRIMARY`:
+
+```powershell
 salt-call --local win_mssql_routing.plan group=SalesAG instance_name=MSSQLSERVER 'properties={dtc_support: PER_DB, db_failover: true}'
 salt-call --local win_mssql_routing.plan group=SalesAG instance_name=MSSQLSERVER 'properties={replicas: {SQL01: {read_only_routing_list: [SQL02]}, SQL02: {secondary_role_allow_connections: READ_ONLY, read_only_routing_url: TCP://sql02.example.org:1433}}}'
 ```
@@ -60,17 +65,83 @@ salt-call --local win_mssql_routing.plan group=SalesAG instance_name=MSSQLSERVER
 план возвращает `result: false`, `changes: {}`. После смены роли перечитайте
 каталог: план не резервирует топологию.
 
-## Что ещё нужно проверить на стенде
+## Проверка на WSFC без изменения конфигурации
 
-Тесты на фикстурах не подтверждают работу WSFC. Для [приёмки №7](https://github.com/glebrodionov94/saltext-mssql/issues/7)
-нужны изолированные узлы Windows с кворумом, существующей обычной AG,
-синхронизированной базой, доверенными сертификатами, настроенным слушателем,
-доступными портами SQL и клиентом с `ApplicationIntent=ReadOnly`. Для проверки
-балансировки подготовьте две читаемые вторичные реплики. Сопоставьте `info`
-на каждом узле с `sys.availability_groups`, `sys.availability_replicas` и
-`sys.availability_read_only_routing_lists`. На первичной сравните неизменный
-план и план с отличиями, повторите и проверьте неизменность каталога. Проверьте
-отказ на вторичной и при недостаточных правах. Запишите сборку, редакцию,
-драйвер, роль и результаты без секретов. Реальные транзакции MSDTC и проверка
-реакции на отказ базы требуют отдельных разрешений и стендовых сценариев;
-положительный план их не заменяет. См. [Always On](always-on.md).
+[Протокол №66](https://github.com/glebrodionov94/saltext-mssql/issues/66#issuecomment-8110680193):
+на отдельном SQL Server 2019 Standard без кластера проверены `disabled` и отказ
+планировщика без локальной первичной реплики. Порядок маршрутов, равные
+приоритеты, политики подключений, DTC и `db_failover` проверялись на фикстурах.
+Это не подтверждает прохождение клиентских соединений через слушатель.
+
+### 1. Сверить роли и каталог
+
+Для [приёмки №7](https://github.com/glebrodionov94/saltext-mssql/issues/7)
+используйте выделенный WSFC с кворумом, уже настроенной обычной AG,
+синхронизированной тестовой базой, доверенными сертификатами, слушателем
+и доступными клиентскими портами. Для равного приоритета нужны две читаемые
+вторичные реплики. Не включайте HADR и не меняйте права ради проверки.
+
+На каждом узле выполните `info` из примера выше. Независимо прочитайте
+каталог в `master` того же локального экземпляра. Подставьте имя своей AG:
+
+```sql
+SELECT g.group_id, s.role_desc AS local_role, g.dtc_support, g.db_failover,
+       r.replica_server_name AS list_owner, r.primary_role_allow_connections_desc,
+       r.secondary_role_allow_connections_desc, r.read_only_routing_url,
+       l.routing_priority, t.replica_server_name AS route_target
+FROM sys.availability_groups AS g
+JOIN sys.dm_hadr_availability_replica_states AS s
+  ON s.group_id = g.group_id AND s.is_local = 1
+JOIN sys.availability_replicas AS r ON r.group_id = g.group_id
+LEFT JOIN sys.availability_read_only_routing_lists AS l ON l.replica_id = r.replica_id
+LEFT JOIN sys.availability_replicas AS t
+  ON t.group_id = g.group_id AND t.replica_id = l.read_only_replica_id
+WHERE g.name = N'SalesAG'
+ORDER BY list_owner, l.routing_priority, route_target;
+```
+
+Требуйте один `group_id` на всех узлах, ровно одну `PRIMARY` и ожидаемые
+`SECONDARY`. Для каждого `list_owner` сравните цели по возрастанию приоритета,
+объединяя одинаковые приоритеты в один уровень. Сверьте URL **у цели**, а не
+у владельца списка. Отдельно проверьте состояние базы и подключение реплик
+по [процедуре для стенда](lab-gates.md). При неполной картине остановитесь.
+
+### 2. Проверить сравнение, не применяя план
+
+На первичной с согласованными маршрутами выполните обе команды. Для текущего
+`db_failover` ожидайте `matched` и `changes: {}`, для противоположного —
+`drift` и только `changes.db_failover` с правильными `old` и `new`.
+
+```powershell
+salt-call --local win_mssql_routing.plan group=SalesAG instance_name=MSSQLSERVER 'properties={db_failover: true}'
+salt-call --local win_mssql_routing.plan group=SalesAG instance_name=MSSQLSERVER 'properties={db_failover: false}'
+```
+
+Для проверки списка, режимов подключений и DTC подставьте в примеры выше
+фактические значения стенда. Для списка `[[SQL02, SQL03], SQL01]` перестановка
+SQL02 и SQL03 внутри уровня не должна давать различий, а замена уровня
+на две последовательные цели меняет приоритеты. Повторите планы и запрос:
+при стабильной роли результаты должны повториться, каталог — остаться прежним.
+На вторичной и под заранее подготовленной учётной записью без нужных прав
+ожидайте отказ `plan`, а не `matched`. Пустой `changes` без `result: true`
+не означает совпадения. При отказе проверьте `info`, права и все списки целей.
+
+### 3. Проверить фактический маршрут отдельно от Salt
+
+Из разрешённого тестового клиента откройте несколько **новых** соединений
+без пула через DNS-имя и порт слушателя с `ApplicationIntent=ReadOnly` и
+`Initial Catalog` тестовой базы AG. В каждом соединении выполните:
+
+```sql
+SELECT SERVERPROPERTY('ServerName') AS connected_replica, DB_NAME() AS connected_db;
+```
+
+Сверьте базу и реплику с доступными целями первого подходящего уровня
+**текущего** списка. Если маршрут неожиданный, проверьте DNS, TLS, порты
+слушателя и целевого URL, намерение клиента и доступность базы на цели.
+Одно подключение не доказывает балансировку; непроверенный резервный путь
+отметьте отдельно. Не отключайте реплики для его проверки. После согласованной
+внешней смены роли начните с шага 1. Применение политик, чтение после изменения,
+проверка сходимости, транзакции MSDTC и реакция на отказ базы требуют отдельных
+сценариев и разрешений. См. [решение о продолжении](operations.md#wsfc-go-no-go)
+и [этапы работы с Always On](always-on.md).

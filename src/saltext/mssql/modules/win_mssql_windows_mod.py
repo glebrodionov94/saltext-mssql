@@ -110,19 +110,22 @@ def service_status(instance_name="MSSQLSERVER"):
             ["sc.exe", "query", service], capture_output=True, text=True,
             encoding="mbcs", errors="replace", timeout=15, check=False,
         )
-        output = result.stdout + result.stderr
-        match = re.search(r"STATE\s*:\s*(\d+)", output, re.IGNORECASE)
+        if result.returncode != 0:
+            return {"result": False, "service": service, "error": "sc.exe query failed"}
+        match = re.search(r"STATE\s*:\s*(\d+)", result.stdout, re.IGNORECASE)
         states = {1: "stopped", 2: "start_pending", 3: "stop_pending", 4: "running",
                   5: "continue_pending", 6: "pause_pending", 7: "paused"}
-        if result.returncode != 0 and not match:
-            return {"result": False, "service": service, "error": output.strip()}
         code = int(match.group(1)) if match else None
         return {"result": True, "service": service, "state_code": code, "state": states.get(code, "unknown")}
-    except Exception as exc:
-        return {"result": False, "error": str(exc)}
+    except Exception:
+        return {"result": False, "error": "Unable to query SQL Server service status"}
+
 
 def service_control(instance_name="MSSQLSERVER", action="restart", confirm=False, timeout=60):
-    """Start, stop, or restart the local SQL Server service via Windows SCM."""
+    """Start, stop, or restart the local SQL Server service via Windows SCM.
+
+    On success, output lists the commands issued, never their diagnostic text.
+    """
     if confirm is not True:
         return {"result": False, "error": "Service control requires confirm=True"}
     require_windows()
@@ -138,13 +141,12 @@ def service_control(instance_name="MSSQLSERVER", action="restart", confirm=False
                 ["sc.exe", command, service], capture_output=True, text=True,
                 encoding="mbcs", errors="replace", timeout=max(5, int(timeout)), check=False,
             )
-            output = (result.stdout + result.stderr).strip()
-            outputs.append(output)
+            outputs.append(command)
             if result.returncode != 0:
                 state = service_status(instance_name).get("state")
                 expected = "running" if command == "start" else "stopped"
                 if state != expected:
-                    raise RuntimeError(output or f"sc.exe {command} failed")
+                    raise RuntimeError(f"sc.exe {command} failed")
 
         def wait_for(expected):
             while time.monotonic() < deadline:
@@ -173,5 +175,7 @@ def service_control(instance_name="MSSQLSERVER", action="restart", confirm=False
                 run_sc("stop")
                 wait_for("stopped")
         return {"result": True, "service": service, "action": action, "output": outputs}
-    except Exception as exc:
-        return {"result": False, "error": str(exc)}
+    except TimeoutError:
+        return {"result": False, "error": "SQL Server service control timed out"}
+    except Exception:
+        return {"result": False, "error": f"SQL Server service {action} failed"}

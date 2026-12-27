@@ -30,20 +30,28 @@ def present(name, scope="audit", instance_name="MSSQLSERVER", database=None, tar
 
 
 def managed(name, scope="audit", instance_name="MSSQLSERVER", database=None, target=None,
-            actions=None, enabled=True, allow_change=False):
+            actions=None, enabled=True, allow_change=False,
+            add_groups=None, remove_groups=None, allow_remove=False):
     """
-    Reconcile destination, groups and enabled state.
+    Reconcile destination, groups and enabled state. Instead of actions, use
+    add_groups or remove_groups on an existing disabled specification with
+    enabled=False and its current FILE target. Removing groups requires
+    allow_remove=True. Unlisted groups and the binding are preserved.
     No changes when satisfied; test mode previews without writes.
 
     .. code-block:: yaml
 
-        Trail:
+        LoginEvents:
           win_mssql_audit.managed:
-            - target: C:/Logs
+            - scope: server
+            - target: Trail
+            - enabled: false
+            - add_groups: [LOGOUT_GROUP]
     """
     return _apply(name, __salt__[_FUNCTION], __opts__, name=name, scope=scope,
                   instance_name=instance_name, database=database, ensure="managed", target=target, actions=actions,
-                  enabled=enabled, allow_change=allow_change)
+                  enabled=enabled, allow_change=allow_change, add_groups=add_groups,
+                  remove_groups=remove_groups, allow_remove=allow_remove)
 
 
 def absent(name, scope="audit", instance_name="MSSQLSERVER", database=None, allow_drop=False):

@@ -95,11 +95,11 @@ SQL Server 2012+, доступ к master и VIEW ANY DEFINITION для пров�
 
 | Маяк | Сигнал и дополнительные требования |
 |---|---|
-| ag | Только локальная реплика; `unhealthy` при resolving или synchronization_health не HEALTHY. Отдельно `role_changed` с previous_role и role (primary, secondary, resolving). Требуются DMV и поддержка AG редакцией. |
+| ag | Только локальная реплика; `unhealthy` при resolving (даже без данных о синхронизации) или известном synchronization_health не HEALTHY. Отдельно `role_changed` с previous_role и role (primary, secondary, resolving). Требуются DMV и поддержка AG редакцией. |
 | replication | Целый ID агента локального Distributor; `lag`, если current_delivery_latency последней записи ≥ threshold мс. Это задержка доставки от Distributor, не размер очереди. Без истории или при возрасте свыше max_age (1–86400 с) состояние неизвестно. Нужны VIEW ANY DATABASE и SELECT на dbo.MSdistribution_agents и dbo.MSdistribution_history в указанной базе распространения. |
-| endpoint | `not_started`, если состояние конечной точки не STARTED. |
-| security | `drift`, если действующее значение sys.configurations отличается от expected (по умолчанию false). Разрешены xp_cmdshell, clr enabled, Ad Hoc Distributed Queries, Ole Automation Procedures, cross db ownership chaining. |
-| audit | Серверный аудит отключён (`disabled`) либо включён, но нет статуса STARTED (`failed`). Требуется доступ к sys.dm_server_audit_status (VIEW SERVER STATE, с 2022 также VIEW SERVER SECURITY STATE для чтения защищённых данных). |
+| endpoint | `not_started`, если состояние конечной точки не STARTED. С SQL Server 2022 нужен VIEW SERVER SECURITY STATE. |
+| security | `drift`, если действующее значение sys.configurations отличается от expected (по умолчанию false). С SQL Server 2022 нужен VIEW SERVER PERFORMANCE STATE. Разрешены xp_cmdshell, clr enabled, Ad Hoc Distributed Queries, Ole Automation Procedures, cross db ownership chaining. |
+| audit | Серверный аудит отключён (`disabled`) либо включён и получен статус, отличный от STARTED (`failed`). Если аудит включён, но строка sys.dm_server_audit_status недоступна, результат — `unavailable`. Нужен VIEW SERVER STATE, с SQL Server 2022 — VIEW SERVER SECURITY STATE. |
 
 `resource` содержит безопасную метку `tag`, `metric` — тип проверки, `condition` —
 причину инцидента. Числа `value`, `unit`, `threshold` передаются только при `lag`.
@@ -108,3 +108,17 @@ SQL Server 2012+, доступ к master и VIEW ANY DEFINITION для пров�
 чтения, недостаток прав либо неполные данные. Эти статусы не означают норму.
 Проверяйте видимость объектов под учётной записью Minion: адресные DENY могут
 скрыть объект даже при наличии общих прав. Смена роли не отменяет инцидент.
+
+Одинаковые статусы не повторяются. Если после `incident` пропали права, маяк
+один раз сообщает `unavailable`. Повтор той же проблемы после возврата доступа
+не создаёт второй `incident`. Новая причина (например, `disabled` → `failed`)
+даёт новый инцидент. Только подтверждённая норма завершает сбой и даёт одно
+`recovery`. При `emit_recovery: false` сбой тоже завершается, но без события.
+
+Для `replication` видимая база не в состоянии ONLINE или неизвестный признак
+`is_distributor` дают `unavailable`. Если строка базы не видна, результат может
+быть `unconfigured`: даже VIEW ANY DATABASE не гарантирует видимость OFFLINE.
+Маяк проверяет задержку, а не установку компонентов и не исход задания.
+Для различения `missing_components`, `unconfigured`, неполной видимости и
+ошибок агентов используйте `win_mssql_replication.report` и проверяйте
+`status`, `issues` и `agents[].outcome`.

@@ -15,7 +15,17 @@ from pathlib import Path
 from zipfile import ZipFile
 
 CI_KEYS = ("CI", "GITHUB_ACTIONS", "GITHUB_EVENT_NAME", "GITHUB_RUN_ID", "RUNNER_NAME")
-LANES = ("windows", "sql", "limited", "service-down", "driver-missing", "timeout", "database")
+LANES = (
+    "windows",
+    "sql",
+    "limited",
+    "limited-sql",
+    "service-down",
+    "driver-missing",
+    "timeout",
+    "statement-timeout",
+    "database",
+)
 YEARS = {"14": 2017, "15": 2019, "16": 2022, "17": 2025}
 
 
@@ -38,6 +48,7 @@ def write_target(args):
 
 def guard(args, computer):
     require(args.local_reviewed and not any(k in os.environ for k in CI_KEYS))
+    require(args.lane in LANES)
     require(args.host and args.host.casefold() == computer.casefold())
     require(re.fullmatch(r"[A-Za-z0-9_$#]{1,16}", args.instance))
     require(re.fullmatch(r"1[4-7](?:\.[0-9]{1,5}){3}", args.build))
@@ -220,6 +231,41 @@ def environment(args, api, report):
     return driver
 
 
+def verify_session(args, connection):
+    connection.timeout = 15
+    with closing(connection.cursor()) as cursor:
+        host, inst, build, spid = cursor.execute(
+            """SELECT CAST(SERVERPROPERTY('MachineName') AS nvarchar(128)),
+                      CAST(SERVERPROPERTY('InstanceName') AS nvarchar(128)),
+                      CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128)), @@SPID"""
+        ).fetchone()
+    verify_server(args, dict(machine_name=host, instance_name=inst, product_version=build))
+    require(type(spid) is int and spid > 0)
+    return spid
+
+
+def statement_timeout(args, api, report):
+    from saltext.mssql.utils._odbc import ODBCError
+
+    report["stage"] = "statement-identity"
+    with closing(api.connect(args.instance, api.__pillar__)) as connection:
+        spid = verify_session(args, connection)
+        report["stage"] = "statement-timeout"
+        connection.timeout = 1  # Cursors inherit this at creation.
+        with closing(connection.cursor()) as cursor:
+            try:
+                cursor.execute("WAITFOR DELAY '00:00:03'")
+            except ODBCError as exc:
+                state, _ = exc.args
+                require(state in ("HYT00", "S1T00"))
+                report["sqlstate"] = state
+            else:
+                raise Refused
+        report["stage"] = "statement-recovery"
+        require(verify_session(args, connection) == spid)
+    report["recovery"] = "verified"
+
+
 def native(args, report):
     require(sys.platform == "win32" and not any(k in os.environ for k in CI_KEYS))
     import win32api
@@ -243,7 +289,7 @@ def native(args, report):
         report["stage"] = "negative-ping"
         negative(args.lane, api.ping(instance, timeout=2))
         return True
-    if args.lane == "sql":
+    if args.lane in ("sql", "limited-sql"):
         if not sys.stdin.isatty():
             raise Unavailable
         cfg.update(
@@ -259,23 +305,18 @@ def native(args, report):
     probe = api.prerequisites(instance)
     require(probe["result"] is True)
     sql = probe["sql"]
-    if args.lane == "sql":
-        require(sql["authentication"] == "SQL" and sql["original_login"] == cfg["username"])
+    if args.lane in ("sql", "limited-sql"):
+        require(sql["authentication"] == "SQL")
+        require(sql["original_login"] == sql["login_name"] == cfg["username"])
     else:
         require(sql["authentication"] in ("NTLM", "KERBEROS", "NEGOTIATE"))
-    if args.lane == "limited":
+    if args.lane in ("limited", "limited-sql"):
         require(sql["sysadmin"] == sql["alter_settings"] == sql["create_database"] == 0)
         require(probe["requirements"]["configuration"]["status"] == "missing")
     report["stage"] = "catalog"
     with closing(api.connect(instance, api.__pillar__)) as connection:
-        connection.timeout = 15
+        verify_session(args, connection)
         with closing(connection.cursor()) as cursor:
-            host, inst, build = cursor.execute(
-                """SELECT CAST(SERVERPROPERTY('MachineName') AS nvarchar(128)),
-                          CAST(SERVERPROPERTY('InstanceName') AS nvarchar(128)),
-                          CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128))"""
-            ).fetchone()
-            verify_server(args, dict(machine_name=host, instance_name=inst, product_version=build))
             rows = cursor.execute("SELECT name FROM sys.databases ORDER BY name")
             names = [row[0] for row in rows]
         listing = api.database_list(instance, detailed=True)
@@ -284,6 +325,8 @@ def native(args, report):
         if args.lane == "database":
             require(sql["create_database"] == sql["view_any_database"] == 1)
             lifecycle(Database(args, api, connection), report)
+    if args.lane == "statement-timeout":
+        statement_timeout(args, api, report)
     return True
 
 

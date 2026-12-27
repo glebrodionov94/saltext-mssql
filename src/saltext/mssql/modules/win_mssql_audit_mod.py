@@ -37,24 +37,30 @@ def inventory(instance_name="MSSQLSERVER"):
 
 def manage(name, scope="audit", instance_name="MSSQLSERVER", database=None, target=None,
            actions=None, enabled=True, ensure="managed", allow_drop=False, allow_change=False,
-           test=False, confirm=False):
+           test=False, confirm=False, add_groups=None, remove_groups=None,
+           allow_remove=False):
     """
     Plan or apply one FILE audit or group specification and return verified changes.
     Set test=True for preview. confirm=True executes immediately. Removal requires
     allow_drop; disruptive configuration changes require allow_change.
+    Instead of actions, use add_groups or remove_groups on an existing disabled
+    specification with enabled=False and its exact FILE audit target. Removal
+    of groups requires allow_remove=True. Unlisted groups are preserved.
 
     CLI Example:
 
     .. code-block:: bash
 
         salt-call --local win_mssql_audit.manage name=Trail target=C:/Logs test=True
+        salt-call --local win_mssql_audit.manage name=LoginEvents scope=server target=Trail enabled=False add_groups='[LOGOUT_GROUP]' test=True
     """
     try:
         if type(test) is not bool or not (test or confirm is True):
             raise _audit.Refusal("Use test=True or confirm=True")
         with closing(connect(instance_name, __pillar__, 15, "master")) as conn:
             return _audit.reconcile(conn, name, scope, database, target, actions, enabled,
-                                    ensure, allow_drop, allow_change, test)
+                                    ensure, allow_drop, allow_change, test,
+                                    add_groups, remove_groups, allow_remove)
     except _audit.Refusal as exc:
         return dict(result=False, error=str(exc))
     except Exception:

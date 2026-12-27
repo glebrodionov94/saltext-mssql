@@ -5,7 +5,8 @@ from contextlib import closing
 
 from saltext.mssql.utils import _reporting as _rs
 from saltext.mssql.utils import _reporting_provider as _provider
-from saltext.mssql.utils._connection import connect
+from saltext.mssql.utils._connection import InvalidProfile, connect
+from saltext.mssql.utils._odbc import ODBCError
 from saltext.mssql.utils._platform import is_windows
 
 __virtualname__ = "win_mssql_reporting"
@@ -19,12 +20,16 @@ def __virtual__():
 
 def _guard(test, confirm):
     if type(test) is not bool or not (test or confirm is True):
-        raise ValueError("Use test=True or confirm=True")
+        raise _rs.Refusal("Use test=True or confirm=True")
 
 
 def _fail(exc, completed=None):
+    if isinstance(exc, (_provider.ProviderError, _rs.Refusal, InvalidProfile, ODBCError)):
+        message = str(exc)
+    else:
+        message = "Report server operation failed. Inspect the host before retrying"
     return {"result": False, "changes": {"completed": completed} if completed else {},
-            "error": str(exc)}
+            "error": message}
 
 
 def _noop():
@@ -76,19 +81,19 @@ def install(
         if current["installed"]:
             return _noop()
         if not current["admin"]:
-            raise PermissionError("Administrator rights are required for installation")
+            raise _rs.Refusal("Administrator rights are required for installation")
         options = _rs.media(name, media_path, sha256, edition, accept_license)
         changes = {"installed": {"old": False, "new": True}, "edition": edition}
         if test:
             if _provider.run(name, "media", **options).get("validated") is not True:
-                raise RuntimeError("Installer verification failed")
+                raise _provider.ProviderError("Installer verification failed")
             return _change(True, changes, f"Would install {name} without an automatic reboot")
         code = _provider.run(name, "install", **options)["exit_code"]
         if code not in (0, 3010):
-            raise RuntimeError(f"Report server setup exited with code {code}. Inspect setup logs")
+            raise _provider.ProviderError(f"Report server setup exited with code {code}. Inspect setup logs")
         completed.append("setup")
         if not _provider.run(name, "inventory")["installed"]:
-            raise RuntimeError("Setup finished but the service and registration were not verified")
+            raise _provider.ProviderError("Setup finished but the service and registration were not verified")
         result = _change(False, changes, f"Verified installation of {name}")
         if code == 3010:
             result.update(restart_required=True, comment="Setup requires a Windows reboot")
@@ -122,18 +127,18 @@ def manage(
         if not steps:
             return _noop()
         if not before["admin"]:
-            raise PermissionError("Configuration requires local administrator rights")
+            raise _rs.Refusal("Configuration requires local administrator rights")
         changes = {"operations": [{"method": m, "application": a, "value": v} for m, a, v in steps]}
         if not test:
             for index, operation in enumerate(changes["operations"]):
                 response = _provider.run(name, "change", revision=before["revision"],
                                          check_ssl=use_ssl is True, **operation)
                 if response.get("written") is not True:
-                    raise RuntimeError("Report server did not acknowledge the change")
+                    raise _provider.ProviderError("Report server did not acknowledge the change")
                 completed.append(operation)
                 before = _provider.run(name, "read", check_ssl=use_ssl is True)
                 if _rs.plan(before["state"], *args) != steps[index + 1:]:
-                    raise RuntimeError("Unexpected report server configuration. Inspect URL reservations")
+                    raise _provider.ProviderError("Unexpected report server configuration. Inspect URL reservations")
         result = _change(test, changes, "Would configure report server" if test else "Verified WMI settings")
         result["restart_required"] = True
         result["comment"] += ". Schedule a controlled report service restart"
@@ -159,9 +164,9 @@ def create_catalog(
         _guard(test, confirm)
         name = _rs.product(name)
         if not isinstance(database, str) or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,99}", database):
-            raise ValueError("Use a simple new catalog name")
+            raise _rs.Refusal("Use a simple new catalog name")
         if not isinstance(instance_name, str) or not re.fullmatch(r"[\w$-]{1,16}", instance_name):
-            raise ValueError("Specify a local SQL instance name")
+            raise _rs.Refusal("Specify a local SQL instance name")
         before = _provider.run(name, "read")
         state = before["state"]
         with closing(connect(instance_name, __pillar__, 30, "master")) as conn:
@@ -170,30 +175,30 @@ def create_catalog(
                 if (state["database"] == database and _rs.bound_to(state, server)
                         and all(existing)):
                     return _noop()
-                raise ValueError("Refusing to replace an existing report server catalog connection")
+                raise _rs.Refusal("Refusing to replace an existing report server catalog connection")
             if any(existing):
-                raise ValueError("Refusing to adopt or overwrite existing catalog or TempDB databases")
+                raise _rs.Refusal("Refusing to adopt or overwrite existing catalog or TempDB databases")
             if not before["admin"] or not state["identity"]:
-                raise PermissionError("Requires local administrator rights and a report service identity")
+                raise _rs.Refusal("Requires local administrator rights and a report service identity")
             request = dict(revision=before["revision"], database=database)
             generated = _provider.run(name, "scripts", **request)
             scripts = [(key, _rs.batches(generated[key])) for key in ("creation", "rights")]
             if not all(batches for _, batches in scripts):
-                raise ValueError("Expected both database creation and permissions scripts")
+                raise _rs.Refusal("Expected both database creation and permissions scripts")
             changes = {"catalog": database, "server": server, "identity": state["identity"]}
             if test:
                 return _change(True, changes, "Would create and bind a new local report server catalog")
             if _rs.catalog_target(conn, instance_name, database) != (server, existing):
-                raise RuntimeError("Catalog metadata changed during planning")
+                raise _provider.ProviderError("Catalog metadata changed during planning")
             _rs.execute_batches(conn, scripts, completed)
             if _rs.catalog_target(conn, instance_name, database) != (server, (True, True)):
-                raise RuntimeError("Catalog and temporary database creation did not converge")
+                raise _provider.ProviderError("Catalog and temporary database creation did not converge")
             if not _provider.run(name, "bind", server=server, **request).get("written"):
-                raise RuntimeError("Catalog binding was not acknowledged")
+                raise _provider.ProviderError("Catalog binding was not acknowledged")
             completed["binding"] = True
             after = _provider.run(name, "read")["state"]
             if after["database"] != database or not _rs.bound_to(after, server):
-                raise RuntimeError("Catalog binding verification failed")
+                raise _provider.ProviderError("Catalog binding verification failed")
             result = _change(False, changes, "Verified catalog binding. Restart and check initialization")
             result["restart_required"] = True
             return result

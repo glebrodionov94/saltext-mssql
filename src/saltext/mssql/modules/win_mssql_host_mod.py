@@ -14,13 +14,19 @@ def __virtual__():
     return __virtualname__
 
 
+def _message(exc):
+    if isinstance(exc, (_provider.ProviderError, _settings.Refusal)):
+        return str(exc)
+    return "Local Windows provider failed. Check the configuration and access rights"
+
+
 def _error(exc):
-    return {"result": False, "changes": {}, "error": str(exc)}
+    return {"result": False, "changes": {}, "error": _message(exc)}
 
 
 def _guard(test, confirm):
     if type(test) is not bool or not (test or confirm is True):
-        raise ValueError("Use test=True or confirm=True")
+        raise _settings.Refusal("Use test=True or confirm=True")
 
 
 def _credential(profile, account):
@@ -33,7 +39,7 @@ def _credential(profile, account):
             password = __salt__["sdb.get"](password)
         return _connection.resolved_credential(password)
     except Exception:
-        raise ValueError("Check the service account and its protected Pillar or SDB profile") from None
+        raise _settings.Refusal("Check the service account and its protected Pillar or SDB profile") from None
 
 
 def _manage(kind, request, test, *, profile=None, force=False):
@@ -42,14 +48,16 @@ def _manage(kind, request, test, *, profile=None, force=False):
     if not changes:
         return {"result": True, "changes": {}, "comment": "Local configuration already matches"}
     if before["admin"] is not True:
-        raise PermissionError("Local administrator rights required")
+        raise _settings.Refusal("Local administrator rights required")
     password = _credential(profile, request["account"]) if profile else None
     if not test:
         try:
             _provider.run(kind, request, revision=before["revision"], password=password)
         except Exception as exc:
             target = "TLS settings and private key ACL" if kind == "tls" else f"{kind} settings"
-            return _error(RuntimeError(f"{exc}. Inspect the local {target} before retrying"))
+            return _error(_provider.ProviderError(
+                f"{_message(exc)}. Check whether the local {target} changed before retrying"
+            ))
         finally:
             password = None
         try:
@@ -58,7 +66,7 @@ def _manage(kind, request, test, *, profile=None, force=False):
                 raise RuntimeError("Configuration did not converge")
         except Exception as exc:
             return {"result": False, "changes": {"write_completed": True},
-                    "error": f"Inspect the local {kind} settings. Verification failed. {exc}"}
+                    "error": f"Inspect the local {kind} settings. Verification failed. {_message(exc)}"}
     message = "Would change local configuration" if test else "Verified local configuration"
     if kind == "account" and not test:
         message = "WMI accepted the change and the configured identity was verified"
@@ -187,7 +195,7 @@ def manage_firewall(
         elif ensure == "absent" and allow_drop is True:
             request = {"rule": _settings.rule_id(name), "present": False}
         else:
-            raise ValueError("Use present or absent with allow_drop=True")
+            raise _settings.Refusal("Use present or absent with allow_drop=True")
         return _manage("firewall", request, test)
     except Exception as exc:
         return _error(exc)
