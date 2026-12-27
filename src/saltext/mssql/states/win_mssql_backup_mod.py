@@ -9,35 +9,43 @@ def __virtual__():
     return __virtualname__
 
 def credential_present(name, profile, instance_name="MSSQLSERVER"):
-    """Ensure the named SQL Server S3 credential exists.
+    """Preview or create only the exact profile URI. Never rotate existing secrets.
 
-    The secret is sourced from protected Pillar by the execution module. SQL
-    Server does not expose credential secrets for comparison; use rotate=True
-    only when intentionally replacing an existing secret.
+    .. code-block:: yaml
+
+        s3://store.invalid/lab:
+          win_mssql_backup.credential_present:
+            - profile: lab
     """
-    ret = {"name": name, "result": True, "changes": {}, "comment": ""}
+    ret = {"name": name, "result": False, "changes": {}, "comment": ""}
     try:
-        current = __salt__["win_mssql_backup.credential_info"](name, instance_name)
-        if not current.get("result"):
-            ret.update(result=False, comment=current.get("error", "Unable to inspect credential"))
-            return ret
-        if current.get("exists"):
-            ret["comment"] = "SQL Server credential already exists; secret value is not readable for drift detection"
-            return ret
-        if __opts__.get("test"):
-            ret.update(result=None, changes={"created": name}, comment=f"Credential {name!r} would be created")
-            return ret
-        result = __salt__["win_mssql_backup.create_s3_credential"](
-            profile, instance_name=instance_name, confirm=True
-        )
-        if not result.get("result"):
-            ret.update(result=False, comment=result.get("error", "Credential creation failed"))
-            return ret
-        ret.update(changes={"created": name}, comment=f"Created credential {name!r}")
-        return ret
-    except Exception as exc:
-        ret.update(result=False, comment=str(exc))
-        return ret
+        inspect = __salt__["win_mssql_backup.s3_credential_plan"]
+        plan = inspect(profile, name, instance_name)
+        if not plan.get("result") or plan.get("credential_name") != name:
+            ret["comment"] = "Check S3 profile, exact URI, native connector support and SQL identity"
+        elif plan.get("exists") is True:
+            ret.update(result=True, comment="Credential already exists; secret left unchanged")
+        elif plan.get("exists") is not False:
+            ret["comment"] = "Unknown credential status"
+        elif __opts__.get("test"):
+            ret.update(result=None, changes={"created": name}, comment="Credential would be created")
+        else:
+            result = __salt__["win_mssql_backup.create_s3_credential"](
+                profile, instance_name=instance_name, confirm=True, expected_name=name
+            )
+            if (result.get("result") is not True or result.get("credential_name") != name
+                    or type(result.get("changed")) is not bool):
+                raise ValueError("Credential creation failed")
+            after = inspect(profile, name, instance_name)
+            if not after.get("result") or after.get("credential_name") != name or after.get("exists") is not True:
+                raise ValueError("Credential not verified")
+            ret.update(result=True, comment="Verified SQL credential metadata")
+            if result["changed"]:
+                ret["changes"] = {"created": name}
+    except Exception:
+        ret["comment"] = "Credential creation failed or unverified; inspect SQL metadata"
+    return ret
+
 
 def credential_absent(name, instance_name="MSSQLSERVER", allow_drop=False):
     """Ensure a SQL Server credential is absent; deletion requires allow_drop=True."""
