@@ -5,6 +5,7 @@ import unicodedata
 from dataclasses import dataclass
 from dataclasses import field
 
+from saltext.mssql.utils import _database_mail_access as access
 from saltext.mssql.utils._sql import execute_query
 
 _LEVELS = {"normal": "1", "extended": "2", "verbose": "3"}
@@ -100,7 +101,20 @@ def _lookup(rows, name, kind, previous_id):
     return matches[0] if matches else None
 
 
-def snapshot(conn, name, profile_name, previous=None):
+def validate_auth(ensure, username, password, update_password, use_default_credentials):
+    if type(update_password) is not bool:
+        raise MailError("update_password must be a boolean")
+    if username is None and password is None and not update_password:
+        return
+    if ensure != "present" or use_default_credentials is True:
+        raise MailError("SMTP authentication requires present and no default credentials")
+    text(username, "SMTP username")
+    if (not isinstance(password, str) or not password.strip() or "\x00" in password
+            or len(password.encode("utf-16-le")) > 256):
+        raise MailError("Invalid SMTP password")
+
+
+def snapshot(conn, name, profile_name, previous=None, username=None, access_requested=False):
     previous = previous or {}
     accounts = _rows(conn, "EXEC dbo.sysmail_help_account_sp", "account_id", "name", "username")
     profiles = _rows(conn, "EXEC dbo.sysmail_help_profile_sp", "profile_id", "name")
@@ -123,10 +137,14 @@ def snapshot(conn, name, profile_name, previous=None):
     if len(associations) != len(links):
         raise MailError("Duplicate Database Mail association")
     members = [row for row in links if row["profile_id"] == profile_id]
-    principals = _rows(conn, "EXEC dbo.sysmail_help_principalprofile_sp", "profile_id") if profile else []
+    principals = []
+    if profile or access_requested:
+        required = ("principal_id", "principal_name", "is_default") if access_requested else ()
+        principals = _rows(conn, "EXEC dbo.sysmail_help_principalprofile_sp", "profile_id", *required)
     for row in principals:
         _check_reference(row, "profile", profile_id, profile_name)
     return {
+        "grants": access.grants(principals, profiles, _bit, MailError) if access_requested else None,
         "associations": associations,
         "account_id": account_id,
         "profile_id": profile_id,
@@ -140,6 +158,7 @@ def snapshot(conn, name, profile_name, previous=None):
             "enable_ssl": _bit(account["enable_ssl"]),
             "use_default_credentials": _bit(account["use_default_credentials"]),
         },
+        "user_matches": username is not None and bool(account) and account["username"] == username,
         "external_credentials": account is not None and account["username"] not in (None, ""),
         "profile": {"description": profile["description"] or ""} if profile else None,
         "linked": any(row["account_id"] == account_id for row in members),
@@ -162,6 +181,14 @@ def verified(before, after, changes):
         expected = changes[key]["new"] if key in changes else before[key]
         if expected != after[key]:
             return False
+    if after["external_credentials"] and not after["user_matches"]:
+        return False
+    if before["grants"] is not None:
+        expected = before["grants"].copy()
+        if "default_profile" in changes:
+            expected[after["profile_id"], 0] = changes["default_profile"]["new"]
+        if expected != after["grants"]:
+            return False
     expected_links = before["associations"].copy()
     if "linked" in changes:
         if changes["linked"]["new"]:
@@ -183,12 +210,22 @@ class Plan:
 
 
 def plan(current, name, profile_name, ensure, email_address, mail_server_name, display_name,
-         reply_to_address, description, tcp_port, use_default_credentials, enable_ssl, logging_level):
+         reply_to_address, description, tcp_port, use_default_credentials, enable_ssl, logging_level,
+         authenticated=False, update_password=False, public_profile=None, default_profile=None):
     result = Plan()
     account, profile = current["account"], current["profile"]
+    grant = access.reconcile(current, public_profile, default_profile, MailError)
     link = {"account_name": name, "profile_name": profile_name}
-    if current["external_credentials"]:
-        raise MailError("Existing SMTP username/password accounts are outside the managed scope")
+    if authenticated:
+        if current["other_accounts"] or current["other_profiles"] or (current["granted"] and not public_profile):
+            raise MailError("SMTP authentication requires a dedicated pair")
+        if account or profile:
+            if not current["linked"] or not current["user_matches"] or account["use_default_credentials"]:
+                raise MailError("Refusing to adopt a different SMTP identity or unlinked objects")
+        else:
+            result.changes["external_credentials"] = {"old": False, "new": True}
+    elif current["external_credentials"]:
+        raise MailError("Stored SMTP credentials require explicit authentication; removal is refused")
     if ensure == "absent":
         if current["other_profiles"] or current["other_accounts"] or current["granted"]:
             raise MailError("Refusing to delete shared mail objects or a profile with principals")
@@ -223,6 +260,17 @@ def plan(current, name, profile_name, ensure, email_address, mail_server_name, d
     if reply_to_address is not None:
         optional["replyto_address"] = _address(reply_to_address)
     wanted.update({key: value for key, value in optional.items() if value is not None})
+    if authenticated:
+        if not wanted["enable_ssl"]:
+            raise MailError("Authenticated SMTP requires enable_ssl=True")
+        if account and account["mailserver_name"] != mail_server_name:
+            raise MailError("Refusing to redirect stored SMTP credentials")
+        if account and wanted != account and not update_password:
+            raise MailError("Authenticated account changes require explicit update_password=True")
+        if account and update_password:
+            result.changes["password_updated"] = True
+            if wanted == account:
+                result.calls.append(("update_account", dict(account_name=name, **wanted)))
     result.add("account", account, wanted, "update_account" if account else "add_account",
                account_name=name, **wanted)
     desired_profile = {"description": description if description is not None
@@ -233,10 +281,16 @@ def plan(current, name, profile_name, ensure, email_address, mail_server_name, d
                sequence_number=current["next_sequence"], **link)
     if result.calls and current["other_profiles"]:
         raise MailError("Refusing to change a pair whose account is used by another profile")
-    if result.calls and current["granted"]:
+    if result.calls and current["granted"] and not public_profile:
         raise MailError("Refusing to change mail settings for a profile with principals")
     if "profile" in result.changes and current["other_accounts"]:
         raise MailError("Refusing to change the description of a profile with other accounts")
+    if grant is not None:
+        procedure = "update_principalprofile" if current["granted"] else "add_principalprofile"
+        if not current["granted"]:
+            result.changes["granted"] = {"old": False, "new": True}
+        result.add("default_profile", False if current["granted"] else None, grant, procedure,
+                   profile_name=profile_name, principal_name="public", is_default=grant)
     if logging_level is not None:
         level = str(logging_level).lower()
         if level not in _LEVELS:

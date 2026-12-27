@@ -5,6 +5,7 @@ from contextlib import closing
 
 from saltext.mssql.utils import _instance_registry as _registry
 from saltext.mssql.utils import _startup
+from saltext.mssql.utils import _startup_parameters as _params
 from saltext.mssql.utils._connection import connect
 from saltext.mssql.utils._discovery import discover_instances
 from saltext.mssql.utils._platform import is_windows
@@ -19,7 +20,7 @@ def __virtual__():
     return __virtualname__
 
 
-def _instance(name):
+def _instance(name, startup=False):
     matches = [item for item in discover_instances() if item["name"].casefold() == name.casefold()]
     if len(matches) != 1:
         raise ValueError("Specify a discovered local SQL instance")
@@ -28,15 +29,21 @@ def _instance(name):
             conn,
             """SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS int) AS major,
                       CAST(SERVERPROPERTY('EngineEdition') AS int) AS engine,
-                      CAST(SERVERPROPERTY('IsClustered') AS int) AS clustered,
+                      CAST(SERVERPROPERTY('IsClustered') AS int) AS [clustered],
                       ISNULL(CAST(SERVERPROPERTY('InstanceName') AS nvarchar(128)),
                              N'MSSQLSERVER') AS instance_name""",
         )["rows"]
+        if startup:
+            active = execute_query(conn, _params.ACTIVE)["rows"]
+            if len(active) != 1:
+                raise ValueError("Cannot verify active SQL startup files")
     if len(rows) != 1 or rows[0]["instance_name"].casefold() != name.casefold():
         raise ValueError("ODBC and local service instance names differ")
     caps = rows[0]
     if (caps["major"] or 0) < 11 or caps["engine"] not in (2, 3, 4) or caps["clustered"] != 0:
         raise ValueError("Requires a standalone SQL Server 2012 or later instance")
+    if startup:
+        return matches[0], active[0]
     return matches[0]
 
 
@@ -202,3 +209,66 @@ def manage_trace_flags(
         return _finish(changes, test, restart=True)
     except Exception as exc:
         return _failure(exc)
+
+
+def _startup_snapshot(instance_name):
+    instance, active = _instance(instance_name, startup=True)
+    service = _params.service(instance, active)
+    raw = _startup.parameters(service)
+    return instance, service, raw, _params.inspect(raw, active)
+
+
+def startup_parameters(instance_name="MSSQLSERVER"):
+    """
+    Return configured trace_flags (-T), internal_trace_flags (-t), master_data,
+    master_log and error_log. Require unambiguous WMI layout and active local
+    files on a running standalone instance. Opaque arguments are not returned.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_instance.startup_parameters instance_name=ERP
+    """
+    try:
+        return dict(result=True, **_startup_snapshot(instance_name)[3])
+    except Exception:
+        return _failure("Cannot verify local SQL service, startup layout or active files")
+
+
+def manage_startup_parameters(
+    instance_name="MSSQLSERVER", trace_flags=None, internal_trace_flags=None,
+    allow_remove=False, confirm=False, test=False,
+):
+    """
+    Reconcile only explicit exact lists of positive integers (-T and -t).
+    Omission preserves a family. Removal, including an explicit empty list,
+    requires allow_remove=True. Verify flag support with Microsoft before use.
+    No arbitrary switches, file changes or restart. Require the active local
+    files and service identity. Use test=True to preview or confirm=True to
+    write. Return result, changes and a restart notice only for differences.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_instance.manage_startup_parameters instance_name=ERP trace_flags='[3226]' test=True
+    """
+    try:
+        _guard(confirm, test)
+    except ValueError as exc:
+        return _failure(exc)
+    try:
+        before = _startup_snapshot(instance_name)
+        _, service, raw, current = before
+        new, changes = _params.plan(raw, current, trace_flags, internal_trace_flags, allow_remove)
+        if changes and not test:
+            if _startup_snapshot(instance_name) != before:
+                return _failure("SQL service or startup parameters changed during preflight")
+            if _startup.parameters(service, raw, new) != new:
+                return _failure("WMI readback mismatch; inspect startup parameters before restarting")
+        return _finish(changes, test, restart=True)
+    except _params.Refusal as exc:
+        return _failure(exc)
+    except Exception:
+        return _failure("Check SQL service identity, active files and WMI settings before retrying or restarting")

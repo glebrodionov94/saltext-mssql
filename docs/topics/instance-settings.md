@@ -167,3 +167,7 @@ mail account/profile pair. Mail tests require the prerequisites above.
 - [SQL Server service startup options](https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/database-engine-service-startup-options)
 - [Database Mail accounts](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sysmail-add-account-sp-transact-sql)
 - [Database Mail profile associations](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sysmail-add-profileaccount-sp-transact-sql)
+
+## Startup parameters
+
+`win_mssql_instance.startup_parameters` reads configured master data, log and error log paths and both trace flag families. The state of the same name and `win_mssql_instance.manage_startup_parameters` manage explicit exact `trace_flags` and `internal_trace_flags` lists only. Omitted families and other switches are preserved. Removing flags requires `allow_remove=True`. Do not combine with another trace flag state. Use only vendor-approved flags. No relocation or automatic restart. Readback verifies configured values, not active flags.

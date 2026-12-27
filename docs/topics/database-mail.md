@@ -23,12 +23,47 @@ no-op. In test mode a planned change returns `result: null` without a write.
 Direct execution requires `confirm=True` to apply. Run with exclusive access
 and review `logging_level` separately: it affects the entire instance.
 
-The module refuses to change a pair if another profile uses the account or
-principals have access to the profile. Accounts with stored SMTP usernames
-are outside management. Appending to a private profile preserves the other
+By default the module refuses to change a pair if another profile uses the
+account, the profile has grants or the account stores an SMTP username.
+Appending to a private profile without stored credentials preserves the other
 accounts and their sequence numbers; the module will not change a shared
 profile description. It verifies the planned values, preserved settings,
 existing IDs and associations before committing.
+
+## SMTP authentication
+
+`managed` and `manage` accept `username` and `password` together (nonempty
+strings, up to 128 UTF-16 code units each). Supply them through protected
+inputs, never command arguments. Keep `use_default_credentials` false and
+`enable_ssl` true. New accounts default to SSL; existing settings are
+preserved if omitted. Verify the SMTP host and port independently.
+
+The SQL driver binds both inputs; the module omits them from plans,
+returns and errors. Protect rendered state data, job caches, logs and
+traces separately. No secret store lookup or test message is performed.
+Use a new pair or an exclusive linked pair with the exact SMTP user and
+host. The module refuses identity changes and unlinked survivors.
+
+With `update_password=False` (default), creation writes the password once.
+Changing only the supplied password does nothing on repeat. For rotation
+or an authenticated account setting change, preview and apply once with
+`update_password=True`, then reset it. Every such apply writes even if
+metadata matches. Verification covers the account settings and identity,
+not the stored password, TLS negotiation or delivery.
+
+## Public access
+
+Omit `public_profile` to leave grants unmanaged. `public_profile=True`
+allows all eligible Database Mail users to send through the profile.
+It requires an exclusive pair without private grants. A new public grant
+is non-default unless `default_profile=True` is also specified. Omission
+preserves an existing default. Promotion never displaces another public
+default. Explicit false values assert absence of the grant or default;
+they never revoke access or demote a default. Specify `public_profile`
+when setting `default_profile`.
+
+Neither granted profiles nor accounts with stored SMTP users can be
+removed by this module. Review and retire them separately.
 
 ## Removal
 
@@ -46,3 +81,7 @@ profile and account by their verified IDs in one transaction.
 A provider failure returns `result: false` without raw diagnostics. Empty
 changes on failure do not prove rollback: inspect both objects and their
 membership before retrying, especially after a lost connection at commit.
+
+## Inventory
+
+`win_mssql_database_mail.list` requires sysadmin and reports accounts, profiles, links, direct grants, Database Mail XPs and Broker status. Reads are not atomic. Stored SMTP usernames are represented by presence only. No messages or passwords are returned.

@@ -47,10 +47,12 @@ def info(name, profile_name, instance_name="MSSQLSERVER"):
         return {"result": False, "error": _error(exc)}
 
 
-def _execute(conn, plan):
+def _execute(conn, plan, username, password):
     # Procedure and argument names come only from the fixed plan builder.
     with closing(conn.cursor()) as cursor:
         for procedure, params in plan.calls:
+            if username is not None and procedure in ("add_account", "update_account"):
+                params = dict(params, username=username, password=password)
             arguments = ", ".join(f"@{key} = ?" for key in params)
             cursor.execute(
                 f"DECLARE @rc int; EXEC @rc = dbo.sysmail_{procedure}_sp {arguments}; "
@@ -66,6 +68,8 @@ def manage(
     email_address=None, mail_server_name=None, display_name=None, reply_to_address=None,
     description=None, tcp_port=None, use_default_credentials=None, enable_ssl=None,
     logging_level=None, allow_drop=False, confirm=False, test=False,
+    username=None, password=None, update_password=False,
+    public_profile=None, default_profile=None,
 ):
     """
     Reconcile an account, its profile and membership in one msdb transaction.
@@ -74,6 +78,11 @@ def manage(
     requires confirm=True. Removal also requires allow_drop=True and a
     private, dedicated pair. Failures return result=False and empty changes;
     check the target after a provider failure before retrying.
+
+    Supply username and password together only via protected inputs, never
+    on the command line. SSL is required. Set update_password=True for a
+    deliberate write on every apply; passwords cannot be verified. Opt in
+    with public_profile=True before requesting default_profile=True.
 
     CLI Example:
 
@@ -90,6 +99,9 @@ def manage(
             raise _mail.MailError("ensure must be present or absent")
         if ensure == "absent" and allow_drop is not True:
             raise _mail.MailError("Removing an account and profile requires allow_drop=True")
+        _mail.validate_auth(ensure, username, password, update_password, use_default_credentials)
+        _mail.access.validate(ensure, public_profile, default_profile, _mail.MailError)
+        access = public_profile is True
         args = (name, profile_name, ensure, email_address, mail_server_name, display_name,
                 reply_to_address, description, tcp_port, use_default_credentials, enable_ssl,
                 logging_level)
@@ -103,23 +115,118 @@ def manage(
                 if not test:
                     with closing(conn.cursor()) as cursor:
                         cursor.execute("SET XACT_ABORT ON; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
-                before = _mail.snapshot(conn, name, profile_name)
-                plan = _mail.plan(before, *args)
+                before = _mail.snapshot(conn, name, profile_name, username=username, access_requested=access)
+                plan = _mail.plan(before, *args, authenticated=username is not None,
+                                  update_password=update_password, public_profile=public_profile,
+                                  default_profile=default_profile)
                 if not plan.calls:
                     if not test:
                         conn.rollback()
                     return {"result": True, "changes": {}, "comment": "Database Mail already matches"}
                 if test:
                     return {"result": None, "changes": plan.changes, "comment": "Would update Database Mail"}
-                _execute(conn, plan)
-                after = _mail.snapshot(conn, name, profile_name, previous=before)
+                _execute(conn, plan, username, password)
+                after = _mail.snapshot(conn, name, profile_name, previous=before,
+                                       username=username, access_requested=access)
                 if not _mail.verified(before, after, plan.changes):
                     raise _mail.MailError("Database Mail verification failed")
                 conn.commit()
-                return {"result": True, "changes": plan.changes, "comment": "Verified Database Mail"}
+                return {"result": True, "changes": plan.changes, "comment": "Verified Database Mail settings"}
             except Exception:
                 if not test:
                     conn.rollback()
                 raise
     except Exception as exc:
         return {"result": False, "changes": {}, "error": _error(exc)}
+
+
+def _inventory_account(row):
+    if type(row["port"]) is not int or not 1 <= row["port"] <= 65535:
+        raise ValueError("Invalid SMTP port")
+    if not row["name"] or not row["servername"] or not row["email_address"]:
+        raise ValueError("Incomplete account")
+    return {
+        "account_id": _mail._id(row, "account"),
+        "name": row["name"],
+        "email_address": row["email_address"],
+        "display_name": row["display_name"],
+        "replyto_address": row["replyto_address"],
+        "description": row["description"] or "",
+        "mailserver_name": row["servername"],
+        "port": row["port"],
+        "enable_ssl": _mail._bit(row["enable_ssl"]),
+        "use_default_credentials": _mail._bit(row["use_default_credentials"]),
+        "username_present": row["username"] not in (None, ""),
+    }
+
+
+def _inventory(conn):
+    status = _mail.capabilities(conn)
+    accounts = [_inventory_account(row) for row in _mail._rows(
+        conn, "EXEC dbo.sysmail_help_account_sp", "account_id", "name", "email_address",
+        "display_name", "replyto_address", "description", "servername", "port", "enable_ssl",
+        "use_default_credentials", "username",
+    )]
+    account_ids = {row["account_id"] for row in accounts}
+    if len(account_ids) != len(accounts):
+        raise ValueError("Duplicate account")
+    profiles = {}
+    for row in _mail._rows(conn, "EXEC dbo.sysmail_help_profile_sp", "profile_id", "name",
+                           "description"):
+        pid = _mail._id(row, "profile")
+        if pid in profiles or not row["name"]:
+            raise ValueError("Duplicate or incomplete profile")
+        profiles[pid] = dict(profile_id=pid, name=row["name"], description=row["description"] or "",
+                             granted=False, public=False, public_default=False)
+    links = {}
+    for row in _mail._rows(conn, "EXEC dbo.sysmail_help_profileaccount_sp", "profile_id",
+                           "account_id", "sequence_number"):
+        pid = _mail._id(row, "profile")
+        aid = _mail._id(row, "account")
+        sequence = row["sequence_number"]
+        if pid not in profiles or aid not in account_ids or (pid, aid) in links:
+            raise ValueError("Inconsistent mail link")
+        if type(sequence) is not int:
+            raise ValueError("Missing sequence number")
+        links[pid, aid] = dict(profile_id=pid, account_id=aid, sequence_number=sequence)
+    grants = {}
+    for row in _mail._rows(conn, "EXEC dbo.sysmail_help_principalprofile_sp", "profile_id",
+                           "principal_id", "is_default"):
+        pid = _mail._id(row, "profile")
+        principal = row["principal_id"]
+        if type(principal) is not int or principal < 0 or (pid, principal) in grants:
+            raise ValueError("Invalid profile grant")
+        default = _mail._bit(row["is_default"])
+        profiles[pid]["granted"] = True
+        if principal == 0:  # Database Mail's public principal.
+            profiles[pid].update(public=True, public_default=default)
+        grants[pid, principal] = dict(profile_id=pid, principal_id=principal, is_default=default)
+    return dict(result=True, **status, accounts=accounts, profiles=[*profiles.values()],
+                links=[*links.values()], grants=[*grants.values()])
+
+
+def list(instance_name="MSSQLSERVER"):
+    """Return Database Mail configuration without sending or reading mail.
+
+    Success returns ``result=True``, effective Database Mail XPs (``enabled``),
+    msdb Service Broker (``broker``), ``accounts``, ``profiles``, delivery
+    ``links`` (with sequence_number) and direct ``grants`` keyed by numeric IDs.
+    Accounts expose only ``username_present`` for SMTP logins. Profiles report
+    ``granted``, ``public`` and ``public_default``; effective access is not inferred.
+
+    Requires sysadmin and SQL Server 2012 or later with Database Mail support.
+    Reads are not atomic. Insufficient visibility, inconsistent references or
+    provider failures return ``result=False`` and ``error`` without partial data.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_database_mail.list instance_name=MSSQLSERVER
+    """
+    try:
+        with closing(connect(instance_name, __pillar__, 10, "msdb")) as conn:
+            return _inventory(conn)
+    except Exception:
+        return {"result": False, "error": "Cannot read Database Mail inventory. "
+                "Check sysadmin access and msdb metadata."}

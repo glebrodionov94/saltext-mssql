@@ -1,5 +1,26 @@
 # `win_mssql_script`: проверка и изменение одной записи
 
+## Trusted SQL files
+
+Unlike the restricted marker API below, a trusted file has **all privileges of the connection**. Only use reviewed files from controlled directories or a trusted fileserver. No templating, SQLCMD variable expansion or external commands. Pin the SHA-256 of the bytes with `source_hash` when possible. Preview parses batches, not SQL syntax or permissions. A file can change databases using `USE`.
+
+```powershell
+salt-call --local win_mssql_script.execute_file source='C:\Scripts\SQL\bootstrap.sql' database=master test=True
+```
+
+```yaml
+install-admin-procedures:
+  win_mssql_script.applied:
+    - source: salt://mssql/files/sql/bootstrap.sql
+    - database: master
+    - run_on_change: true
+    - timeout: 300
+```
+
+Direct calls with `confirm=True` execute each time. The state records success locally in the minion cache by instance, database and state name. A changed file runs again only with `run_on_change: true`. Cache loss can replay SQL; a restored database can still have an old marker. Protect the cache. Use independently idempotent scripts. A failure can leave completed batches committed. Inspect the database before clearing an uncertain marker; never blindly retry. `GO` separates batches on one session, preserving temporary tables and Agent tokens. The ODBC budget is not a hard process deadline.
+
+## Restricted markers
+
 Это ограниченная замена `Invoke-SqlScript`, `SqlScript` и `SqlScriptQuery`,
 а не интерпретатор произвольных сценариев. Работает на Windows Minion с
 локальным SQL Server 2017–2025 (версии 14–17, `EngineEdition` 2, 3 или 4,

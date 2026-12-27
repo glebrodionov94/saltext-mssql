@@ -1,6 +1,6 @@
 """Bounded local SQL Server count probes and verified marker changes."""
 
-from saltext.mssql.utils import _script
+from saltext.mssql.utils import _script, _script_file
 from saltext.mssql.utils._platform import is_windows as _is_windows
 
 __virtualname__ = "win_mssql_script"
@@ -61,3 +61,31 @@ def apply(database, test_sql, set_sql, test_parameters=None, set_parameters=None
     """
     return _script.run(__salt__, "apply", instance_name, database, timeout, statement_timeout,
                        test_sql, test_parameters, set_sql, set_parameters, test, confirm)
+
+
+def execute_file(source, database="master", instance_name="MSSQLSERVER", saltenv="base",
+                 encoding="auto", timeout=300, source_hash=None, confirm=False, test=False):
+    """Preview or execute a trusted SQL file under the configured local login.
+
+    Use a fixed-drive absolute .sql path or salt:// URL in the given saltenv.
+    Protect the source and cache directories. Optionally pin the raw bytes with
+    source_hash (plain SHA-256 hex). Auto detects UTF-8 and BOM-marked UTF-16;
+    specify utf-16-le or utf-16-be for unmarked UTF-16. Limit: 8 MiB, 10,000
+    batches including GO repeats (1 to 100). GO accepts trailing -- comments.
+    No sqlcmd commands or variable expansion; Agent tokens remain literal.
+
+    test=True reads and parses only, without validating SQL against a server.
+    Otherwise confirm=True executes arbitrary SQL immediately on one autocommit
+    session. No automatic rollback or retry. Timeout is a shared ODBC budget
+    in seconds (1 to 86400), not a hard process deadline. Returns a dictionary
+    with result, sha256, batches and comment; batches counts planned executions,
+    not committed writes. No SQL text, provider errors or row data are returned.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_script.execute_file source=salt://db/setup.sql database=Reports test=True
+    """
+    return _script_file.run(__salt__, __pillar__, source, database, instance_name, saltenv,
+                            encoding, timeout, source_hash, confirm, test)

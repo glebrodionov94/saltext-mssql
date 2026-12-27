@@ -60,3 +60,4 @@ _____________
     win_mssql_rs_ops_mod
     win_mssql_network_mod
     win_mssql_rs_identity_mod
+    win_mssql_instance_mod
