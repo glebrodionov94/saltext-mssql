@@ -15,10 +15,8 @@ _____________
     win_mssql_ag_replica_mod
     win_mssql_agent_alert_mod
     win_mssql_agent_failsafe_mod
-    win_mssql_agent_job_mod
     win_mssql_agent_notification_mod
     win_mssql_agent_operator_mod
-    win_mssql_agent_schedule_mod
     win_mssql_alias_mod
     win_mssql_always_on_mod
     win_mssql_audit_mod

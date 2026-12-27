@@ -500,36 +500,6 @@ def ag_status(instance_name="MSSQLSERVER"):
     except Exception as exc:
         return _error(exc)
 
-def agent_jobs(instance_name="MSSQLSERVER"):
-    """
-    Read SQL Agent jobs and most recent outcome from msdb.
-
-    Return jobs with a stable job_id and the original last_run_message.
-    Treat this history text as sensitive; the Agent beacon omits it.
-
-    CLI Example:
-
-    .. code-block:: bash
-
-        salt-call --local win_mssql.agent_jobs
-    """
-    sql = """
-        SELECT CONVERT(char(36), j.job_id) AS job_id,
-               j.name, j.enabled, j.date_created, j.date_modified,
-               h.run_status AS last_run_status, h.run_date AS last_run_date,
-               h.run_time AS last_run_time, h.message AS last_run_message
-        FROM msdb.dbo.sysjobs AS j
-        OUTER APPLY (
-            SELECT TOP (1) run_status, run_date, run_time, message
-            FROM msdb.dbo.sysjobhistory
-            WHERE job_id = j.job_id AND step_id = 0 ORDER BY instance_id DESC
-        ) AS h ORDER BY j.name
-    """
-    try:
-        rows = _query(sql, instance_name=instance_name, database="msdb")["rows"]
-        return {"result": True, "instance_name": instance_name, "jobs": rows}
-    except Exception as exc:
-        return _error(exc)
 
 def _sql_connect(instance, timeout, database):
     return connect(instance, __pillar__, timeout, database)

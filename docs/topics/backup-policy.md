@@ -28,7 +28,7 @@ Preview with `salt-call --local state.apply backup test=True`. Apply without
 `test=True` and repeat to check convergence. The job defaults to disabled;
 review its owner and step before enabling. The schedule defaults to enabled.
 Use the same `instance_name` on both states. Each state verifies changes in
-its own transaction. Calendar inputs follow [Agent schedules](agent-jobs.md).
+its own transaction. Only the dedicated backup calendar is managed here.
 Use a separate policy per schedule and backup type.
 
 - `full` and `log` accept `copy_only: true`; `differential` does not. Log

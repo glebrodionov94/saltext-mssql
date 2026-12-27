@@ -10,7 +10,6 @@ ______________
     :toctree:
 
     win_mssql_ag_mod
-    win_mssql_agent_mod
     win_mssql_audit_mod
     win_mssql_backup_mod
     win_mssql_blocking_mod

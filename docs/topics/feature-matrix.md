@@ -24,7 +24,6 @@ declaring each row complete. See the [pinned coverage ledger](../coverage/README
 | SqlAgentFailsafe | `win_mssql_agent_failsafe.managed` | [Initial implementation](agent.md) |
 | SqlAgentOperator | `win_mssql_agent_operator.present/absent` | Initial implementation |
 | [SQL Agent email subscriptions](agent.md) | `win_mssql_agent_notification.email_present/email_absent` | Initial implementation (extension) |
-| SQL Agent Jobs / Steps / Schedules | `win_mssql_agent_job.*`, `win_mssql_agent_schedule.*` | [Initial implementation](agent-jobs.md) (local jobs, T-SQL, bounded history, once, daily, weekly, monthly and sub-day schedules) |
 | SqlAlias | `win_mssql_alias.present/absent` | [Initial implementation](instance-settings.md) |
 | SqlConfiguration | `win_mssql_configuration.managed` | [Numeric options](configuration.md); temporary advanced flag cleanup and verification. The state reports restart needs instead of accepting `RestartService` or `RestartTimeout`. Serialize changes: RECONFIGURE is instance-wide. On failure check the target before retrying; manual_intervention_required refers to flag restoration only. |
 | Local SQL facts | `win_mssql_facts` | [Scope and guards](facts.md) |
@@ -96,8 +95,6 @@ not count as implementation.
 | `win_mssql_connection` | Local connectivity transitions |
 | `win_mssql_backup` | [Per-database backup transitions](#backup-freshness-beacon) |
 | `win_mssql_s3` | S3 backup recency from SQL Server `msdb` history only; no S3 API calls |
-| `win_mssql_agent` | SQL Agent job failure transitions |
-
 | `win_mssql_instance`, `win_mssql_database`, `win_mssql_storage`, `win_mssql_performance`, `win_mssql_blocking`, `win_mssql_transaction_log` | [Local operational checks](monitoring.md) |
 | `win_mssql_ag`, `win_mssql_replication`, `win_mssql_endpoint`, `win_mssql_security`, `win_mssql_audit` | [Local health checks](monitoring.md); permission, incident and recovery fixtures; configured AG and replication not yet qualified |
 
@@ -235,7 +232,7 @@ classify missing components during a probe, not arbitrary procedure failures.
 
 [Configuration](configuration.md) checks pending changes before RECONFIGURE.
 [Sizing](sizing.md) is read-only and accounts for asymmetric NUMA and stack
-reserves. [Agent](agent-jobs.md) and [scheduled backups](backup-policy.md)
+reserves. [Scheduled backups](backup-policy.md)
 check related owners and schedules. [Principal reconciliation](principals.md)
 requires complete identity evidence and exclusive administration.
 

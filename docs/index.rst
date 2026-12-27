@@ -70,7 +70,6 @@ is not proof that a particular deployment has passed a live test.
    :caption: Automation and recovery
 
    topics/agent
-   topics/agent-jobs
    topics/backup-policy
    topics/restore
    topics/always-on

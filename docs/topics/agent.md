@@ -133,8 +133,7 @@ $env:SALTEXT_MSSQL_AGENT_TEST_INSTANCE = 'DSCSQLTEST'
 python -m pytest -q tests/integration/states/test_win_mssql_agent.py
 ```
 
-The same command exercises a separate disabled [job and schedule](agent-jobs.md)
-lifecycle. The instance-wide fail-safe test additionally requires
+The instance-wide fail-safe test additionally requires
 `$env:SALTEXT_MSSQL_TEST_FAILSAFE = '1'`. It skips instances that already
 have a fail-safe operator. Use an isolated test instance only.
 
@@ -146,7 +145,3 @@ have a fail-safe operator. Use an isolated test instance only.
 ## Inventory
 
 `win_mssql_agent.operator_list` and `win_mssql_agent.alert_list` read operators and alerts respectively in name and ID order. They require SELECT on the corresponding msdb tables, not a running Agent. An empty list is different from a failed read. No message bodies or commands are returned.
-
-## Operational checks
-
-`win_mssql_agent.schedule_list` includes detached schedules. Pass `include_jobs=True` to load attachments in bulk. Inspect `win_mssql_agent.job_status` before using `start_job` or `stop_job`. Preview with `test=True`; `confirm=True` submits a real request and does not guarantee completion. Pass the returned `run_id` to `win_mssql_agent.wait_job`. The token is a history boundary, not a unique caller ID. Serialize submissions, including scheduled starts. When the Agent startup timestamp is unavailable, job control requires access to the local Agent process creation time via psutil.
