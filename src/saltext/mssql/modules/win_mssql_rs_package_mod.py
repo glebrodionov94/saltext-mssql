@@ -13,6 +13,42 @@ def __virtual__():
     return __virtualname__
 
 
+def edition_name(name, edition_id):
+    """
+    Look up a report edition without inspecting the local installation.
+
+    Use SSRS or PBIRS and an integer (Int32 or UInt32). Return the product,
+    unsigned edition_id, edition, edition_name and known flag. Unmapped IDs
+    yield Unknown for both labels and known=False. Invalid input or a known
+    ID for the other product returns result=False. No licensing rights are
+    established by this lookup.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_rs_package.edition_name name=SSRS edition_id=2176971986
+    """
+    if type(edition_id) is not int or not -(1 << 31) <= edition_id <= 0xFFFFFFFF:
+        return {"result": False, "error": "edition_id must be a signed or unsigned 32-bit integer"}
+    # Only the offline converter accepts signed representations; WMI stays UInt32.
+    if edition_id < 0:
+        edition_id += 1 << 32
+    try:
+        name = _local.product(name)
+        edition, label = _package.edition_labels(name, edition_id)
+    except ValueError:
+        return {"result": False, "error": "Unsupported SSRS/PBIRS product or edition pairing"}
+    return {
+        "result": True,
+        "name": name,
+        "edition_id": edition_id,
+        "edition": edition,
+        "edition_name": label,
+        "known": edition != "Unknown",
+    }
+
+
 def inventory(name="SSRS", media_path=None):
     """
     Return local standalone SSRS or PBIRS installation and edition evidence.

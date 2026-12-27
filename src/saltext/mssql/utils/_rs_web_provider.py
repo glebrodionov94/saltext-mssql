@@ -54,6 +54,11 @@ def read(name, properties, script):
     return json.loads(proc.stdout.decode("utf-8-sig"))
 
 
+def namespace_version(name):
+    """Project only the namespace selected by the native instance guard."""
+    return read(name, [], "ConvertTo-Json -InputObject $versions[0].Name -Compress")
+
+
 def failure(exc):
     error = "Local report server read failed; check native WMI v14+, access and provider data"
     return {"result": False, "changes": {}, "error": str(exc) if isinstance(exc, Refusal) else error}

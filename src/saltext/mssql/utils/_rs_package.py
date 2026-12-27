@@ -13,9 +13,9 @@ _MEDIA = {
 
 # SqlServerDsc ConvertTo-SqlDscEditionName at e7eef6a22ee8ed56ef55cb9d316322c1e84d8c21.
 _EDITIONS = {
-    2176971986: ("SSRS", "Developer"),
-    2017617798: ("PBIRS", "Developer"),
-    1369084056: ("PBIRS", "Evaluation"),
+    2176971986: ("SSRS", "Developer", "SQL Server Developer"),
+    2017617798: ("PBIRS", "Developer", "Power BI Report Server - Developer"),
+    1369084056: ("PBIRS", "Evaluation", "Power BI Report Server - Evaluation"),
 }
 _CIM = r"""
 $ErrorActionPreference = 'Stop'
@@ -29,6 +29,14 @@ if ($rows.Count -ne 1 -or $rows[0].InstanceID -ne $request.name -or
     $rows[0].IsSharePointIntegrated -ne $false -or $null -eq $rows[0].EditionID) { exit 1 }
 [Console]::Write([uint32]$rows[0].EditionID)
 """
+
+
+def edition_labels(name, code):
+    """Return short and display names; reject evidence for another product."""
+    owner, edition, label = _EDITIONS.get(code, (name, "Unknown", "Unknown"))
+    if owner != name:
+        raise ValueError
+    return edition, label
 
 
 def edition(name, version):
@@ -47,10 +55,7 @@ def edition(name, version):
     code = json.loads(result.stdout)
     if type(code) is not int or not 0 <= code <= 0xFFFFFFFF:
         raise ValueError
-    owner, label = _EDITIONS.get(code, (name, "Unknown"))
-    if owner != name:
-        raise ValueError
-    return {"edition_id": code, "edition": label}
+    return {"edition_id": code, "edition": edition_labels(name, code)[0]}
 
 
 def _version(info, key):

@@ -115,6 +115,23 @@ state, live behavior or semantic equivalence. The second command needs pytest;
 `--noconftest` bypasses unrelated Salt integration fixtures for this file only.
 No runtime Salt module imports these tools.
 
+Run the following separately in the Windows test environment with the project
+source and test dependencies on the import path. It runs the unit, offline
+qualification, native harness **guard tests** and package check suites, not
+`qualify.py` or a live SQL connection. Use a single local pytest process without
+selection filters or rerun plugins.
+
+```powershell
+python tools/coverage/witnesses.py
+```
+
+This also runs the static check and compares each distinct ledger test reference
+with collected pytest node IDs. Missing or ambiguous references, skips,
+deselection, failures and expected-failure outcomes do not count as passing
+witnesses. All collected parameter cases for a reference must pass. Shared
+witnesses count once, not once per mapped function. This checks execution of
+the cited tests, not the breadth of their assertions or native SQL parity.
+
 Optional independent check, with GitHub access and a binary-safe pipe (Bash):
 
 ```bash

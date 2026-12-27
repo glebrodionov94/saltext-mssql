@@ -11,9 +11,17 @@ v14+ под `root\Microsoft\SQLServer\ReportServer\RS_SSRS` или `RS_PBIRS`.
 
 ```powershell
 salt-call --local win_mssql_rs_web.info name=SSRS
+salt-call --local win_mssql_rs_web.portal_application_name name=SSRS
+salt-call --local win_mssql_rs_web.plan_binding_removal name=SSRS application=ReportServerWebService ip_address=192.0.2.1 port=443 certificate_hash=abababababababababababababababababababab allow_remove=True
 salt-call --local win_mssql_rs_web.plan_binding name=SSRS application=ReportServerWebService ip_address=192.0.2.1 port=443 certificate_hash=abababababababababababababababababababab
 salt-call --local win_mssql_rs_web.plan_url_removal name=SSRS application=ReportServerWebApp url=http://localhost:8080 allow_remove=True
 ```
+
+`portal_application_name` определяет имя приложения по версии локального
+пространства WMI (`provider_version`). Для поддерживаемых версий v14+ это
+`application: ReportServerWebApp`, а не имя виртуального каталога `Reports`.
+Старый `ReportManager` не поддерживается. Команда не читает сертификаты и не
+подтверждает наличие URL или доступность портала.
 
 Замените примеры на данные `info`. В результате — признак инициализации,
 `SecureConnectionLevel`, каталоги `ReportServerWebService` и `ReportServerWebApp`,
@@ -24,15 +32,27 @@ IP без зоны, отпечатки SHA-1 (40 шестнадцатеричн�
 неполная строка или чужое приложение прерывает весь запрос: `result: false`
 не означает отсутствие привязок. Чтение нескольких списков не атомарно.
 
-Обе команды `plan_*` возвращают `result: null` и `changes` для предлагаемого
+Команды `plan_*` возвращают `result: null` и `changes` для предлагаемого
 изменения, `true` без изменений при совпадении и `false` при отказе. Режима
 применения нет. Для добавления нужен уникальный статический адрес и отпечаток,
-единственный HTTPS-префикс приложения на порту с этим IP. Конфликтующие,
-общие и wildcard-привязки не заменяются. Для удаления укажите ровно один
+единственный HTTPS-префикс приложения на порту с этим IP. Для планов привязок
+не используйте IPv4-mapped IPv6: укажите IPv4 напрямую. Конфликтующие,
+общие и wildcard-привязки не заменяются. Для `plan_url_removal` укажите ровно один
 HTTP-префикс (без пути, нормализуются регистр хоста, порт и завершающий `/`),
 включая буквальные `+` и `*`, и `allow_remove=True`. Должен остаться другой
 HTTP-префикс того же приложения. HTTPS не удаляется: `RemoveURL` может
 затронуть сертификат и перезапускает домены приложения.
+
+`plan_binding_removal` только показывает `changes.remove_binding`. Обязательно
+`allow_remove=True` (логическое значение). Нужны те же условия, что и при
+добавлении, и ровно одна существующая строка с указанными приложением, IP,
+портом и отпечатком. Отсутствие, несовпадение, дубликат, общая привязка,
+`0.0.0.0` или `::` на том же порту дают `result: false` без изменений.
+Даже при одной строке привязки другой HTTPS-префикс второго приложения на этом
+порту блокирует план: исключить совместное использование нельзя. Это проверка
+одного экземпляра, не всех пользователей HTTP.sys. Перед ручными действиями
+проверьте другие службы и экземпляры, доступность резервного адреса и риск
+потери HTTPS. Модуль не удаляет привязки, URL или сертификаты.
 
 `tls_verified: null` — доступность, HTTP.sys, ключ, срок, SAN и цепочка доверия
 не проверены. Перед изменениями отдельно подтвердите доступность оставшегося

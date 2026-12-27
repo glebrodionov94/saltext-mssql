@@ -1,6 +1,7 @@
 """Read local SQL Server network configuration without connecting to SQL Server."""
 
 from saltext.mssql.utils import _network
+from saltext.mssql.utils import _network_scope
 from saltext.mssql.utils import _platform
 
 __virtualname__ = "win_mssql_network"
@@ -55,4 +56,28 @@ def plan(settings, instance_name="MSSQLSERVER"):
         result["error"] = str(exc)
     except Exception:
         result["error"] = "Cannot plan local SQL Server network configuration"
+    return result
+
+
+def firewall_scope(product, service_name=None):
+    """Describe local SSRS, PBIRS or SSIS firewall requirements, not reachability.
+
+    Optionally pin SSIS by its exact service name. Result indicates whether
+    registration and scope were identified. Ready is always unknown (null).
+    No firewall operations, service changes, SQL connections or probes.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_network.firewall_scope product=SSIS service_name=MsDtsServer150
+    """
+    result = {"result": False, "ready": None, "applied": False, "changes": {}}
+    try:
+        result.update(_network_scope.describe(product, service_name))
+        result["result"] = True
+    except _network_scope.Refusal as exc:
+        result["error"] = str(exc)
+    except Exception:
+        result["error"] = "Cannot verify local product registration and network requirements"
     return result

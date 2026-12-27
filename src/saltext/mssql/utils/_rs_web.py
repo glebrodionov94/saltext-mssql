@@ -34,7 +34,8 @@ $data = @{
 }
 ConvertTo-Json -InputObject $data -Depth 5 -Compress
 """
-_APPS = ("ReportServerWebService", "ReportServerWebApp")
+_PORTAL = "ReportServerWebApp"
+_APPS = ("ReportServerWebService", _PORTAL)
 
 
 def _rows(data, *fields):
@@ -73,6 +74,19 @@ def _app(value):
     if value not in _APPS:
         raise ValueError
     return value
+
+
+def portal(name):
+    name = local.product(name)
+    version = local.namespace_version(name)
+    if (
+        not isinstance(version, str)
+        or not re.fullmatch(r"v[1-9][0-9]*", version)
+        or int(version[1:]) < 14
+    ):
+        raise ValueError
+    # ReportManager predates every supported native provider.
+    return {"name": name, "provider_version": version, "application": _PORTAL}
 
 
 def inventory(name):
@@ -127,11 +141,21 @@ def _preview(name, changes):
     }
 
 
-def binding(name, application, ip_address, port, certificate_hash):
+def _overlaps(address, other):
+    # Detect IPv4-mapped aliases for conflicts, never for a positive match.
+    peer = ipaddress.ip_address(other)
+    if peer.version == 6 and peer.ipv4_mapped:
+        peer = peer.ipv4_mapped
+    return peer.is_unspecified or peer == address
+
+
+def _binding_target(name, application, ip_address, port, certificate_hash):
     try:
         app = _app(application)
         ip = _ip(ip_address)
         address = ipaddress.ip_address(ip)
+        if address.version == 6 and address.ipv4_mapped:
+            raise ValueError
         if address.is_unspecified or address.is_multicast or address.is_link_local:
             raise ValueError
         digest = _hash(certificate_hash)
@@ -152,11 +176,34 @@ def binding(name, application, ip_address, port, certificate_hash):
         raise local.Refusal("Require a single HTTPS reservation on this application/port for this IP")
     wanted = dict(application=app, ip_address=ip, port=port, certificate_hash=digest)
     endpoints = [
-        r for r in state["bindings"] if r["port"] == port and r["ip_address"] in (ip, "0.0.0.0", "::")
+        r
+        for r in state["bindings"]
+        if r["port"] == port and _overlaps(address, r["ip_address"])
     ]
+    return state, wanted, endpoints
+
+
+def binding(name, application, ip_address, port, certificate_hash):
+    state, wanted, endpoints = _binding_target(name, application, ip_address, port, certificate_hash)
     if endpoints and endpoints != [wanted]:
         raise local.Refusal("Conflicting or shared binding; no replacement planned")
     return _preview(state["name"], {} if endpoints else {"add_binding": wanted})
+
+
+def binding_removal(name, application, ip_address, port, certificate_hash, allow_remove):
+    if allow_remove is not True:
+        raise local.Refusal("Even a removal preview requires allow_remove=True")
+    state, wanted, endpoints = _binding_target(name, application, ip_address, port, certificate_hash)
+    if endpoints != [wanted]:
+        raise local.Refusal("Require one exact, existing, unshared binding")
+    if any(
+        row["application"] != application
+        and row["url"].startswith("https:")
+        and row["url"].endswith(f":{port}")
+        for row in state["reservations"]
+    ):
+        raise local.Refusal("Another application reserves HTTPS on this port; review sharing")
+    return _preview(state["name"], {"remove_binding": wanted})
 
 
 def removal(name, application, url, allow_remove):
