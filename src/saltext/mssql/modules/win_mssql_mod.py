@@ -206,6 +206,48 @@ def database_info(name, instance_name="MSSQLSERVER", include_files=True):
         return _error(exc)
 
 
+def backup_freshness(database_name=None, instance_name="MSSQLSERVER"):
+    """Return one row per visible user database, including those without backups.
+
+    Use local SQL time and exclude copy-only and damaged backups. Requires
+    visibility into database recovery metadata and msdb backup history.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql.backup_freshness database_name=ERP
+    """
+    if database_name is not None and (not isinstance(database_name, str) or not database_name.strip()):
+        return {"result": False, "error": "Expected a non-empty database name"}
+    clause = " AND d.name = ?" if database_name is not None else ""
+    sql = """
+        SELECT d.name AS database_name, d.recovery_model_desc AS recovery_model,
+               CASE WHEN d.state_desc = 'ONLINE' AND r.database_guid IS NULL
+                    THEN 'UNKNOWN' ELSE d.state_desc END AS state,
+               h.full_finish, h.log_finish,
+               DATEDIFF_BIG(second, h.full_finish, GETDATE()) AS full_age,
+               DATEDIFF_BIG(second, h.log_finish, GETDATE()) AS log_age
+        FROM sys.databases AS d
+        LEFT JOIN sys.database_recovery_status AS r ON r.database_id = d.database_id
+        OUTER APPLY (
+            SELECT MAX(CASE WHEN b.type = 'D' THEN b.backup_finish_date END) AS full_finish,
+                   MAX(CASE WHEN b.type = 'L' THEN b.backup_finish_date END) AS log_finish
+            FROM msdb.dbo.backupset AS b
+            WHERE b.database_guid = r.database_guid AND b.database_name = d.name
+              AND b.type IN ('D', 'L') AND b.backup_finish_date IS NOT NULL
+              AND b.is_copy_only = 0 AND b.is_damaged = 0
+        ) AS h
+        WHERE d.database_id > 4 AND d.source_database_id IS NULL
+    """ + clause + " ORDER BY d.name"
+    try:
+        params = () if database_name is None else (database_name,)
+        rows = _query(sql, params, instance_name=instance_name)["rows"]
+        return {"result": True, "instance_name": instance_name, "databases": rows}
+    except Exception:
+        return {"result": False, "error": "Backup inventory or msdb history unavailable"}
+
+
 def backup_history(database_name=None, instance_name="MSSQLSERVER", limit=100):
     """
     Read recent backup history from msdb.
