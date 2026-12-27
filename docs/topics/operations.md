@@ -19,8 +19,10 @@ Salt packaging process into **Salt's Python environment**. Installing into a
 separate system Python does not update a running onedir Minion. Verify the
 Microsoft driver and [connection profile](security.md) on that host.
 
-From the Master, replace `sql-lab` and `DSC` throughout. Run one command at
-a time, through the actual Minion account:
+From the Master, substitute the exact Minion ID and instance for `sql-lab`
+and `DSC`. Run one command at a time through the actual Minion account.
+Check the loader responses and discovery before issuing SQL reads. The
+private installation in the README is not visible to the running service.
 
 ```bash
 salt 'sql-lab' sys.argspec win_mssql.server_info
@@ -34,8 +36,8 @@ Stop if either loader is missing, the instance ID differs from your records,
 SQL metadata is unavailable or required rights are missing or unknown.
 `win_mssql.inventory` probes **all** discovered local instances; use it only
 if all are in scope. `max_workers=1` serializes probes, not target selection.
-Use the [single-database example](migration.md#two-translations) for a staged
-preview. If the deployment fails, pause targeting, reconcile any SQL changes
+For a staged preview, adapt the [single-database example](migration.md#two-translations)
+to the same instance and a verified unused name. If the deployment fails, pause targeting, reconcile any SQL changes
 first and restore the compatible package and policy together. Recheck both
 loaders and repeat the reads. A wheel downgrade cannot undo SQL or Windows
 changes.
@@ -55,17 +57,24 @@ changes.
    preview left the target unchanged. Stop on a missing return, failure,
    unexpected diff or nonzero exit. With separate approval, apply once.
 4. Read back through SQL catalogs or the native Windows provider. Only after
-   verified success, preview and repeat the same **declarative state**;
-   expect `true` and empty changes. Never repeat a one-shot action this way.
+   verified success, preview the same **declarative state** again. Require
+   `result: true` and `changes: {}` before repeating the apply unchanged.
+   Require the same no-op on repeat. Verify no writes during either preview
+   or the repeat using independent evidence; matching final values alone
+   cannot rule out redundant writes. Never repeat a one-shot action this way.
    On timeout or partial failure, freeze retries, compare actual state to
    the baseline and plan only the remaining work. A failed call may have
    committed. Restore from the saved baseline only after reviewing dependencies.
 
-For the quickstart database, compare name, database ID, creation time,
+For the quickstart database, verify absence with full catalog visibility
+immediately before the approved apply. The state targets a name, not a
+pinned database ID. Exclude concurrent changes through cleanup. After
+creation, record the name, database ID, creation time,
 `state_desc` and `compatibility_level` in `sys.databases`. Expect ONLINE and
 the requested level after creation. Remove only a confirmed disposable
 fixture, in a separate `win_mssql_database.absent` state with explicit
-`allow_drop: true`. Preview first, verify the same identity, obtain approval,
+`allow_drop: true` even for preview. Require `result: null` and the exact
+`changes.removed` name. Verify the same identity again, obtain approval,
 apply once and confirm absence. Never drop by prefix or as automatic rollback.
 
 ## SQL access and instance settings
@@ -121,7 +130,9 @@ Read `win_mssql_network.info`. For an eligible standalone instance with TCP
 already enabled and `listen_on_all_ips: false`, verify the exact `instance_id`,
 active `IPn` group and existing address. Keep independent administrative access.
 Preview [per-IP bindings](network.md) with `win_mssql_network.set_tcp_bindings`
-and `test=True`; save `rollback` before authorizing a write. The broader
+and explicit `test=True` (default: `False`). Require `result: true`, review
+`changes` and save `rollback` before authorizing a write. Only after approval
+use `test=False` with `confirm=True` on the same inputs. The broader
 `plan` is not an apply API. `firewall_scope` does not open ports.
 
 If `applied: null`, even empty `changes` may hide a partial registry write.
@@ -206,7 +217,10 @@ positions and an explicit `move` path for **every** logical file. Require
 `result: true`, `phase: preview`, the expected `plan` and all steps in
 `verified_media`. Preview reads media and checks paths, but reserves nothing.
 For `stop_at` require SQL Server 2022+ and qualifying log headers, not just
-a backup finish time. Use source local time, not UTC by assumption. Check
+a backup finish time. For a `stop_at` preview add `stop_at_report=True`;
+inspect the clock and per-set evidence and require `stop_at_report.ready: true`.
+Omit this preview-only flag on apply. Readiness does not prove which
+transactions will recover. Use source local time, not UTC by assumption. Check
 that time zone rules agree and avoid clock transitions. Do not infer this
 support from a 2019 disk restore.
 

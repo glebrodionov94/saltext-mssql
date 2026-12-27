@@ -1,5 +1,6 @@
 """Narrow catalog queries for advanced identities on the local Database Engine."""
 
+import contextlib
 import re
 
 from saltext.mssql.utils import _sql
@@ -91,6 +92,7 @@ def _login(conn, name, language, expected_sid):
     row = _one(conn, None, f"""
         SELECT {_CONTEXT}, p.name, p.type, p.principal_id,
                CONVERT(varchar(172), p.sid, 1) AS sid,
+               CONVERT(char(23), p.create_date, 121) AS create_date,
                p.default_language_name AS default_language, l.name AS requested,
                HAS_PERMS_BY_NAME(NULL, NULL, 'ALTER ANY LOGIN') AS can_alter
         FROM sys.server_principals AS p
@@ -99,6 +101,8 @@ def _login(conn, name, language, expected_sid):
     if (row["name"] != name or row["type"] != "S" or row["principal_id"] <= 1
             or (row["sid"] or "").lower() != expected_sid.lower()):
         raise Refusal("Expected an existing non-system SQL login with the pinned SID")
+    if not isinstance(row["create_date"], str) or not row["create_date"].strip():
+        raise Refusal("Missing login creation timestamp")
     if row["requested"] != language or not row["default_language"]:
         raise Refusal("Expected visible canonical language names")
     return row
@@ -124,17 +128,22 @@ def manage_language(conn, database, name, language, expected_sid, test):
             SELECT 1 FROM sys.server_principals AS p
             WHERE p.name = ? AND p.type = 'S' AND p.principal_id = ?
               AND p.sid = CONVERT(varbinary(16), CONVERT(varchar(34), ?), 1)
+              AND CONVERT(char(23), p.create_date, 121) = ?
               AND p.default_language_name = ?
         ) THROW 50000, 'Login identity or language drifted', 1;
         ALTER LOGIN {ident(name)} WITH DEFAULT_LANGUAGE = {ident(language)};"""
+    params = (name, before["principal_id"], expected_sid, before["create_date"], old)
     cursor = conn.cursor()
     try:
-        cursor.execute(statement, (name, before["principal_id"], expected_sid, old))
-        while cursor.nextset():
-            pass
-    finally:
-        cursor.close()
-    after = _login(conn, name, language, expected_sid)
-    if after["principal_id"] != before["principal_id"] or after["default_language"] != language:
+        with contextlib.closing(cursor):
+            cursor.execute(statement, params)
+            while cursor.nextset():
+                pass
+        after = _login(conn, name, language, expected_sid)
+    except Exception:
+        raise Refusal("Login language change not verified; inspect before retrying") from None
+    if (after["principal_id"] != before["principal_id"]
+            or after["create_date"] != before["create_date"]
+            or after["default_language"] != language):
         raise Refusal("Login or language verification failed; inspect before retrying")
     return result

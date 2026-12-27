@@ -1,0 +1,1 @@
+Check SQL login creation time alongside the SID and principal ID before changing the default language and on readback. Reject invalid identifier encoding and report unverified writes without exposing provider diagnostics or retrying.

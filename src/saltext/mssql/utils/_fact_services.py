@@ -45,6 +45,11 @@ _EXTRA = {
     "sqlserverreportingservices": "ReportingServices",
     "powerbireportserver": "ReportingServices",
 }
+_STATES = {
+    "Stopped", "Start Pending", "Stop Pending", "Running", "Continue Pending",
+    "Pause Pending", "Paused", "Unknown",
+}
+_START_MODES = {"Boot", "System", "Auto", "Manual", "Disabled"}
 _DEFAULT = {
     "mssqlserver", "sqlserveragent", "msftesql", "mssqlserverolapservice", "reportserver",
     "mssqlfdlauncher", "sqlpbengine", "sqlpbdms", "mssqllaunchpad", "sqltelemetry",
@@ -83,7 +88,20 @@ def _snapshot():
     return json.loads(process.stdout.decode("utf-8-sig"))
 
 
+def _core_type(key):
+    # These SCM identities must be accounted for even before filtering WMI rows.
+    if key == "mssqlserver" or key.startswith("mssql$"):
+        return 1
+    if key == "sqlserveragent" or key.startswith("sqlagent$"):
+        return 2
+    if key == "sqlbrowser":
+        return 7
+    return None
+
+
 def inventory(names, types):
+    # Internal callers may pass canonical names rather than pre-folded filters.
+    types = {kind.casefold() for kind in types}
     data = _snapshot()
     if not isinstance(data["managed"], list) or not isinstance(data["scm"], list):
         raise ValueError
@@ -91,7 +109,9 @@ def inventory(names, types):
     for item in data["managed"]:
         key = item["ServiceName"].casefold()
         code = item["SQLServiceType"]
-        if not key or type(code) is not int or code < 0 or managed.setdefault(key, code) != code:
+        if type(code) is not int or not 0 <= code <= 0xFFFFFFFF:
+            raise ValueError
+        if not key or managed.setdefault(key, code) != code:
             raise ValueError
     scm = {item["Name"].casefold(): item for item in data["scm"]}
     if not scm or len(scm) != len(data["scm"]) or managed.keys() - scm.keys():
@@ -100,6 +120,9 @@ def inventory(names, types):
     result = []
     for key in sorted(scm):
         code = managed.get(key)
+        expected = _core_type(key)
+        if expected is not None and code != expected:
+            raise ValueError
         if code is None:
             kind = _EXTRA.get(key)
             if key.startswith("sqltelemetry$"):
@@ -110,12 +133,22 @@ def inventory(names, types):
             kind = _TYPES.get(code, "Unknown")
         row = scm[key]
         name = row["Name"]
-        instance = name.partition("$")[2] or ("MSSQLSERVER" if key in _DEFAULT else None)
+        if not name.isprintable() or name != name.strip() or len(name) > 256:
+            raise ValueError
+        prefix, separator, suffix = name.partition("$")
+        if separator and (not prefix or not suffix):
+            raise ValueError
+        instance = suffix or ("MSSQLSERVER" if key in _DEFAULT else None)
         if names and (not instance or instance.casefold() not in names):
             continue
         if types and kind.casefold() not in types:
             continue
-        if not row["State"] or not row["StartMode"] or type(row["ProcessId"]) is not int:
+        if (
+            row["State"] not in _STATES
+            or row["StartMode"] not in _START_MODES
+            or type(row["ProcessId"]) is not int
+            or not 0 <= row["ProcessId"] <= 0xFFFFFFFF
+        ):
             raise ValueError
         result.append(dict(
             name=name, instance_name=instance, service_type=kind, sql_service_type=code,

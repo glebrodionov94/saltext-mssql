@@ -80,5 +80,7 @@ def manage_language(name, language, expected_sid, instance_name="MSSQLSERVER",
         _identity.validate_language(name, language, expected_sid, test, confirm)
     except _security.Refusal as exc:
         return {"result": False, "error": str(exc)}
+    except UnicodeEncodeError:
+        return {"result": False, "error": "Invalid login or language identifier encoding"}
     return _call(_identity.manage_language, instance_name, None, name=name, language=language,
                  expected_sid=expected_sid, test=test)

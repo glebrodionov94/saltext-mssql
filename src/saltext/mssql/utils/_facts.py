@@ -61,13 +61,17 @@ def feature_report(version, edition, code, *, registry=False):
     match = re.fullmatch(
         r"(Standard Developer|Enterprise Developer|Enterprise Evaluation|Enterprise|"
         r"Standard|Developer|Evaluation|Web|Express)(?: Edition)?"
-        r"(?: with Advanced Services|: Core-based Licensing)?(?: \(64-bit\))?",
+        r"( with Advanced Services|: Core-based Licensing)?(?: \(64-bit\))?",
         edition,
-        re.IGNORECASE,
+        re.IGNORECASE | re.ASCII,
     )
     if not match:
         raise ValueError
     label = match[1].lower()
+    if match[2]:
+        required = "enterprise" if match[2].startswith(":") else "express"
+        if label != required:
+            raise ValueError
     standard = label in ("standard", "standard developer")
     if (major == 17 and label == "web") or (major < 17 and label.endswith(" developer")):
         raise ValueError
@@ -91,7 +95,13 @@ def feature_report(version, edition, code, *, registry=False):
 
 def registry_report(instance_name):
     """Use fresh local Setup metadata without probing the SQL connection."""
+    if not isinstance(instance_name, str) or not re.fullmatch(r"[A-Za-z0-9_$#]{1,16}", instance_name):
+        raise ValueError
     snapshot = _discovery.cached_snapshot(refresh=True)
+    if ("status" in snapshot and snapshot["status"] != "installed") or (
+        "installed" in snapshot and snapshot["installed"] is not True
+    ):
+        raise ValueError
     (row,) = [item for item in snapshot["instances"]
               if item["name"].casefold() == instance_name.casefold()]
     return feature_report(row["product_version"], row["edition"], None, registry=True)

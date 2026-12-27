@@ -140,10 +140,15 @@ shared systems or expose secrets to untrusted revisions.
 Use [installed loader and package checks](loader-checks.md) for a wheel, not
 as evidence of SQL access. Review [native scenario requirements](native-qualification.md)
 and [dedicated host checks](lab-gates.md) before any live qualification.
-A successful preflight is not a successful change.
+A successful preflight is not a successful change. Binding examples to
+loader signatures checks argument names and required inputs, not runtime
+validation, permissions or SQL behavior. A state preview with `result: null`
+is a plan, not an apply. Record the [unchanged preview and repeat](operations.md#before-any-write)
+separately for declarative changes. Do not replay a backup, restore or other
+one-shot action to demonstrate convergence.
 
 Record the commit, wheel digest, Windows, Salt, Python, driver, SQL build,
 edition, instance type, authentication mode and TLS policy. Separate passed,
 failed, skipped and unavailable checks. Require actual executed tests in
 each requested lane. For changes, record independent before/after reads,
-repeat results and owned-resource cleanup. Publish only sanitized evidence.
+repeat results where applicable and owned-resource cleanup. Publish only sanitized evidence.

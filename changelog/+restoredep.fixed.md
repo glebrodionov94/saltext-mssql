@@ -1,0 +1,1 @@
+Require sysadmin visibility for immediate restores and refuse snapshot targets and databases with dependent snapshots. Require explicit replacement only for existing full-restore targets and a restoring database for differential and log steps.

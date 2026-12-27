@@ -51,7 +51,12 @@ def plan(group, properties, instance_name="MSSQLSERVER"):
     except (TypeError, ValueError, KeyError):
         return {"result": False, "changes": {}, "error": "Invalid routing properties"}
     snapshot = info(group, instance_name)
-    if not snapshot.get("exists") or snapshot.get("local_role") != "PRIMARY":
+    if (
+        not isinstance(snapshot, dict)
+        or snapshot.get("result") is not True
+        or snapshot.get("exists") is not True
+        or snapshot.get("local_role") != "PRIMARY"
+    ):
         return {"result": False, "changes": {}, "error": "Requires a readable local AG primary"}
     try:
         changes = _routing.compare(snapshot["properties"], wanted)

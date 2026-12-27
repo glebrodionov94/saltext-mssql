@@ -18,10 +18,12 @@ def __virtual__():
         return False, "win_mssql_backup is supported only on Windows Minions"
     return __virtualname__
 
-def _run(statement, instance_name="MSSQLSERVER", timeout=0):
+def _run(statement, instance_name="MSSQLSERVER", timeout=0, restore_target=None):
     conn = connect(instance_name, __pillar__, 30, "master")
     try:
         conn.timeout = max(0, int(timeout))
+        if restore_target is not None:
+            _restore_target(conn, *restore_target)
         cursor = conn.cursor()
         try:
             cursor.execute(statement)
@@ -165,13 +167,56 @@ def backup_database(name, destination, backup_type="full", instance_name="MSSQLS
     except Exception as exc:
         return _media_failure("backup", exc, database=database)
 
+def _restore_target(conn, name, restore_type, replace):
+    rows = _restore._query(conn, """
+        SELECT a.admin, d.name, d.database_id, d.source_database_id, d.state_desc,
+               (SELECT COUNT_BIG(*) FROM sys.databases AS s
+                WHERE s.source_database_id = d.database_id) AS dependents
+        FROM (SELECT IS_SRVROLEMEMBER('sysadmin') AS admin) AS a
+        LEFT JOIN sys.databases AS d ON d.name = ?
+        """, (name,))
+    row, = rows
+    if type(row["admin"]) is not int or row["admin"] != 1:
+        raise _MediaRefusal("Restore requires sysadmin for complete snapshot visibility")
+    if type(row["dependents"]) is not int or row["dependents"] != 0:
+        raise _MediaRefusal("Cannot exclude dependent database snapshots")
+    if all(row[key] is None for key in ("database_id", "name", "source_database_id", "state_desc")):
+        if replace or restore_type != "full":
+            raise _MediaRefusal("A new database requires a full restore without replace")
+        return
+    if (type(row["database_id"]) is not int or row["database_id"] <= 4
+            or row["name"] != name or row["source_database_id"] is not None):
+        raise _MediaRefusal("Expected an exact user database target, not a snapshot")
+    if restore_type == "full":
+        if not replace:
+            raise _MediaRefusal("Full restore to an existing database requires replace=True")
+    elif row["state_desc"] != "RESTORING":
+        raise _MediaRefusal("Differential and log restores require a RESTORING target")
+
 def restore_database(name, source, instance_name="MSSQLSERVER", restore_type="full",
                      replace=False, no_recovery=False, checksum=True, stop_at=None,
                      stats=10, timeout=0, *, confirm=False):
-    """Restore only with explicit consent. Only full restores allow replacement."""
+    """Restore immediately with confirm=True; there is no preview.
+
+    Requires sysadmin. Use a new target for a full restore, or explicitly
+    set replace=True to overwrite an existing user database. Snapshots and
+    their sources are refused. Differential and log steps need a RESTORING
+    target. Keep the catalog stable and verify media and file paths separately.
+    A true result confirms command completion, not a validated recovery chain.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt 'sql-lab' win_mssql_backup.restore_database name=LabCopy source=C:/Lab/copy.bak confirm=True replace=False
+    """
     try:
         if confirm is not True:
             raise _MediaRefusal("Restoring a database requires confirm=True")
+        if not _restore._name(name) or name.casefold() in (
+            "master", "tempdb", "model", "msdb", "mssqlsystemresource"
+        ):
+            raise _MediaRefusal("Expected a valid user database name")
         for flag, value in (("replace", replace), ("no_recovery", no_recovery), ("checksum", checksum)):
             if not isinstance(value, bool):
                 raise _MediaRefusal(f"{flag} must be a boolean")
@@ -198,7 +243,7 @@ def restore_database(name, source, instance_name="MSSQLSERVER", restore_type="fu
         sql = f"{action} {quote_identifier(name)} FROM {device_type} = {_sql_literal(path)}"
         if options:
             sql += " WITH " + ", ".join(options)
-        result = _run(sql, instance_name, timeout)
+        result = _run(sql, instance_name, timeout, (name, restore_type, replace))
         return {"result": True, "database": name, "source": source, **result}
     except Exception as exc:
         return _media_failure("restore", exc, database=name)
