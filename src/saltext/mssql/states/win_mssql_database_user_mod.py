@@ -16,6 +16,9 @@ def present(name, database, login_name=None, default_schema=None, instance_name=
             allow_remap=False):
     """Manage explicit mapping and schema. Preview shows drift; repeats do nothing.
 
+    With allow_remap=True, changing a Windows user or group login preserves
+    the database principal name.
+
     .. code-block:: yaml
 
         app:

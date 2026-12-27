@@ -21,7 +21,20 @@ def managed(
     allow_revoke=False,
     allow_cascade=False,
 ):
-    """Apply selected permission groups to the named principal."""
+    """
+    Manage direct database permissions. Omit unused groups; empty lists are
+    valid only in exact mode. Test mode previews changes without writing.
+    Matching permissions return success with no changes.
+
+    .. code-block:: yaml
+
+        reporting_database:
+          win_mssql_database_permission.managed:
+            - name: Reports
+            - database: ERP
+            - permissions:
+                grant: [SELECT]
+    """
     return _apply(
         name,
         __salt__,

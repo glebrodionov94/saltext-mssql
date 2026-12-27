@@ -137,16 +137,22 @@ def present(name, instance_name="MSSQLSERVER", recovery_model=None,
 
 
 def absent(name, instance_name="MSSQLSERVER", allow_drop=False):
-    """Ensure a database is absent; destructive deletion requires allow_drop=True."""
+    """Return empty changes if absent; preview or verify a single drop otherwise.
+
+    System databases are protected. Removal requires explicit allow_drop=True.
+    A failed readback leaves the outcome unverified; inspect before retrying.
+
+    .. code-block:: yaml
+
+        RetiredLab:
+          win_mssql_database.absent:
+            - allow_drop: false
+    """
     ret = _base(name)
     try:
         if name.casefold() in {"master", "model", "msdb", "tempdb"}:
             raise ValueError("System databases cannot be removed by this state")
-        current = __salt__["win_mssql.database_info"](name, instance_name=instance_name, include_files=False)
-        if not current.get("result"):
-            ret.update(result=False, comment=current.get("error", "Unable to inspect database"))
-            return ret
-        if not current.get("exists"):
+        if _read(name, instance_name) is None:
             ret["comment"] = f"Database {name!r} is already absent"
             return ret
         if allow_drop is not True:
@@ -162,6 +168,8 @@ def absent(name, instance_name="MSSQLSERVER", allow_drop=False):
         if not result.get("result"):
             ret.update(result=False, comment=result.get("error", "Database drop failed"))
             return ret
+        if _read(name, instance_name) is not None:
+            raise ValueError(f"Cannot verify removal of database {name!r}; still present")
         ret.update(changes=changes, comment=f"Dropped database {name!r}")
         return ret
     except Exception as exc:

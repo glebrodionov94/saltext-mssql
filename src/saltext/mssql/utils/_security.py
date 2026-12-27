@@ -169,6 +169,9 @@ def user_plan(query, name, row, options, identities, created):
     if login is not None and row["login_name"] != login:
         if options.get("allow_remap") is not True:
             raise Refusal("Remapping requires allow_remap=True")
+        if row["type"] in ("U", "G"):
+            # SQL Server can implicitly rename a Windows principal on remap.
+            clauses.append(f"NAME = {ident(name)}")
         clauses.append(f"LOGIN = {ident(login)}")
         changes["login"] = {"old": row["login_name"], "new": login}
     if schema is not None and row["default_schema_name"] != schema:
@@ -241,6 +244,9 @@ def role_plan(query, name, row, database, options, noun, identities):
             target = lookup(query, member, database, identities)
             if member in members and (not target or target["principal_id"] != members[member]):
                 raise Refusal("Incomplete membership visibility")
+            # A rename between enumeration and lookup can hide an existing edge.
+            if target and member not in members and target["principal_id"] in members.values():
+                raise Refusal("Role member identity listed under a different name")
             if (member in members) == (action == "ADD"):
                 continue
             if action == "DROP" and options.get("allow_remove") is not True:
