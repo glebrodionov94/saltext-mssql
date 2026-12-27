@@ -38,6 +38,7 @@ class PermissionTests(unittest.TestCase):
         self.allowed = 1
         self.delegated = []
         self.principals = [{"principal_id": 45}]
+        self.overrides = {}
         self.object_type = "U"
         self.snapshots = []
         self.reads = []
@@ -53,13 +54,17 @@ class PermissionTests(unittest.TestCase):
         elif "AS allowed" in sql:
             rows = [{"allowed": self.allowed}]
         elif "SELECT principal_id" in sql:
-            rows = self.principals
+            rows = [dict(row, name=params[0]) for row in self.principals]
+            if "sys.database_principals" in sql:
+                for row in rows:
+                    row.update(database_name="ERP", database_id=5)
         elif "FROM sys.objects" in sql:
-            rows = [{"object_id": 82, "type": self.object_type}]
+            rows = [{"object_id": 82, "type": self.object_type, "name": params[1],
+                     "schema_name": params[0], "schema_id": 6}]
         elif "FROM sys.schemas" in sql:
-            rows = [{"schema_id": 6}]
+            rows = [{"schema_id": 6, "name": params[0]}]
         elif "FROM sys.endpoints" in sql:
-            rows = [{"endpoint_id": 7}]
+            rows = [{"endpoint_id": 7, "name": params[0]}]
         elif "fn_builtin_permissions" in sql:
             names = {
                 "SERVER": ["VIEW SERVER STATE", "ALTER ANY AVAILABILITY GROUP", "CONNECT SQL"],
@@ -72,9 +77,16 @@ class PermissionTests(unittest.TestCase):
         elif "AND state = 'W'" in sql:
             rows = [{"permission_name": name} for name in self.delegated]
         elif "grantee_principal_id = ?" in sql:
-            rows = self.snapshots.pop(0)
+            rows = [
+                {**row, "class": params[0], "major_id": params[1], "grantee_principal_id": params[2]}
+                for row in self.snapshots.pop(0)
+            ]
         else:
             self.fail(f"Unexpected query: {sql}")
+        for pattern, override in self.overrides.items():
+            if pattern in sql:
+                for row in rows:
+                    row.update(override)
         return {"rows": rows}
 
     def statements(self):
@@ -132,6 +144,134 @@ class PermissionTests(unittest.TestCase):
         self.assertIn("VIEW DEFINITION", result["comment"])
         self.assertIn(("VIEW DEFINITION", "ERP"), [args for _, args in self.reads])
         self.cursor.execute.assert_not_called()
+
+    def test_null_principal_never_sends_grant(self):
+        self.principals = [{"principal_id": None}]
+        self.snapshots = [[], []]
+        result = database.managed("app", "ERP", {"grant": ["SELECT"]})
+        self.assertEqual(self.statements(), [])
+        self.assertIs(result["result"], False)
+        self.assertEqual(result["changes"], {})
+        self.conn.commit.assert_not_called()
+        self.conn.rollback.assert_called_once()
+
+    def test_incomplete_or_inexact_identity_stops_states_before_snapshot(self):
+        grant = {"grant": ["SELECT"]}
+        for state, args, catalog, fields in (
+            (server.managed, ("app", {"deny": ["ConnectSQL"]}),
+             "server_principals", ("principal_id", "name")),
+            (database.managed, ("app", "ERP", grant), "database_principals",
+             ("principal_id", "name", "database_id", "database_name")),
+            (objects.managed, ("app", "ERP", "dbo", "Schema", grant),
+             "FROM sys.schemas", ("schema_id", "name")),
+            (objects.managed, ("app", "ERP", "dbo", "Table", grant, "Orders"),
+             "FROM sys.objects", ("schema_id", "schema_name", "object_id", "name", "type")),
+            (endpoint.present, ("Mirror", "app"), "sys.endpoints", ("endpoint_id", "name")),
+            (endpoint.absent, ("Mirror", "app", "MSSQLSERVER", True), "sys.endpoints", ("endpoint_id", "name")),
+        ):
+            for field in fields:
+                invalid = (None, True, 0, -1, 1.0, "1", 2**31) if field.endswith("_id") else (
+                    None, "APP", "other", "app ",
+                )
+                for value in invalid:
+                    for preview in (True, False):
+                        with self.subTest(catalog=catalog, field=field, value=value, test=preview):
+                            self.opts["test"] = preview
+                            self.overrides = {catalog: {field: value}}
+                            self.snapshots = [[_entry("CONNECT")], []]
+                            self.reads.clear()
+                            result = state(*args)
+                            self.assertIs(result["result"], False, result)
+                            self.assertEqual(result["changes"], {})
+                            self.assertFalse(any("grantee_principal_id" in q for q, _ in self.reads))
+        self.cursor.execute.assert_not_called()
+        self.conn.commit.assert_not_called()
+
+    def test_info_requires_exact_principal_and_allows_database_public_zero(self):
+        self.principals = [{"principal_id": 0}]
+        self.snapshots = [[]]
+        self.assertTrue(module.info("public", "database", database="ERP")["result"])
+        self.assertIn((0, 0, 0), [args for _, args in self.reads])
+        self.principals = [{"principal_id": 45}]
+        self.overrides = {"server_principals": {"name": "APP"}}
+        self.snapshots = [[]]
+        self.assertIs(module.info("app", "server")["result"], False)
+        self.assertEqual(self.snapshots, [[]])
+
+    def test_identity_drift_after_authority_stops_first_statement(self):
+        self.snapshots = [[], [_entry("SELECT")]]
+        with patch.object(perms, "check_authority") as authority:
+            authority.side_effect = lambda *_: self.overrides.update(
+                {"database_principals": {"database_id": 9}}
+            )
+            result = database.managed("app", "ERP", {"grant": ["SELECT"]})
+        self.assertEqual(self.statements(), [])
+        self.assertIs(result["result"], False)
+        self.assertEqual(result["changes"], {})
+        self.conn.rollback.assert_called_once()
+        self.conn.commit.assert_not_called()
+
+    def test_schema_replacement_stops_second_statement(self):
+        self.snapshots = [[], [_entry("SELECT"), _entry("UPDATE")]]
+        self.cursor.execute.side_effect = lambda _: self.overrides.update(
+            {"FROM sys.objects": {"schema_id": 99}}
+        )
+        result = objects.managed(
+            "app", "ERP", "dbo", "Table", {"grant": ["SELECT", "UPDATE"]}, "T"
+        )
+        self.assertEqual(self.statements(), ["GRANT SELECT ON OBJECT::[dbo].[T] TO [app]"])
+        self.assertIs(result["result"], False)
+        self.assertEqual(result["changes"], {})
+        self.conn.rollback.assert_called_once()
+        self.conn.commit.assert_not_called()
+
+    def test_incomplete_identity_on_readback_rolls_back(self):
+        self.snapshots = [[], [_entry("SELECT")]]
+        self.cursor.execute.side_effect = lambda _: self.overrides.update(
+            {"database_principals": {"principal_id": None}}
+        )
+        result = database.managed("app", "ERP", {"grant": ["SELECT"]})
+        self.assertEqual(self.statements(), ["GRANT SELECT TO [app]"])
+        self.assertIs(result["result"], False)
+        self.assertEqual(result["changes"], {})
+        self.conn.rollback.assert_called_once()
+        self.conn.commit.assert_not_called()
+
+    def test_incomplete_or_cross_scope_permission_row_blocks_revoke(self):
+        for field, value in (
+            ("class", 100), ("class", False), ("major_id", 7), ("major_id", 0.0),
+            ("grantee_principal_id", 46), ("grantee_principal_id", None),
+            ("grantor_principal_id", None), ("grantor_principal_id", True),
+            ("minor_id", False), ("minor_id", None),
+        ):
+            with self.subTest(field=field, value=value):
+                self.overrides = {"grantee_principal_id = ?": {field: value}}
+                self.snapshots = [[_entry("SELECT")], []]
+                result = database.managed("app", "ERP", {"revoke": ["SELECT"]}, allow_revoke=True)
+                self.assertIs(result["result"], False, result)
+                self.assertEqual(result["changes"], {})
+        self.cursor.execute.assert_not_called()
+        self.conn.commit.assert_not_called()
+
+    def test_incomplete_permission_name_cannot_be_treated_as_missing_grant(self):
+        self.snapshots = [[_entry(None)], [_entry("SELECT")]]
+        result = database.managed("app", "ERP", {"grant": ["SELECT"]})
+        self.assertEqual(self.statements(), [])
+        self.assertIs(result["result"], False)
+        self.assertEqual(result["changes"], {})
+        self.conn.commit.assert_not_called()
+
+    def test_missing_and_duplicate_principal_ids_do_not_plan_or_apply(self):
+        for self.principals in ([{}], [{"principal_id": 45}, {"principal_id": 46}]):
+            for preview in (True, False):
+                self.opts["test"] = preview
+                self.snapshots = [[], [_entry("SELECT")]]
+                result = database.managed("app", "ERP", {"grant": ["SELECT"]})
+                self.assertIs(result["result"], False)
+                self.assertEqual(result["changes"], {})
+                self.assertEqual(len(self.snapshots), 2)
+        self.cursor.execute.assert_not_called()
+        self.conn.commit.assert_not_called()
 
     def test_missing_principal(self):
         self.principals = []

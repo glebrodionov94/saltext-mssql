@@ -30,7 +30,8 @@ class AuditTests(unittest.TestCase):
         self.write.assert_not_called()
         self.opts["test"] = False
         final = dict(self.data, items=[self.item])
-        self.read.side_effect = [self.data, final, final]
+        disabled = dict(self.item, enabled=False, runtime=None)
+        self.read.side_effect = [self.data, dict(self.data, items=[disabled]), final, final]
         applied = state.managed("Trail", target="C:/Logs")
         self.assertTrue(applied["result"], applied)
         self.assertTrue(applied["changes"]["enabled"])
@@ -53,7 +54,8 @@ class AuditTests(unittest.TestCase):
             spec = dict(name="Spec", scope=scope, database=db, actions=[action], enabled=True,
                         target="Trail", guid="guid", individual=False)
             final = dict(self.data, items=[self.item, spec])
-            self.read.side_effect = [self.data, final, final]
+            created = dict(self.data, items=[self.item, dict(spec, enabled=False)])
+            self.read.side_effect = [self.data, self.data, created, final, final]
             result = state.managed("Spec", **args)
             self.assertTrue(result["result"], result)
             self.assertEqual(state.managed("Spec", **args)["changes"], {})
@@ -77,7 +79,8 @@ class AuditTests(unittest.TestCase):
         self.write.assert_not_called()
         self.opts["test"] = False
         self.write.side_effect = [None, RuntimeError("private")]
-        self.read.side_effect = [self.data, dict(self.data, items=[self.item, dict(spec, enabled=False)])]
+        disabled = dict(self.data, items=[self.item, dict(spec, enabled=False)])
+        self.read.side_effect = [self.data, self.data, disabled, disabled]
         result = state.managed("Spec", allow_change=True, **args)
         self.assertFalse(result["result"])
         self.assertEqual(result["changes"], {"completed": ["disable"], "enabled": False})
@@ -94,7 +97,8 @@ class AuditTests(unittest.TestCase):
         self.write.assert_not_called()
         self.opts["test"] = False
         final = dict(self.data, items=[self.item])
-        self.read.side_effect = [self.data, final, final]
+        disabled = dict(self.data, items=[self.item, dict(spec, enabled=False)])
+        self.read.side_effect = [self.data, self.data, disabled, final, final]
         self.assertTrue(state.absent("Spec", allow_drop=True, **args)["result"])
         self.assertEqual(state.absent("Spec", **args)["changes"], {})
         self.assertEqual(self.write.call_count, 2)
@@ -118,7 +122,8 @@ class AuditTests(unittest.TestCase):
     def test_failed_runtime_is_not_verified(self):
         self.opts["test"] = False
         failed = dict(self.item, runtime="TARGET_CREATION_FAILED")
-        self.read.side_effect = [self.data, dict(self.data, items=[failed])]
+        created = dict(self.data, items=[dict(self.item, enabled=False, runtime=None)])
+        self.read.side_effect = [self.data, created, dict(self.data, items=[failed])]
         result = state.managed("Trail", target="C:/Logs")
         self.assertFalse(result["result"])
         self.assertEqual(result["changes"]["runtime"], "TARGET_CREATION_FAILED")
@@ -145,3 +150,163 @@ class AuditTests(unittest.TestCase):
         result = state.managed("Spec", target="Trail", scope="server", actions=["LOGOUT_GROUP"])
         self.assertFalse(result["result"])
         self.write.assert_not_called()
+
+    def test_drop_stops_if_disabled_audit_was_replaced(self):
+        self.opts["test"] = False
+        self.data["items"] = [self.item]
+        replaced = dict(self.item, enabled=False, runtime=None, guid="other")
+        self.read.side_effect = [self.data, self.data, dict(self.data, items=[replaced]),
+                                 dict(self.data, items=[])]
+        result = state.absent("Trail", allow_drop=True)
+        self.assertEqual([call.args[1] for call in self.write.call_args_list],
+                         ["ALTER SERVER AUDIT [Trail] WITH (STATE = OFF)"])
+        self.assertIs(result["result"], False)
+        self.assertEqual(result["changes"]["completed"], ["disable"])
+
+    def test_intermediate_read_failure_or_ignored_disable_stops_before_alter(self):
+        self.opts["test"] = False
+        self.data["items"] = [self.item]
+        for observation in (self.data, RuntimeError("private")):
+            self.write.reset_mock()
+            self.read.side_effect = [self.data, self.data, observation]
+            result = state.managed("Trail", target="D:/Logs", allow_change=True)
+            self.assertIs(result["result"], False)
+            self.assertNotIn("private", str(result))
+            self.assertEqual(result["changes"]["completed"], ["disable"])
+            self.write.assert_called_once()
+
+    def test_activation_cannot_verify_a_replacement(self):
+        self.opts["test"] = False
+        disabled = dict(self.item, enabled=False, runtime=None)
+        for drift in (dict(guid="other"), dict(audit_id=19)):
+            self.write.reset_mock()
+            initial = dict(self.data, items=[dict(disabled, audit_id=17)])
+            self.read.side_effect = [initial, initial,
+                                     dict(self.data, items=[{**self.item, "audit_id": 17, **drift}])]
+            result = state.managed("Trail", target="C:/Logs")
+            self.assertIs(result["result"], False)
+            self.write.assert_called_once()
+
+    def test_retarget_and_edit_must_keep_specification_identity(self):
+        self.opts["test"] = False
+        before = dict(scope="server", database=None, name="Spec", enabled=True, spec_id=11,
+                      guid="old", target="Old", actions=["LOGOUT_GROUP"], individual=False)
+        off = dict(before, enabled=False)
+        bound = dict(off, guid="guid", target="Trail")
+        edited = dict(bound, actions=["FAILED_LOGIN_GROUP"])
+        old = dict(self.item, name="Old", guid="old")
+        for spec_id in (11, 12):
+            self.write.reset_mock()
+            sequence = [before, before, off, dict(bound, spec_id=spec_id), edited,
+                        dict(edited, enabled=True)]
+            self.read.side_effect = [dict(self.data, items=[old, self.item, spec])
+                                     for spec in sequence]
+            result = state.managed("Spec", target="Trail", scope="server",
+                                   actions=edited["actions"], allow_change=True)
+            self.assertIs(result["result"], spec_id == 11, result)
+            expected = ["disable", "retarget", "actions", "enable"]
+            self.assertEqual(result["changes"]["completed"],
+                             expected if spec_id == 11 else expected[:2])
+            self.assertEqual(self.write.call_count, 4 if spec_id == 11 else 2)
+
+    def test_close_failure_after_drop_preserves_progress(self):
+        self.opts["test"] = False
+        self.data["items"] = [dict(self.item, enabled=False, runtime=None)]
+        self.read.side_effect = [self.data, self.data, dict(self.data, items=[])]
+        api.connect.return_value.close.side_effect = RuntimeError("private")
+        result = state.absent("Trail", allow_drop=True)
+        self.assertIs(result["result"], False)
+        self.assertNotIn("private", str(result))
+        self.write.assert_called_once()
+        self.assertEqual(result["changes"], {"completed": ["drop"], "enabled": None})
+
+    def test_existing_audit_changed_before_first_write(self):
+        self.opts["test"] = False
+        self.data["items"] = [dict(self.item, enabled=False, runtime=None)]
+        other = dict(self.data["items"][0], guid="other")
+        self.read.side_effect = [self.data, dict(self.data, items=[other])]
+        result = state.absent("Trail", allow_drop=True)
+        self.assertIs(result["result"], False)
+        self.write.assert_not_called()
+
+
+class CatalogTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(api, "__pillar__", {}, create=True))
+        self.enterContext(patch.object(api, "connect"))
+        self.write = self.enterContext(patch.object(audit, "execute"))
+        self.enterContext(patch.object(audit.os.path, "isdir", return_value=True))
+        self.enterContext(patch.object(audit, "execute_query", side_effect=self.query))
+        self.item = dict(name="Trail", audit_id=17, target="C:/Logs",
+                         guid="dae45032-9914-43aa-839f-f4a6d051baff",
+                         enabled=False, runtime=None, destination="FILE")
+        self.policy = dict(queue_delay=2000, predicate="private")
+
+    def query(self, conn, sql):
+        if "SERVERPROPERTY" in sql:
+            rows = [dict(major=15, engine=2, edition="Standard", is_admin=1)]
+        elif "sys.databases" in sql:
+            rows = [dict(name="Sales", state_desc="ONLINE")]
+        elif "sys.server_audits" in sql:
+            row = self.item.copy()
+            row.update({key: value for key, value in self.policy.items() if f"a.{key}" in sql})
+            rows = [row]
+        else:
+            rows = []
+        return dict(columns=list(rows[0]) if rows else ["name"], rows=rows)
+
+    def test_move_checks_unmanaged_options_without_exposing_predicate(self):
+        def move(conn, sql):
+            self.item.update(target="D:/Logs")
+            self.policy.update(drift)
+
+        self.write.side_effect = move
+        for drift in ({}, dict(queue_delay=3000), dict(predicate=None)):
+            self.write.reset_mock()
+            self.item.update(target="C:/Logs")
+            self.policy.update(queue_delay=2000, predicate="private")
+            inventory = api.inventory()
+            self.assertIs(inventory["result"], True)
+            self.assertNotIn("private", str(inventory))
+            result = api.manage("Trail", target="D:/Logs", enabled=False,
+                                confirm=True, allow_change=True)
+            self.write.assert_called_once()
+            self.assertNotIn("private", str(result))
+            self.assertIs(result["result"], not drift, drift)
+
+    def test_missing_dependency_result_set_is_not_an_empty_result(self):
+        def incomplete(conn, sql):
+            if "database_audit_specifications" in sql:
+                return dict(columns=[], rows=[])
+            return self.query(conn, sql)
+
+        with patch.object(audit, "execute_query", side_effect=incomplete):
+            result = api.manage("Trail", ensure="absent", confirm=True, allow_drop=True)
+            self.write.assert_not_called()
+            self.assertIs(result["result"], False)
+            self.assertIs(api.inventory()["result"], False)
+
+    def test_explicit_individual_spec_drop_verifies_disable(self):
+        def query(conn, sql):
+            if "database_audit_specifications" not in sql:
+                return self.query(conn, sql)
+            row = dict(name="Spec", spec_id=11, guid=self.item["guid"],
+                       enabled=not self.write.call_count,
+                       action_name="SELECT", is_group=False, major_id=1, minor_id=0,
+                       class_desc="OBJECT_OR_COLUMN", audited_principal_id=2)
+            return dict(columns=list(row), rows=[row] if self.write.call_count < 2 else [])
+
+        with patch.object(audit, "execute_query", side_effect=query):
+            result = api.manage("Spec", scope="database", database="Sales", ensure="absent",
+                                confirm=True, allow_drop=True)
+            self.assertIs(result["result"], True, result)
+            self.assertEqual(result["changes"]["completed"], ["disable", "drop"])
+            self.assertEqual(self.write.call_count, 2)
+
+    def test_incomplete_identity_or_state_cannot_authorize_drop(self):
+        for field in ("guid", "audit_id", "enabled"):
+            with self.subTest(field=field), patch.dict(self.item, {field: None}):
+                self.write.reset_mock()
+                result = api.manage("Trail", ensure="absent", confirm=True, allow_drop=True)
+                self.assertIs(result["result"], False)
+                self.write.assert_not_called()

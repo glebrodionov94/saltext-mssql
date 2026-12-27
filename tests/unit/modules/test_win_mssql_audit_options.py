@@ -88,7 +88,7 @@ def test_queue_lifecycle(catalog):
     cursor.execute.side_effect = apply
     result = api.manage(**request, confirm=True)
     assert result["result"] is True and result["changes"] == preview["changes"]
-    assert cursor.execute.call_count == 4
+    assert cursor.execute.call_count == 5  # preview, plan, pre-write guard, ALTER, readback
     for test in (False, True):
         repeat = api.manage(**request, test=test, confirm=not test)
         assert repeat["result"] is True and repeat["changes"] == {}
@@ -256,3 +256,31 @@ def test_public_examples(catalog):
             args = {k: v for entry in entries for k, v in entry.items()}
             assert state.managed("Trail", **args)["result"] is None
     assert not writes(cursor)
+
+
+@pytest.mark.parametrize("drift", [dict(audit_id=18), dict(guid="0" + GUID[1:]),
+                                   dict(queue_delay=3000), dict(enabled=True),
+                                   dict(predicate="([user_defined_event_id]=(42))"), "failure"])
+def test_revalidate_before_named_alter(catalog, drift):
+    api, row, cursor = catalog
+
+    def records():
+        if cursor.execute.call_count > 1:
+            if drift == "failure":
+                raise RuntimeError("sensitive")
+            row.update(drift)
+        return iter([tuple(row.values())])
+
+    cursor.__iter__.side_effect = records
+    result = api.manage("Trail", GUID, queue_delay=2000, allow_change=True, confirm=True)
+    assert result["result"] is False and "sensitive" not in str(result)
+    assert not writes(cursor)
+
+
+def test_close_failure_preserves_uncertain_write(catalog):
+    api, row, cursor = catalog
+    api.connect.return_value.close.side_effect = RuntimeError("private")
+    result = api.manage("Trail", GUID, queue_delay=2000, allow_change=True, confirm=True)
+    assert result["result"] is False and "private" not in str(result)
+    assert len(writes(cursor)) == 1
+    assert result.get("changes") == {"attempted": ["queue_delay"]}

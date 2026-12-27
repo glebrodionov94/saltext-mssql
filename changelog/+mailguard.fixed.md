@@ -1,0 +1,1 @@
+Require consistent Database Mail ownership evidence, remove only the verified account and profile IDs, check preserved settings and membership before commit, and suppress provider errors in Salt returns.

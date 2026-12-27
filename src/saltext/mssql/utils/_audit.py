@@ -4,6 +4,7 @@ import ntpath
 import os
 import re
 from contextlib import closing
+from uuid import UUID
 
 from saltext.mssql.utils._sql import execute_query, quote_identifier
 
@@ -12,9 +13,20 @@ class Refusal(ValueError):
     """Safe user-facing preflight failure."""
 
 
-def snapshot(conn):
+def _require_identity(row, identifier):
+    if (type(identifier) is not int or identifier <= 0 or type(row["enabled"]) is not bool
+            or not isinstance(row["guid"], str) or not UUID(row["guid"]).int):
+        raise Refusal("Incomplete audit identity or state")
+
+
+def snapshot(conn, *, protected=False):
     def rows(sql):
-        return execute_query(conn, sql)["rows"]
+        result = execute_query(conn, sql)
+        columns = result["columns"]
+        if (not columns or len(columns) != len(set(columns))
+                or any(len(row) != len(columns) for row in result["rows"])):
+            raise Refusal("Incomplete audit catalog result")
+        return result["rows"]
 
     data, = rows("""
         SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS int) AS major,
@@ -28,14 +40,21 @@ def snapshot(conn):
     if not dbs or any(db["state_desc"] != "ONLINE" for db in dbs):
         raise Refusal("All databases must be online for dependency checks")
     data["databases"] = [db["name"] for db in dbs]
-    items = rows("""
-        SELECT a.name, CONVERT(char(36),a.audit_guid) AS guid, a.type_desc AS destination,
+    # Never include filter text or these internal comparison fields in inventory.
+    policy = """
+        a.audit_id, a.queue_delay, a.on_failure, a.predicate, f.max_file_size,
+        f.max_rollover_files, f.max_files, f.reserve_disk_space,
+    """ if protected else ""
+    items = rows(f"""
+        SELECT a.name, {policy} CONVERT(char(36),a.audit_guid) AS guid, a.type_desc AS destination,
                a.is_state_enabled AS enabled, f.log_file_path AS target, s.status_desc AS runtime
         FROM sys.server_audits AS a
         LEFT JOIN sys.server_file_audits AS f ON f.audit_id=a.audit_id
         LEFT JOIN sys.dm_server_audit_status AS s ON s.audit_id=a.audit_id ORDER BY a.name
     """)
     for item in items:
+        if protected:
+            _require_identity(item, item["audit_id"])
         item.update(scope="audit", database=None)
     audits = {item["guid"]: item["name"] for item in items}
     for database in [None, *data["databases"]]:
@@ -43,7 +62,7 @@ def snapshot(conn):
         prefix = quote_identifier(database or "master") + ".sys." + scope
         specs = {}
         for row in rows(f"""
-            SELECT s.name, CONVERT(char(36),s.audit_guid) AS guid,
+            SELECT s.name, s.{scope}_specification_id AS spec_id, CONVERT(char(36),s.audit_guid) AS guid,
                    s.is_state_enabled AS enabled, d.audit_action_name AS action_name,
                    d.is_group, d.class_desc, d.major_id, d.minor_id, d.audited_principal_id
             FROM {prefix}_audit_specifications AS s
@@ -56,10 +75,17 @@ def snapshot(conn):
                 guid=row["guid"], target=audits.get(row["guid"]), actions=[], individual=False,
                 details=[],
             ))
+            spec_id = row.pop("spec_id")
+            if protected:
+                _require_identity(row, spec_id)
+                spec["spec_id"] = spec_id
             if row["action_name"]:
                 spec["actions"].append(row["action_name"].upper())
                 if not row["is_group"]:
                     spec["individual"] = True
+                    if protected:
+                        # State is checked once on the specification, not per action.
+                        row.pop("enabled")
                     spec["details"].append(row)
         items.extend(specs.values())
     data["items"] = items
@@ -219,9 +245,31 @@ def _ordered(resource, current, edits, enabled, consent):
     return edits
 
 
+def _check_step(previous, row, label):
+    if label == "drop":
+        if row is not None:
+            raise Refusal("Resource still present")
+        return
+    if not row or row["enabled"] is not (label == "enable"):
+        raise Refusal("Unexpected resource state")
+    if not previous:
+        return
+    # Only the intended properties may change. In particular, a specification's
+    # GUID is its binding, not its own identity, and may change on retarget only.
+    mutable = {"enabled", "runtime"}
+    if label == "retarget":
+        mutable.update(("guid", "target"))
+    elif label == "actions":
+        mutable.add("actions")
+    elif label == "alter":
+        mutable.add("target")
+    if any(row.get(key) != value for key, value in previous.items() if key not in mutable):
+        raise Refusal("Unexpected audit identity or configuration change")
+
+
 def reconcile(conn, name, scope, database, target, actions, enabled, ensure,
               allow_drop, allow_change, test, add_groups=None, remove_groups=None, allow_remove=False):
-    data = snapshot(conn)
+    data = snapshot(conn, protected=True)
     current = _find(data, scope, database, name)
     partial = add_groups is not None or remove_groups is not None or allow_remove is not False
     delta = {}
@@ -245,8 +293,20 @@ def reconcile(conn, name, scope, database, target, actions, enabled, ensure,
                     comment="Audit preview only")
     completed = []
     changes = dict(completed=completed, enabled=None)
-    failed = None
-    for label, sql in steps:
+    verify = list(args)
+    if ensure == "present":
+        verify[6] = "managed"
+    parent = None
+    if scope != "audit" and ensure != "absent":
+        parent = _find(data, "audit", None, target)
+    if current or parent:
+        # DDL resolves names, not the identifiers observed during planning.
+        fresh = snapshot(conn, protected=True)
+        observed = _find(fresh, scope, database, name)
+        if (observed != current or (parent and _find(fresh, "audit", None, target) != parent)
+                or _plan(fresh, observed, *args) != steps):
+            raise Refusal("Audit configuration changed before execution")
+    for index, (label, sql) in enumerate(steps):
         try:
             if database:
                 statement = sql.replace("'", "''")
@@ -254,26 +314,31 @@ def reconcile(conn, name, scope, database, target, actions, enabled, ensure,
             execute(conn, sql)
         except Exception:
             failed = label
+        else:
+            completed.append(label)
+            failed = None
+        changes["enabled"] = None
+        try:
+            final = snapshot(conn, protected=True)
+            row = _find(final, scope, database, name)
+            changes["enabled"] = row and row["enabled"]
+            if scope == "audit" and row and row["enabled"]:
+                changes["runtime"] = row["runtime"]
+                if row["runtime"] != "STARTED" and not failed:
+                    failed = "startup"
+            if failed:
+                break
+            _check_step(current, row, label)
+            if parent and _find(final, "audit", None, target) != parent:
+                break
+            # Recheck dependencies and refuse a different plan; never replay DDL.
+            if _plan(final, row, *verify) != steps[index + 1:]:
+                break
+            current = row
+        except Exception:
             break
-        completed.append(label)
-    try:
-        final = snapshot(conn)
-        row = _find(final, scope, database, name)
-        changes["enabled"] = row and row["enabled"]
-        if scope == "audit" and row and row["enabled"]:
-            changes["runtime"] = row["runtime"]
-            if row["runtime"] != "STARTED" and not failed:
-                failed = "startup"
-        if partial and (not row or row["guid"] != current["guid"] or row["target"] != target
-                        or row["enabled"] is not False or row["individual"]):
-            raise Refusal("Specification changed during verification")
-        verify = list(args)
-        if ensure == "present":
-            verify[6] = "managed"
-        if not failed and not _plan(final, row, *verify):
-            changes.update(delta)
-            return dict(result=True, changes=changes, comment="Verified audit configuration")
-    except Exception:
-        pass
+    else:
+        changes.update(delta)
+        return dict(result=True, changes=changes, comment="Verified audit configuration")
     return dict(result=False, changes=changes,
                 error=f"Audit {failed or 'verification'} failed; inspect before retrying")

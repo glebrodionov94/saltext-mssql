@@ -33,6 +33,7 @@ is not proof that a particular deployment has passed a live test.
    topics/instance-settings
    topics/windows-host
    topics/storage
+   topics/database-mail
    topics/rs-backup
    topics/release-status
    topics/rs-retirement

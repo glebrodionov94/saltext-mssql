@@ -132,6 +132,9 @@ def reconcile(conn, name, guid, desired, allow_change, test):
     if "filter_event_id" in changes:
         event = desired["filter_event_id"]
         sql += " REMOVE WHERE" if event is None else f" WHERE user_defined_event_id = {event}"
+    # ALTER addresses the audit by name only, not by the caller's GUID.
+    if read(conn, name) != current:
+        raise Refusal("Audit identity or options changed before ALTER")
     try:
         execute(conn, sql)
         if read(conn, name) == {**current, **desired}:

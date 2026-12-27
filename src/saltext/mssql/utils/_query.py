@@ -4,9 +4,9 @@ import datetime
 import decimal
 import re
 import uuid
-from contextlib import closing
+from contextlib import contextmanager, suppress
 
-from saltext.mssql.utils._sql import iter_rows
+from saltext.mssql.utils._sql import json_safe
 
 
 _SCALARS = (str, bytes, int, float, bool, datetime.date, datetime.time, decimal.Decimal, uuid.UUID)
@@ -100,6 +100,19 @@ def _restrict(cursor, database):
     )
 
 
+@contextmanager
+def _closing(handle):
+    """Keep the original SQLSTATE or interrupt if cleanup also fails."""
+    try:
+        yield handle
+    except BaseException:
+        with suppress(Exception):
+            handle.close()
+        raise
+    else:
+        handle.close()
+
+
 def run(connect, statement, parameters, instance, database, timeout, statement_timeout, *, read):
     """Use a single short-lived session. Never replay a possibly committed write."""
     reason = _invalid(statement, parameters, instance, database, timeout, statement_timeout)
@@ -114,11 +127,15 @@ def run(connect, statement, parameters, instance, database, timeout, statement_t
     context_error = failure("ReadContextError", "Cannot verify the restricted SQL reader.")
     error = failure("ConnectionError", "Cannot open the SQL connection.")
     try:
-        with closing(connect(instance, timeout, database)) as conn:
+        with _closing(connect(instance, timeout, database)) as conn:
             conn.timeout = statement_timeout
-            if conn.timeout != statement_timeout:
+            actual_timeout = conn.timeout
+            if type(actual_timeout) is not int or actual_timeout != statement_timeout:
                 return failure("ConnectionError", "Cannot enforce the statement timeout.")
-            with closing(conn.cursor()) as cursor:
+            # Changing manual commit mode can itself commit pending work.
+            if not read and conn.autocommit is not True:
+                return failure("ConnectionError", "Cannot verify autocommit for execute().")
+            with _closing(conn.cursor()) as cursor:
                 if read:
                     error = context_error
                     if not _restrict(cursor, database):
@@ -131,11 +148,22 @@ def run(connect, statement, parameters, instance, database, timeout, statement_t
                 cursor.execute(statement, tuple(parameters or ()))
                 result = {"result": True}
                 if read:
-                    if not cursor.description:
+                    description = cursor.description
+                    if not description:
                         return context_error
-                    columns = [str(column[0]) for column in cursor.description]
-                    result.update(columns=columns, rows=list(iter_rows(cursor, columns)))
-                result["rowcount"] = int(cursor.rowcount)
+                    columns = [column[0] for column in description]
+                    if (any(type(name) is not str for name in columns)
+                            or len({name.casefold() for name in columns}) != len(columns)):
+                        return failure("SQLError", "Use unique column aliases for query results.")
+                    rows = [
+                        {name: json_safe(value) for name, value in zip(columns, row, strict=True)}
+                        for row in cursor
+                    ]
+                    result.update(columns=columns, rows=rows)
+                count = cursor.rowcount
+                if type(count) is not int or count < -1:
+                    return error
+                result["rowcount"] = count
                 # ODBC can defer SQL errors until later result sets.
                 while cursor.nextset():
                     if read:

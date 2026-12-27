@@ -48,13 +48,25 @@ def applied(name, database, test_sql, set_sql, test_parameters=None, set_paramet
             test_parameters=test_parameters, set_parameters=set_parameters, timeout=timeout,
             statement_timeout=statement_timeout, test=test, confirm=confirm,
         )
-        if report["result"] is not True:
+        if report["result"] is False:
             kind = report.get("error_type")
-            ret["comment"] = _ERRORS.get(kind, ret["comment"])
             if kind == "VerificationError":
+                evidence = report.get("changes")
+                if test or not isinstance(evidence, dict) or evidence.get("set_executed") is not True:
+                    return ret
                 ret["changes"] = {"set_executed": True}
+            ret["comment"] = _ERRORS.get(kind, ret["comment"])
             return ret
-        changes = report["changes"]
+        if report["result"] is not True or not isinstance(report["changes"], dict):
+            return ret
+        changes = {}
+        if report["changes"]:
+            delta = report["changes"]["compliant"]
+            if (set(report["changes"]) != {"compliant"} or not isinstance(delta, dict)
+                    or set(delta) != {"old", "new"}
+                    or delta["old"] is not False or delta["new"] is not True):
+                return ret
+            changes = {"compliant": {"old": False, "new": True}}
     except Exception:
         return ret
     comment = "Marker already matches"
