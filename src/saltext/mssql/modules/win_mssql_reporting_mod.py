@@ -66,7 +66,7 @@ def install(
     .. code-block:: bash
 
         salt-call --local win_mssql_reporting.info PBIRS
-        salt-call --local win_mssql_reporting.install SSRS C:\Media\SQLServerReportingServices.exe "$SHA256" Developer accept_license=True test=True
+        salt-call --local win_mssql_reporting.install SSRS 'C:\Media\SQLServerReportingServices.exe' "$SHA256" Developer accept_license=True test=True
     """
     completed = []
     try:

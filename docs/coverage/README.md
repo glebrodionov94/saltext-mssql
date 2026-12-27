@@ -6,7 +6,7 @@ Join {download}`upstream.tsv <upstream.tsv>` and {download}`ledger.tsv <ledger.t
 The baseline is [SqlServerDsc at e7eef6a22ee8ed56ef55cb9d316322c1e84d8c21](https://github.com/dsccommunity/SqlServerDsc/tree/e7eef6a22ee8ed56ef55cb9d316322c1e84d8c21).
 Paths in the first table are relative to that tree. For a permalink use
 `https://github.com/dsccommunity/SqlServerDsc/blob/e7eef6a22ee8ed56ef55cb9d316322c1e84d8c21/` plus the path.
-Paths in the second table are relative to the Salt repository root.
+Paths in the second table are case-sensitive, use `/` and are relative to the Salt repository root.
 
 ## Denominator
 
@@ -37,15 +37,26 @@ means no matching evidence under the stated rule, not guaranteed absence.
 ## Reading a mapping
 
 - `e:` means execution, `s:` state. Multiple verbs may share one Salt planner.
-  The checker matches static public functions and `__virtualname__`, not
-  successful loader activation. `supported` bounds the overlap; other upstream
+  For each cited loader the checker compares the source parameter list (including
+  defaults and keyword-only arguments) with the corresponding `modules` or
+  `states` entry in `tests/loader_checks/signatures.json`. It reads literal
+  `__virtualname__`, `__load__` and `__func_alias__` declarations. This is not
+  [installed loader verification](../topics/loader-checks.md). `supported`
+  describes the overlap; other upstream
   properties are not credited. `EE` means SQL Server EngineEdition number.
   Gates describe known constraints, not proof every call enforces them.
 - `partial`: some behavior or related inspection exists. A `test` is a nearby
   regression witness (file and test function/method), sometimes only a guard,
-  planner or shared executor. It does **not** prove the whole row. A dash means
-  no test claimed. The doc can be a family-level guide, not a per-verb manual.
-- `gap`: no dedicated safe equivalent identified. Arbitrary SQL is not parity.
+  planner or shared executor. It does **not** prove the whole row. Every partial
+  row must cite a test. The doc can be a family-level guide, not a per-verb manual.
+- Cite a test as `tests/.../test_file.py::test_function` or
+  `tests/.../test_file.py::ClassName::test_method`. A bare method name is accepted
+  only when unique in the file. The checker indexes top-level tests and methods
+  of `Test*` classes or direct `unittest.TestCase` subclasses. It does not import
+  tests or determine skips, collection hooks or parameterized case IDs.
+- `gap`: no dedicated safe equivalent identified. Cite a scoped issue in
+  `follow_up`; the lab matrix (#7) or a pending key alone is insufficient.
+  Arbitrary SQL is not parity.
   `excluded`: rationale in `difference`. Engine setup and maintenance are out;
   standalone report products are not. All rows exclude remote connections,
   remote WMI and PowerShell remoting. Work must run on the owning Minion.
@@ -93,14 +104,16 @@ Space-separated issue numbers in `follow_up` resolve below. The lab matrix is no
 
 ```bash
 python tools/coverage/dsc.py
-python -m pytest -q tests/unit/test_dsc_ledger.py
+python -m pytest -q --noconftest tests/unit/test_dsc_ledger.py
 ```
 
 The first command needs only Python 3.10+ and local files. It checks inventory
 integrity (UTF-8, normalized LF), exact coverage, duplicate keys and loaders,
-known references, local evidence paths and test names. It cannot verify issue
-state, live behavior, or semantic equivalence. Pending keys are printed, not
-counted as implementation. No runtime Salt module imports these tools.
+signature and issue references, local evidence paths and test names. It rejects
+partial mappings without tests and reports pending keys separately. It cannot verify issue
+state, live behavior or semantic equivalence. The second command needs pytest;
+`--noconftest` bypasses unrelated Salt integration fixtures for this file only.
+No runtime Salt module imports these tools.
 
 Optional independent check, with GitHub access and a binary-safe pipe (Bash):
 
