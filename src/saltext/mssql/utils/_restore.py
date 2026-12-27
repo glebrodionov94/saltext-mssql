@@ -32,6 +32,8 @@ def _query(conn, sql, args=()):
             if cursor.description:
                 require(rows is None, "Unexpected additional result set")
                 columns = [field[0] for field in cursor.description]
+                require(len({name.casefold() for name in columns}) == len(columns),
+                        "Ambiguous native result columns")
                 rows = [dict(zip(columns, row, strict=True)) for row in cursor]
             if not cursor.nextset():
                 return rows or []
@@ -202,21 +204,51 @@ def _lsn(value):
     return int(value)
 
 
-def _stop_time(value):
+def stop_time(value):
     if value is None:
         return None
     require(isinstance(value, str) and re.fullmatch(r"[0-9]{4}-\d\d-\d\dT\d\d:\d\d:\d\d", value),
             "STOPAT requires local YYYY-MM-DDTHH:MM:SS")
-    return datetime.fromisoformat(value)
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        raise Refusal("STOPAT requires a valid local date and time") from None
 
 
-def _validate_chain(headers, source, stop, major):
+def _time_evidence(number, row):
+    # Never echo arbitrary header strings or driver objects in the report.
+    major = row.get("SoftwareVersionMajor")
+    finish = row.get("BackupFinishDate")
+    marker = row.get("LastValidRestoreTime")
+    bulk = row.get("HasBulkLoggedData")
+    return dict(step=number, source_major=major if type(major) is int else None,
+                has_time_zone=bool(_name(row.get("TimeZone"))),
+                backup_finish=finish.isoformat() if isinstance(finish, datetime) else None,
+                last_valid_restore_time=marker.isoformat() if isinstance(marker, datetime) else None,
+                has_bulk_logged_data=bulk if type(bulk) is bool else None)
+
+
+def _log_marker(row, stop, previous, final):
+    require(row.get("HasBulkLoggedData") is False, "STOPAT requires HasBulkLoggedData=false")
+    current = row.get("LastValidRestoreTime")
+    require(isinstance(current, datetime), "Missing or invalid LastValidRestoreTime")
+    require(current <= row["BackupFinishDate"], "LastValidRestoreTime after backup finish")
+    require(previous is None or previous <= current, "LastValidRestoreTime decreased")
+    if final:
+        require(current > stop, "Final LastValidRestoreTime must be strictly later than STOPAT")
+    else:
+        require(current <= stop, "LastValidRestoreTime crossed STOPAT before the final log")
+    return current
+
+
+def _validate_chain(headers, source, stop, major, report):
     full = headers[0]
-    fork = _guid(full["RecoveryForkID"])
     seen = set()
     end = finish = valid_until = None
     has_logs = False
     for index, row in enumerate(headers):
+        if "stop_at_report" in report:
+            report["step"] = index + 1
         kind = row["BackupType"]
         require(type(kind) is int and (kind == 1 if not index else
                 kind == 2 or (index == 1 and kind == 5)), "Expected full, optional diff, then logs")
@@ -227,13 +259,16 @@ def _validate_chain(headers, source, stop, major):
         require(row["DatabaseName"] == source and all(
             _guid(row[key]) == _guid(full[key]) for key in ("FamilyGUID", "BindingID")
         ), "Source database identity mismatch")
-        require(_guid(row["FirstRecoveryForkID"]) == _guid(row["RecoveryForkID"]) == fork
+        require(_guid(row["FirstRecoveryForkID"]) == _guid(row["RecoveryForkID"])
+                == _guid(full["RecoveryForkID"])
                 and row["ForkPointLSN"] is None, "Recovery fork mismatch")
         if headers[-1]["BackupType"] == 2:
             require(row["RecoveryModel"] == "FULL", "Log chains require FULL recovery")
         if stop:
-            require(row["SoftwareVersionMajor"] >= 16 and _name(row.get("TimeZone"))
-                    and row["TimeZone"] == full["TimeZone"], "STOPAT requires a common time zone")
+            require(row["SoftwareVersionMajor"] >= 16,
+                    "STOPAT evidence requires SQL Server 2022 or newer backup sets")
+            require(_name(row.get("TimeZone")), "Missing or invalid TimeZone for STOPAT")
+            require(row["TimeZone"] == full["TimeZone"], "TimeZone mismatch for STOPAT")
         backup_id = _guid(row["BackupSetGUID"])
         require(backup_id not in seen, "Repeated backup set")
         seen.add(backup_id)
@@ -258,19 +293,14 @@ def _validate_chain(headers, source, stop, major):
                     "Missing, overlapping or restarted log chain")
             has_logs = True
             if stop:
-                current = row.get("LastValidRestoreTime")
-                require(row["HasBulkLoggedData"] is False and isinstance(current, datetime)
-                        and current <= finish and (not valid_until or valid_until <= current)
-                        and (current > stop) == (index == len(headers) - 1),
-                        "STOPAT not proven by log restore times")
-                valid_until = current
+                valid_until = _log_marker(row, stop, valid_until, index == len(headers) - 1)
         elif stop:
             require(finish < stop, "Data backup too late for STOPAT")
         end = last
     require(not stop or has_logs, "STOPAT requires logs")
 
 
-def _check_stop_zone(conn, zone, stop_at):
+def _check_stop_zone(conn, zone, stop_at, evidence):
     # SQL normalizes gaps and chooses one side of a fold. A bare STOPAT cannot
     # express that choice. Keep a conservative one-day margin on both sides.
     rows = _query(conn, """
@@ -279,10 +309,16 @@ def _check_stop_zone(conn, zone, stop_at):
                DATEPART(TZOFFSET, DATEADD(day, 1, @point) AT TIME ZONE @zone) AS after_offset
         FROM sys.time_zone_info WHERE name = @zone
     """, (zone, stop_at))
-    require(len(rows) == 1 and type(rows[0]["before_offset"]) is int
-            and type(rows[0]["after_offset"]) is int
-            and rows[0]["before_offset"] == rows[0]["after_offset"],
-            "STOPAT requires a known time zone without a nearby clock change")
+    reason = "STOPAT requires a known time zone without a nearby clock change"
+    if evidence is not None:
+        require(rows, "STOPAT TimeZone not recognized on target")
+    incomplete = "STOPAT clock evidence incomplete or ambiguous" if evidence is not None else reason
+    require(len(rows) == 1, incomplete)
+    before, after = rows[0].get("before_offset"), rows[0].get("after_offset")
+    require(type(before) is int and type(after) is int, incomplete)
+    if evidence is not None:
+        evidence["clock"] = dict(zone=zone, before_minutes=before, after_minutes=after)
+    require(before == after, reason)
 
 
 def _server(conn):
@@ -295,18 +331,33 @@ def _server(conn):
     return info
 
 
-def preflight(conn, report, name, source_database, media, move, stop_at):
+def preflight(conn, report, name, source_database, media, move, stop):
     report.update(phase="metadata", database=name, source_database=source_database)
     info = _server(conn)
+    major = int(info["product_version"].partition(".")[0])
+    stop_at = stop.isoformat() if stop else None
+    evidence = report.get("stop_at_report")
+    if evidence is not None:
+        evidence["target_major"] = major
+    require(not stop or major >= 16, "STOPAT evidence requires a SQL Server 2022 or newer target")
     if any(item["url"] for item in media):
         _require_s3(info)
     _vacant(conn, name, move)
-    headers = [_header(conn, item) for item in media]
-    _validate_chain(headers, source_database, _stop_time(stop_at),
-                    int(info["product_version"].partition(".")[0]))
+    headers = []
+    for number, item in enumerate(media, 1):
+        if evidence is not None:
+            report["step"] = number
+        header = _header(conn, item)
+        headers.append(header)
+        if evidence is not None:
+            evidence["sets"].append(_time_evidence(number, header))
+    _validate_chain(headers, source_database, stop, major, report)
+    report.pop("step", None)
     if stop_at is not None:
-        _check_stop_zone(conn, headers[0]["TimeZone"], stop_at)
+        _check_stop_zone(conn, headers[0]["TimeZone"], stop_at, evidence)
     for number, (item, header) in enumerate(zip(media, headers), 1):
+        if evidence is not None:
+            report["step"] = number
         kind = {1: "full", 5: "differential", 2: "log"}[header["BackupType"]]
         files = _file_rows(conn, item)
         layout = _layout(files, move, number == 1)
@@ -358,7 +409,7 @@ def _check_history(conn, name, step, watermark):
     """, (name, watermark))
     require(row["restore_history_id"] > watermark and row["recovery"] is False
             and _guid(row["backup_set_uuid"]) == step["backup_set_guid"]
-            and row["stop_at"] == _stop_time(step["stop_at"]), "Restore history not verified")
+            and row["stop_at"] == stop_time(step["stop_at"]), "Restore history not verified")
     return row["restore_history_id"]
 
 

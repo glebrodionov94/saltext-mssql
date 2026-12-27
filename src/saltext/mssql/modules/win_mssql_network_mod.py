@@ -117,3 +117,44 @@ def set_tcp_bindings(bindings, instance_id, instance_name="MSSQLSERVER", confirm
     if result["applied"] is None:
         result["error"] = "Unverified TCP write; inspect inventory and rollback values before restart"
     return result
+
+
+def set_protocol_settings(settings, instance_id, instance_name="MSSQLSERVER", confirm=False,
+                          test=False):
+    """Reconcile keep_alive_ms and/or pipe_name on one local standalone engine.
+
+    Pin instance_id from info. Preview returns changes, rollback settings and
+    restart_required_if_applied. Changes require confirm=True. No protocol
+    enablement, automatic restart or rollback. Check result before applied;
+    null applied means the write outcome is uncertain.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_network.set_protocol_settings instance_name=ERP instance_id=MSSQL15.ERP 'settings={keep_alive_ms: 45000}' test=True
+    """
+    result = {"result": False, "applied": False, "changes": {}, "restart_required": False}
+    try:
+        if type(test) is not bool or type(confirm) is not bool:
+            raise _network.Refusal("test and confirm must be booleans")
+        current = _network.protocol_inventory(instance_name)
+        plan = _network.protocol_plan(current, settings, instance_id)
+        if plan["changes"] and not test:
+            if not confirm:
+                raise _network.Refusal("Preview with test=True; changing settings requires confirm=True")
+            result.update(plan, changes={}, planned_changes=plan["changes"])
+            _network.apply_protocol_settings(current, plan, result)
+            result.pop("planned_changes")
+        result.update(plan, result=True)
+    except _network.Refusal as exc:
+        result["error"] = str(exc)
+    except FileNotFoundError:
+        result["error"] = "Unsupported registry layout: missing required SQL network key or value"
+    except PermissionError:
+        result["error"] = "Access denied to the local SQL Server registry configuration"
+    except Exception:
+        result["error"] = "Cannot reconcile local SQL Server protocol settings"
+    if result["applied"] is None:
+        result["error"] = "Unverified protocol write; inspect inventory and rollback before restart"
+    return result

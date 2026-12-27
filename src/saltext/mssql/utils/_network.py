@@ -101,7 +101,9 @@ def inventory(instance_name, *, standalone=False):
         raise Refusal("Expected exactly one matching local SQL Server instance")
     item = matches[0]
     ident = item["instance_id"]
-    if not re.fullmatch(r"MSSQL[0-9]+\.[A-Za-z0-9_$-]+", ident, re.ASCII | re.I):
+    if not isinstance(ident, str) or not re.fullmatch(
+        r"MSSQL[0-9]+\.[A-Za-z0-9_$-]+", ident, re.ASCII | re.I
+    ):
         raise Refusal("Invalid SQL Server registry instance ID")
     if standalone and sum(i["instance_id"].casefold() == ident.casefold() for i in instances) != 1:
         raise Refusal("Ambiguous SQL Server registry instance ID")
@@ -204,6 +206,12 @@ def _binding_diff(tcp, settings):
     return changes
 
 
+def _keep_alive(value):
+    if type(value) is not int or not 0 <= value <= 2147483647:
+        raise Refusal("keep_alive_ms must be an integer in 0..2147483647")
+    return value
+
+
 def diff(protocols, settings):
     _fields(settings, {"keep_alive_ms", "pipe_name", "listen_on_all_ips", "bindings"})
     tcp = protocols["tcp"]
@@ -211,9 +219,7 @@ def diff(protocols, settings):
     if settings.keys() & {"bindings", "listen_on_all_ips"}:
         changes = _binding_diff(tcp, settings)
     if "keep_alive_ms" in settings:
-        value = settings["keep_alive_ms"]
-        if type(value) is not int or not 0 <= value <= 2147483647:
-            raise Refusal("keep_alive_ms must be an integer in 0..2147483647")
+        value = _keep_alive(settings["keep_alive_ms"])
         if value != tcp["keep_alive_ms"]:
             changes["tcp.keep_alive_ms"] = {"old": tcp["keep_alive_ms"], "new": value}
     if "pipe_name" in settings:
@@ -298,4 +304,72 @@ def apply_bindings(current, plan, result):
             _check_handle(key, groups[name])
         if inventory(current["instance_name"], standalone=True) != current:
             raise Refusal("Local instance or network configuration changed during readback")
+    result.update(applied=True, restart_required=True)
+
+
+_PROTOCOL_VALUES = {
+    "tcp.keep_alive_ms": ("Tcp", "KeepAlive"),
+    "named_pipes.pipe_name": ("Np", "PipeName"),
+}
+
+
+def protocol_inventory(instance_name):
+    """Require a typed registration and values that can be used for rollback."""
+    current = inventory(instance_name, standalone=True)
+    instance = current["instance_name"]
+    with _open(_discovery._REGISTRY_PATH) as key:
+        if not instance.isascii() or _value(key, instance) != current["instance_id"]:
+            raise Refusal("Local instance registration does not match inventory")
+    tcp = current["protocols"]["tcp"]
+    _keep_alive(tcp["keep_alive_ms"])
+    return current
+
+
+def protocol_plan(current, settings, instance_id):
+    """Restrict the advisory diff to the two existing protocol properties."""
+    if not isinstance(instance_id, str) or current["instance_id"] != instance_id:
+        raise Refusal("Pin the registered instance_id from network inventory")
+    _fields(settings, {"keep_alive_ms", "pipe_name"})
+    changes = diff(current["protocols"], settings)
+    instance = current["instance_name"]
+    previous = {label.split(".")[1]: change["old"] for label, change in changes.items()}
+    rollback = {"instance_name": instance, "instance_id": instance_id, "settings": previous}
+    service = "MSSQLSERVER" if instance.upper() == "MSSQLSERVER" else "MSSQL$" + instance
+    return {"instance_name": instance, "instance_id": instance_id, "service_name": service,
+            "changes": changes, "rollback": rollback if changes else {},
+            "restart_required_if_applied": bool(changes)}
+
+
+def apply_protocol_settings(current, plan, result):
+    """Open all existing targets before writing; never replay an uncertain write."""
+    import winreg
+
+    ident = current["instance_id"]
+    root = rf"SOFTWARE\Microsoft\Microsoft SQL Server\{ident}\MSSQLServer\SuperSocketNetLib"
+    access = winreg.KEY_READ | winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY
+    with ExitStack() as stack:
+        targets = {}
+        for label, change in plan["changes"].items():
+            protocol, field = _PROTOCOL_VALUES[label]
+            handle = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, root + "\\" + protocol, 0, access)
+            key = stack.enter_context(handle)
+            number = field == "KeepAlive"
+            if _value(key, field, number=number) != change["old"]:
+                raise Refusal("Protocol setting changed during registry preflight")
+            targets[label] = (key, field, number)
+
+        for label, (key, field, number) in targets.items():
+            change = plan["changes"][label]
+            if (protocol_inventory(current["instance_name"]) != current
+                    or _value(key, field, number=number) != change["old"]):
+                raise Refusal("Local instance or protocol configuration changed before write")
+            kind = winreg.REG_DWORD if number else winreg.REG_SZ
+            result.update(applied=None, restart_required=None)
+            winreg.SetValueEx(key, field, 0, kind, change["new"])
+            if _value(key, field, number=number) != change["new"]:
+                raise Refusal("Protocol setting readback failed")
+            group, setting = label.split(".")
+            current["protocols"][group][setting] = change["new"]
+        if protocol_inventory(current["instance_name"]) != current:
+            raise Refusal("Local instance or protocol configuration changed during readback")
     result.update(applied=True, restart_required=True)

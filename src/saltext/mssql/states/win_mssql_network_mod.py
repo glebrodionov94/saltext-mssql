@@ -1,4 +1,4 @@
-"""Manage local SQL Server TCP bindings without restarting the engine."""
+"""Manage local SQL Server network settings without restarting the engine."""
 
 __virtualname__ = "win_mssql_network"
 _SET = "win_mssql_network.set_tcp_bindings"
@@ -28,23 +28,50 @@ def tcp_bindings(name, bindings, instance_id, instance_name="MSSQLSERVER", confi
                   tcp_port: 51433
             - confirm: false
     """
+    return _manage(name, _SET, "TCP bindings", bindings=bindings, instance_id=instance_id,
+                   instance_name=instance_name, confirm=confirm)
+
+
+def protocol_settings(name, settings, instance_id, instance_name="MSSQLSERVER", confirm=False):
+    r"""Manage TCP keepalive or a local pipe name without enabling protocols.
+
+    Preview returns None for changes and True on a no-op. Pin instance_id
+    from info and set confirm to true only after reviewing the diff. Restart
+    the engine separately. No automatic rollback or restart.
+
+    .. code-block:: yaml
+
+        erp-network:
+          win_mssql_network.protocol_settings:
+            - instance_name: ERP
+            - instance_id: MSSQL15.ERP
+            - settings:
+                keep_alive_ms: 45000
+                pipe_name: '\\.\pipe\ERP\query'
+            - confirm: false
+    """
+    return _manage(name, "win_mssql_network.set_protocol_settings", "Protocol settings",
+                   settings=settings, instance_id=instance_id, instance_name=instance_name,
+                   confirm=confirm)
+
+
+def _manage(name, function, subject, **kwargs):
     ret = {"name": name, "result": False, "changes": {},
-           "comment": "Cannot verify local TCP binding configuration"}
+           "comment": f"Cannot verify local {subject.lower()}"}
     try:
         test = __opts__.get("test", False)
-        result = __salt__[_SET](bindings=bindings, instance_id=instance_id,
-                                instance_name=instance_name, confirm=confirm, test=test)
+        result = __salt__[function](test=test, **kwargs)
         if result.get("rollback"):
             ret["rollback"] = result["rollback"]
         if not result["result"]:
             ret["comment"] = result["error"]
         elif not result["changes"]:
-            ret.update(result=True, comment="TCP bindings already match")
+            ret.update(result=True, comment=f"{subject} already match")
         elif test or result["applied"] is True:
             action = "would change" if test else "updated and verified"
             service = result["service_name"]
             ret.update(result=None if test else True, changes=result["changes"],
-                       comment=f"TCP bindings {action}; restart {service} separately to activate")
+                       comment=f"{subject} {action}; restart {service} separately to activate")
     except Exception:
         return ret
     return ret

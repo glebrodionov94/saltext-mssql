@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import uuid
+from contextlib import ExitStack
 from contextlib import closing
 from importlib.machinery import PathFinder
 from importlib.metadata import distribution
@@ -227,6 +228,12 @@ def verify_wheel(args):
     return package
 
 
+def local_target(instance):
+    if instance.upper() == "MSSQLSERVER":
+        return "MSSQLSERVER", "localhost"
+    return "MSSQL$" + instance, "localhost\\" + instance
+
+
 def environment(args, api, report):
     data = api.discover()
     if data["result"] is not True:
@@ -246,8 +253,18 @@ def environment(args, api, report):
         driver=args.driver,
         trust_lab_certificate=args.trust_lab_certificate,
     )
+    if args.lane == "service-down":
+        service, server = local_target(args.instance)
+        require(target["name"].isascii())
+        for field, value in (("service_name", service), ("server", server)):
+            require(target[field].isascii() and target[field].upper() == value.upper())
+        require(isinstance(target["instance_id"], str) and target["instance_id"].strip())
+        for field in ("instance_id", "service_name", "server"):
+            require(sum(row[field].upper() == target[field].upper() for row in items) == 1)
+        if not target.get("endpoints") or target["endpoints"].get("shared_memory") is not True:
+            raise Unavailable
     expected = "stopped" if args.lane == "service-down" else "running"
-    if target["service_state"] != expected:
+    if target.get("service_state") != expected:
         raise Unavailable
     if args.lane == "driver-missing":
         if data["driver_status"] == "unavailable" or driver in data["odbc_drivers"]:
@@ -295,6 +312,66 @@ def statement_timeout(args, api, report):
     report["recovery"] = "verified"
 
 
+def stopped_ping(args, api, provider, driver, report):
+    """Keep one local SCM handle open across a shared-memory-only login attempt."""
+    import win32service as scm
+
+    service, server = local_target(args.instance)
+    trust = "yes" if args.trust_lab_certificate else "no"
+    expected = (
+        f"DRIVER={{{driver}}};SERVER={{{server}}};DATABASE={{master}};Encrypt=yes;"
+        f"TrustServerCertificate={trust};Connection Timeout=2;APP=saltext-mssql;"
+        "Trusted_Connection=yes;"
+    )
+    original = provider.connect
+    attempts = 0
+    state = None
+
+    def local_login(connection, *, timeout, autocommit):
+        nonlocal attempts, state
+        attempts += 1
+        require(attempts == 1 and connection == expected and timeout == 2 and autocommit is True)
+        # Do not let the driver resolve localhost over TCP or named pipes.
+        local = expected.replace("SERVER={localhost", "SERVER={lpc:.")
+        try:
+            handle = original(local, timeout=2, autocommit=True)
+        except provider.Error as exc:
+            state = exc.args[0] if exc.args else None
+            raise
+        # Even if the service started, never hand a session to ping for a query.
+        handle.close()
+        raise Refused
+
+    def stopped(handle):
+        code = scm.QueryServiceStatus(handle)[1]
+        return type(code) is int and code == scm.SERVICE_STOPPED
+
+    report["stage"] = "service-check"
+    with ExitStack() as stack:
+        try:
+            manager = scm.OpenSCManager(None, None, scm.SC_MANAGER_CONNECT)
+            stack.callback(scm.CloseServiceHandle, manager)
+            handle = scm.OpenService(manager, service, scm.SERVICE_QUERY_STATUS)
+            stack.callback(scm.CloseServiceHandle, handle)
+            ready = stopped(handle)
+        except Exception:
+            raise Unavailable from None
+        if not ready:
+            raise Unavailable
+        report["stage"] = "negative-ping"
+        provider.connect = local_login
+        try:
+            result = api.ping(args.instance, timeout=2)
+        finally:
+            provider.connect = original
+        report["stage"] = "service-recheck"
+        require(stopped(handle))
+        report["stage"] = "negative-ping"
+        negative(args.lane, result)
+        require(attempts == 1 and state == result["sqlstate"])
+    report.update(sqlstate=state, service_state="stopped", transport="shared-memory", writes=0)
+
+
 def native(args, report):
     require(sys.platform == "win32" and not any(k in os.environ for k in CI_KEYS))
     import win32api
@@ -314,7 +391,10 @@ def native(args, report):
     cfg = {"driver": driver, "trust_server_certificate": args.trust_lab_certificate}
     instance = args.instance
     api.__pillar__ = {"win_mssql": {"instances": {instance: cfg}}}
-    if args.lane in ("driver-missing", "service-down", "timeout"):
+    if args.lane == "service-down":
+        stopped_ping(args, api, pyodbc, driver, report)
+        return True
+    if args.lane in ("driver-missing", "timeout"):
         report["stage"] = "negative-ping"
         negative(args.lane, api.ping(instance, timeout=2))
         return True

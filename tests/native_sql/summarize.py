@@ -75,6 +75,14 @@ def valid_evidence(row):
         return False
     if lane == "database" and row.get("cleanup") != "verified":
         return False
+    if lane == "service-down" and (
+        row.get("service_state") != "stopped"
+        or row.get("transport") != "shared-memory"
+        or row.get("sqlstate") not in ("08001", "HYT00", "HYT01")
+        or type(row.get("writes")) is not int
+        or row["writes"] != 0
+    ):
+        return False
     if lane == "statement-timeout" and (
         row.get("sqlstate") not in ("HYT00", "S1T00") or row.get("recovery") != "verified"
     ):

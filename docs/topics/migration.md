@@ -41,6 +41,25 @@ fabrikam_database:
     - compatibility_level: 130
 ```
 
+Save the example as `migration/fabrikam.sls` under the approved file root.
+For a Minion called `sql-lab`, use these read and preview steps **one at a
+time** from the Master. Substitute the exact Minion ID and instance throughout.
+
+```bash
+salt 'sql-lab' win_mssql.server_info instance_name=DSC
+salt 'sql-lab' win_mssql.database_list instance_name=DSC detailed=True
+salt 'sql-lab' state.show_sls migration.fabrikam
+salt 'sql-lab' state.apply migration.fabrikam test=True
+```
+
+Compare the engine build and visible databases with the DBA's inventory.
+If `Fabrikam` exists, confirm its identity and current level before accepting
+any change. A visible database already at 130 should produce `result: true`
+and `changes: {}`. If it is unexpectedly missing, investigate visibility;
+do **not** approve a creation plan. For an intended change, follow the
+[apply and rollback checks](operations.md#before-any-write). Stage
+[database options](database-options.md) only after the database exists.
+
 `RecoveryModel` maps to `recovery_model`, `OwnerName` to `owner`. Omit
 unmanaged properties. Unlike the full [upstream class](https://github.com/dsccommunity/SqlServerDsc/blob/e7eef6a22ee8ed56ef55cb9d316322c1e84d8c21/source/Classes/020.SqlDatabase.ps1), this state
 does not model `CatalogCollation` or `IsLedger`. `collation` is creation-only;
@@ -73,10 +92,36 @@ only against approved targets, following the [runbook](operations.md).
 | SqlLogin, SqlDatabaseUser, SqlRole, SqlDatabaseRole | [Principal states](principals.md) reconcile explicit login defaults and SQL policy, user mappings, schema, role ownership and direct membership. Omitted properties stay unmanaged on existing objects. Enabling a login is separate. A password profile is for creation, not rotation. Review `allow_remap`, `allow_remove` and `allow_drop` separately. |
 | SqlPermission and related scopes | [Direct rows](permissions.md), not effective rights. Additive by default. Exact replacement requires all three lists and `allow_revoke: true`; delegation changes may need `allow_cascade: true`. Review downstream effects separately. |
 | SqlScriptQuery, SqlScript | [Bound script markers](scripts.md) support a limited Get/Test/Set contract, not arbitrary batches. For [SQL calls](query.md), `win_mssql.query` accepts a restricted SELECT under `saltext_mssql_reader` in the exact database. Provision that user and scoped rights first. Never substitute `win_mssql.execute` on refusal: it runs immediately as the connection login with `confirm=True`. |
-| SqlAlwaysOnService, SqlAG, SqlWaitForAG | [Stage by current role](always-on.md). Visibility and role checks do not prove synchronization. No automatic failover, database copy or cluster provisioning. |
-| SqlReplication, SqlRS, SqlRSSetup | [Dedicated local distribution and standalone reporting](distribution-reporting.md) only. No subscription reconciliation, shared Distributor, report scale-out or adoption of existing catalogs. |
+| SqlAlwaysOnService, SqlAG, SqlWaitForAG | [Stage by current role](always-on.md). Visibility and role checks do not prove synchronization. Check [database readiness](ag-readiness.md) separately on each node. No automatic failover, database copy or cluster provisioning. |
+| SqlReplication, SqlRS, SqlRSSetup | [Dedicated local distribution and standalone reporting](distribution-reporting.md) only. No subscription reconciliation, shared Distributor or report scale-out. Do not use catalog creation to adopt an existing database. |
+| SqlProtocolTcpIp | Distinguish protocol and `IPAll` settings (`win_mssql_protocol_tcpip.managed`) from individual `IPn` groups. Use [per-IP bindings](network.md) only for an existing active address in per-IP mode. Pin `instance_id` and `ip_address`; a registry change is not a service restart. |
+| SqlAuditSpecification | Map `ActionGroupsInclude` and `ActionGroupsExclude` to `add_groups` and `remove_groups` for [incremental edits](audit.md#incremental-specification-groups) on an existing disabled specification. Removal requires `allow_remove: true` even in preview. A full `actions` list describes the entire set. |
 | Files and filegroups | [Storage](storage.md) is a separate state on an existing database. Map logical names to local paths and explicit sizes. No shrink, rename or relocation. Omission does not delete files. |
 | Backup and Agent | Use [dedicated Agent policies](backup-policy.md), not Task Scheduler. Keep [restore chains](restore.md) out of highstate. Plan a new name, explicit media order and a new path per logical file. No overwrite or automatic resume. |
+
+## Moving a standalone report server policy
+
+Keep [installation and catalog creation](distribution-reporting.md) separate
+from changes to an initialized product. For an existing SSRS installation,
+first compare `win_mssql_rs_catalog.info` with the local catalog binding.
+This separate SLS proposes a **catalog query** timeout in seconds, not a
+report data source timeout. Run the Salt preview first; `confirm: false`
+blocks a real change until the reviewed SLS explicitly allows it.
+
+```yaml
+report_catalog_query_timeout:
+  win_mssql_rs_catalog.timeouts:
+    - name: SSRS
+    - query_timeout: 60
+    - confirm: false
+```
+
+Keep the logon timeout unmanaged and verify both values after any change.
+Use `name: PBIRS` only for that product. Do not copy a DSC restart into
+highstate: `win_mssql_rs_ops.running` maintains Windows service status,
+`win_mssql_rs_ops.web_service` controls a separate flag and
+`win_mssql_rs_ops.restart` is a one-shot execution call. See the
+[reporting runbook](operations.md#replication-and-reporting).
 
 ## Public loader reference
 
@@ -99,13 +144,14 @@ for example `win_mssql_agent_job.step_present`, not a nested function path.
 | [Signing principals and login language](identity.md) | `win_mssql_identity` | `win_mssql_identity` |
 | [Scoped database settings](database-options.md) | `win_mssql_database_options` | `win_mssql_database_options` |
 | [Bound SQL markers](scripts.md) | `win_mssql_script` | `win_mssql_script` |
-| [Network inventory and plans](network.md) | `win_mssql_network` | - |
+| [Network inventory and per-IP bindings](network.md) | `win_mssql_network` | `win_mssql_network` |
 | [Report package review](rs-package.md) | `win_mssql_rs_package` | - |
 | [Report URL and binding review](rs-web.md) | `win_mssql_rs_web` | - |
-| [Report catalog preflight](rs-catalog.md) | `win_mssql_rs_catalog` | - |
+| [Report catalog checks and timeouts](rs-catalog.md) | `win_mssql_rs_catalog` | `win_mssql_rs_catalog` |
 | [Report key operation preflight](rs-keys.md) | `win_mssql_rs_keys` | - |
-| [Report identities and SMTP review](rs-identity.md) | `win_mssql_rs_identity` | - |
-| [Report diagnostics](rs-ops.md) | `win_mssql_rs_ops` | - |
+| [Report identities, SMTP review and unattended account removal](rs-identity.md) | `win_mssql_rs_identity` | `win_mssql_rs_identity` |
+| [Report diagnostics, execution counts and service controls](rs-ops.md) | `win_mssql_rs_ops` | `win_mssql_rs_ops` |
+| [Local AG database readiness](ag-readiness.md) | `win_mssql_readiness` | - |
 | [AG routing review](routing.md) | `win_mssql_routing` | - |
 | [Files and filegroups](storage.md) | `win_mssql_storage` | `win_mssql_storage` |
 | [Options](configuration.md) | `win_mssql_configuration` | `win_mssql_configuration`, `win_mssql_memory`, `win_mssql_maxdop` |
@@ -115,7 +161,7 @@ for example `win_mssql_agent_job.step_present`, not a nested function path.
 | Permissions | `win_mssql_permission` | `win_mssql_permission`, `win_mssql_database_permission`, `win_mssql_database_object_permission`, `win_mssql_endpoint_permission` |
 | [Audit](audit.md) | `win_mssql_audit` | `win_mssql_audit` |
 | [Agent](agent-jobs.md) | `win_mssql_agent` | `win_mssql_agent_job`, `win_mssql_agent_schedule`, `win_mssql_agent_operator`, `win_mssql_agent_alert`, `win_mssql_agent_notification`, `win_mssql_agent_failsafe` |
-| [Restore chains](restore.md) | `win_mssql_restore` | None (one-shot action) |
+| [Backup file lists and restore chains](restore.md) | `win_mssql_restore` | None (one-shot action) |
 | [Backup](backup-policy.md) | `win_mssql_backup`, `win_mssql_backup_policy` | `win_mssql_backup`, `win_mssql_backup_policy`, `win_mssql_backup_schedule` |
 | Availability | `win_mssql`, `win_mssql_ha` | `win_mssql_always_on`, `win_mssql_endpoint`, `win_mssql_ag`, `win_mssql_ag_database`, `win_mssql_ag_replica`, `win_mssql_ag_listener` |
 | Distribution and reporting | `win_mssql_replication`, `win_mssql_reporting` | `win_mssql_replication`, `win_mssql_reporting` |
@@ -129,12 +175,11 @@ for example `win_mssql_agent_job.step_present`, not a nested function path.
 
 **Grain:** `win_mssql` (local facts, not live SQL).
 **Master runner:** `win_mssql` (`inventory`, `status`, `compliance`).
-**Minion returner:** local JSONL summary. The module declares `win_mssql`,
-but the [installed loader checks](loader-checks.md) record `win_mssql_mod.returner`.
-Check the loaded key and a harmless return on your exact Salt build before
-using `--return`. The configuration key is `win_mssql.returner.path`.
+**Minion returner:** `win_mssql.returner` writes a local JSONL summary.
+Use `--return win_mssql` with a protected `win_mssql.returner.path`.
+Verify a harmless return on the installed build using the
+[loader checks](loader-checks.md) and [fleet example](fleet.md).
 
-The runner's
-`inventory` dispatches the Minion execution function of the same name;
+The `inventory` runner calls the Minion execution function of the same name;
 see [fleet results](fleet.md). [Reactor examples](examples.md) use Salt's
 standard Reactor, not a new loader.
