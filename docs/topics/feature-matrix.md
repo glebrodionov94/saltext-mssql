@@ -2,6 +2,8 @@
 
 This matrix is the traceability contract for the complete 1.0.0 scope. It maps
 upstream SqlServerDsc resource families to the intended `win_mssql` API.
+Use [resource ownership](architecture.md#resource-ownership) to distinguish
+formula policy from the extension API. A mapping does not imply DSC parity.
 Inspect upstream implementation code, schemas, examples, and tests before
 declaring each row complete. See the [pinned coverage ledger](../coverage/README.md),
 [local native qualification](native-qualification.md) and [external lab gates](lab-gates.md).
@@ -24,7 +26,7 @@ declaring each row complete. See the [pinned coverage ledger](../coverage/README
 | [SQL Agent email subscriptions](agent.md) | `win_mssql_agent_notification.email_present/email_absent` | Initial implementation (extension) |
 | SQL Agent Jobs / Steps / Schedules | `win_mssql_agent_job.*`, `win_mssql_agent_schedule.*` | [Initial implementation](agent-jobs.md) (local jobs, T-SQL, bounded history, once, daily, weekly, monthly and sub-day schedules) |
 | SqlAlias | `win_mssql_alias.present/absent` | [Initial implementation](instance-settings.md) |
-| SqlConfiguration | `win_mssql_configuration.managed` | Numeric ODBC reads; temporary advanced flag cleanup and verification. Serialize changes: RECONFIGURE is instance-wide. On failure check the target before retrying; manual_intervention_required refers to flag restoration only. |
+| SqlConfiguration | `win_mssql_configuration.managed` | [Numeric options](configuration.md); temporary advanced flag cleanup and verification. The state reports restart needs instead of accepting `RestartService` or `RestartTimeout`. Serialize changes: RECONFIGURE is instance-wide. On failure check the target before retrying; manual_intervention_required refers to flag restoration only. |
 | Local SQL facts | `win_mssql_facts` | [Scope and guards](facts.md) |
 | New backup media | `win_mssql_media` | [Scope and guards](media.md) |
 | Sizing preview | `win_mssql_sizing` | [Scope and guards](sizing.md) |
@@ -60,7 +62,7 @@ declaring each row complete. See the [pinned coverage ledger](../coverage/README
 | SqlProtocol | `win_mssql_protocol.managed` | Initial implementation |
 | SqlProtocolTcpIp | `win_mssql_protocol_tcpip.managed` | Initial implementation |
 | SqlRS | `win_mssql_reporting.managed/catalog_present` | [Initial implementation](distribution-reporting.md) (native web settings and fresh local catalog) |
-| SqlRSSetup | `win_mssql_reporting.installed` | [Initial implementation](distribution-reporting.md) (standalone Developer and Evaluation installation) |
+| SqlRSSetup | `win_mssql_reporting.installed` | [Existing standalone SSRS/PBIRS installer](distribution-reporting.md) (Developer or Evaluation only). Not Database Engine setup. |
 | SqlReplication | `win_mssql_replication.present/absent`, `win_mssql_replication.report` | [Initial implementation](distribution-reporting.md) (dedicated local distribution and local report; configured topology pending) |
 | SqlRole | `win_mssql_role.present/absent/member_present/member_absent` | [Explicit drift and membership](principals.md); SQL 2019 lab |
 | SqlScript | `win_mssql.execute` | [Restricted reads, confirmed writes and statement timeouts](query.md) |
@@ -70,8 +72,8 @@ declaring each row complete. See the [pinned coverage ledger](../coverage/README
 | ODBC profiles | `win_mssql` | [Local TLS and Pillar contract](security.md); synthetic SDB backend |
 | Identity and rights | win_mssql.prerequisites | [Read-only scoped permission checks](security.md) |
 | Local inventory | win_mssql grain / discover / inventory | [Local facts and live probes](#local-inventory) |
-| SqlSetup | Excluded: installs SQL Server Database Engine | Excluded by design |
-| Windows service status/control | `win_mssql_windows.service_status/service_control`, `win_mssql_service.running/stopped` | Initial implementation |
+| SqlSetup | Separate formula: `pkg.installed` / `pkg.removed` | Database Engine setup is excluded by design, not a missing extension API. |
+| Windows service status/control | `win_mssql_windows.service_status/service_control`, `win_mssql_service.running/stopped` | Explicit local controls. The formula owns restart approval and timing; configuration states do not call `service_control` to activate options. |
 | SqlTraceFlag | `win_mssql_trace_flag.managed` | [Initial implementation](instance-settings.md) |
 | SqlWindowsFirewall | `win_mssql_firewall.present/absent` | [Initial implementation](windows-host.md) |
 | Backup file inventory | `win_mssql_restore.file_list` | [Read-only set metadata](restore.md); no verification or restore |

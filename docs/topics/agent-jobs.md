@@ -99,6 +99,11 @@ email subscription changes also hold catalog locks from lookup through
 verification. Registry-backed fail-safe settings are not transactional.
 Multiserver jobs and non-T-SQL steps are outside this implementation.
 
+If rollback also fails after a statement, verification or commit error, the
+state comment reports the primary failure and `rollback outcome uncertain`.
+Empty changes do not prove that nothing was written. Salt does not replay the
+write. Inspect the affected resources on the same instance before retrying.
+
 ## Calendar modes and history
 
 | frequency | SQL Agent type | Additional inputs |

@@ -351,6 +351,9 @@ def agent_jobs(instance_name="MSSQLSERVER"):
     """
     Read SQL Agent jobs and most recent outcome from msdb.
 
+    Return jobs with a stable job_id and the original last_run_message.
+    Treat this history text as sensitive; the Agent beacon omits it.
+
     CLI Example:
 
     .. code-block:: bash
@@ -358,7 +361,8 @@ def agent_jobs(instance_name="MSSQLSERVER"):
         salt-call --local win_mssql.agent_jobs
     """
     sql = """
-        SELECT j.name, j.enabled, j.date_created, j.date_modified,
+        SELECT CONVERT(char(36), j.job_id) AS job_id,
+               j.name, j.enabled, j.date_created, j.date_modified,
                h.run_status AS last_run_status, h.run_date AS last_run_date,
                h.run_time AS last_run_time, h.message AS last_run_message
         FROM msdb.dbo.sysjobs AS j

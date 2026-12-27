@@ -6,6 +6,7 @@ from datetime import datetime as _datetime
 from saltext.mssql.utils import _agent_plans as _plans
 from saltext.mssql.utils._agent_plans import _text
 from saltext.mssql.utils._connection import connect
+from saltext.mssql.utils._odbc import ODBCError
 from saltext.mssql.utils._platform import is_windows
 from saltext.mssql.utils._sql import execute_query
 
@@ -141,6 +142,35 @@ def _execute(conn, proc, arguments):
             pass
 
 
+def _rollback(conn, primary, phase):
+    try:
+        conn.rollback()
+    except Exception:
+        # Re-raise the original ODBC error so close still recognizes its session.
+        if isinstance(primary, ODBCError):
+            primary.rollback_uncertain = True
+        else:
+            message = f"SQL Agent {phase} failed; rollback outcome uncertain"
+            raise _RollbackUncertain(message) from None
+
+
+class _RollbackUncertain(RuntimeError):
+    """Safe fallback for a non-ODBC failure during a transaction."""
+
+
+def _failure(exc, step=False):
+    if isinstance(exc, ODBCError) and getattr(exc, "rollback_uncertain", False):
+        category = exc.classification or (exc.args[0] if len(exc.args) == 2 else None)
+        detail = f" ({category})" if category else ""
+        message = f"{exc}{detail}; rollback outcome uncertain"
+    elif step and type(exc) not in (ValueError, PermissionError, _RollbackUncertain):
+        # A driver error may echo a statement or parameter, including a step command.
+        message = "SQL Agent step operation failed"
+    else:
+        message = str(exc)
+    return {"result": False, "changes": {}, "error": message}
+
+
 def _capabilities(conn):
     caps = execute_query(conn, _CAPABILITIES)["rows"][0]
     if (caps["major"] or 0) < 11 or caps["engine"] not in (2, 3):
@@ -181,17 +211,20 @@ def _run(kind, keys, instance_name, ensure="info", *, confirm=False, test=False,
                 if kind == "notification" and current is None:
                     comment += " once both the alert and operator exist"
                 return {"result": None, "changes": changes, "comment": comment}
+            phase = "statement"
             try:
                 _execute(conn, proc, {**keys, **(desired or {})})
+                phase = "verification"
                 if _diff(kind, _read(conn, kind, keys), desired):
                     raise RuntimeError(f"SQL Agent {kind} verification failed after {action}")
+                phase = "commit"
                 conn.commit()
-            except Exception:
-                conn.rollback()
+            except Exception as exc:
+                _rollback(conn, exc, phase)
                 raise
             return {"result": True, "changes": changes, "comment": f"Applied {kind} {action}"}
     except Exception as exc:  # Salt execution modules return structured failures.
-        return {"result": False, "changes": {}, "error": str(exc)}
+        return _failure(exc)
 
 
 def operator_info(name, instance_name="MSSQLSERVER"):
@@ -321,6 +354,7 @@ def _apply_plan(conn, plan, planner, ensure, options):
     # Job creation and local targeting must commit together. Registry changes
     # (fail-safe configuration) do not participate in SQL transactions.
     transactional = planner is not _plans.failsafe
+    phase = "statement"
     try:
         for proc, params in plan.calls:
             _execute(conn, proc, params)
@@ -328,6 +362,7 @@ def _apply_plan(conn, plan, planner, ensure, options):
             # The create-only default becomes unmanaged on a later invocation,
             # but must still be verified before committing this transaction.
             options = {**options, "enabled": plan.changes["enabled"]["new"]}
+        phase = "verification"
         after = planner(conn, ensure, **options)
         # A missing link alone cannot prove detach retained both endpoints.
         if (
@@ -337,10 +372,11 @@ def _apply_plan(conn, plan, planner, ensure, options):
         ):
             raise RuntimeError("SQL Agent post-write verification failed")
         if transactional:
+            phase = "commit"
             conn.commit()
-    except Exception:
+    except Exception as exc:
         if transactional:
-            conn.rollback()
+            _rollback(conn, exc, phase)
         raise
 
 
@@ -377,10 +413,7 @@ def _resource(planner, instance_name, ensure, confirm=False, test=False, **optio
             _apply_plan(conn, plan, planner, ensure, options)
             return {"result": True, "changes": plan.changes, "comment": f"Updated SQL Agent {kind}"}
     except Exception as exc:
-        # A driver error may echo a statement or parameter, including a step command.
-        if planner is _plans.step and type(exc) not in (ValueError, PermissionError):
-            return {"result": False, "changes": {}, "error": "SQL Agent step operation failed"}
-        return {"result": False, "changes": {}, "error": str(exc)}
+        return _failure(exc, step=planner is _plans.step)
 
 
 def failsafe_info(instance_name="MSSQLSERVER"):

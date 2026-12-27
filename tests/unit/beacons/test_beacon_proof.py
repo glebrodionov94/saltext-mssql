@@ -7,7 +7,54 @@ import pytest
 from saltext.mssql.beacons import win_mssql_agent_mod as agent
 from saltext.mssql.beacons import win_mssql_backup_mod as backup
 from saltext.mssql.beacons import win_mssql_s3_mod as s3
+from saltext.mssql.modules import win_mssql_mod as mssql
 from saltext.mssql.utils import _health, _monitoring
+
+
+JOB_ID = "aaaaaaaa-1111-2222-3333-444444444444"
+OTHER_ID = "bbbbbbbb-1111-2222-3333-444444444444"
+
+
+def test_job_history_only_in_explicit_query(monkeypatch, caplog):
+    marker = "SYNTHETIC_HISTORY_SENTINEL"
+    job = dict(job_id=JOB_ID, name="nightly", enabled=1, last_run_status=0,
+               last_run_message=marker)
+    query = Mock(return_value={"rows": [job]})
+    monkeypatch.setattr(mssql, "_query", query)
+    assert mssql.agent_jobs()["jobs"][0]["last_run_message"] == marker
+    assert "CONVERT(char(36), j.job_id) AS job_id" in query.call_args.args[0]
+    assert "h.message AS last_run_message" in query.call_args.args[0]
+    bind(monkeypatch, agent, "agent_jobs", mssql.agent_jobs())
+    events = agent.beacon([])
+    assert marker not in repr((events, agent.__context__, caplog.text))
+    assert events == [{"tag": "MSSQLSERVER/job/nightly/failed", "instance_name": "MSSQLSERVER",
+                       "job_name": "nightly", "last_run_status": 0}]
+
+
+def test_job_rename_does_not_replay_failure(monkeypatch):
+    job = dict(job_id=JOB_ID, name="nightly", enabled=1, last_run_status=0)
+    bind(monkeypatch, agent, "agent_jobs", dict(result=True, jobs=[job]))
+    assert agent.beacon([])
+    job["name"] = "renamed"
+    assert not agent.beacon([])
+
+
+def test_recreated_job_emits_first_failure(monkeypatch):
+    job = dict(job_id=JOB_ID, name="nightly", enabled=1, last_run_status=0)
+    bind(monkeypatch, agent, "agent_jobs", dict(result=True, jobs=[job]))
+    assert agent.beacon([])
+    job["job_id"] = OTHER_ID
+    assert agent.beacon([])
+    assert not agent.beacon([])
+
+
+@pytest.mark.parametrize("identity", [None, 42, "invalid"])
+def test_job_invalid_identity_is_ignored(monkeypatch, identity):
+    job = dict(name="nightly", enabled=1, last_run_status=0)
+    if identity is not None:
+        job["job_id"] = identity
+    bind(monkeypatch, agent, "agent_jobs", dict(result=True, jobs=[job]))
+    assert not agent.beacon([])
 
 
 def bind(monkeypatch, beacon, key, result):
@@ -19,7 +66,7 @@ def bind(monkeypatch, beacon, key, result):
 
 @pytest.mark.parametrize("unknown", [None, 2, 3, 4, 9, True, 1.0, "1"])
 def test_job_failure_rearmed_only_by_success(monkeypatch, unknown):
-    job = dict(name="nightly", enabled=1, last_run_status=0)
+    job = dict(job_id=JOB_ID, name="nightly", enabled=1, last_run_status=0)
     bind(monkeypatch, agent, "agent_jobs", dict(result=True, jobs=[job]))
     assert agent.beacon([])[0]["tag"] == "MSSQLSERVER/job/nightly/failed"
     job["last_run_status"] = unknown
@@ -33,7 +80,7 @@ def test_job_failure_rearmed_only_by_success(monkeypatch, unknown):
 
 
 def test_job_rows_and_named_policies_are_independent(monkeypatch):
-    job = dict(name="nightly", enabled=1, last_run_status=False)
+    job = dict(job_id=JOB_ID, name="nightly", enabled=1, last_run_status=False)
     result = dict(result=True, jobs=[job])
     bind(monkeypatch, agent, "agent_jobs", result)
     assert not agent.beacon([])
@@ -45,7 +92,7 @@ def test_job_rows_and_named_policies_are_independent(monkeypatch):
 
 
 def test_quoted_false_does_not_enable_disabled_jobs(monkeypatch):
-    job = dict(name="disabled", enabled=0, last_run_status=0)
+    job = dict(job_id=JOB_ID, name="disabled", enabled=0, last_run_status=0)
     query = bind(monkeypatch, agent, "agent_jobs", dict(result=True, jobs=[job]))
     config = [{"include_disabled": "false"}]
     assert not agent.validate(config)[0]
@@ -209,11 +256,13 @@ def test_s3_truncated_read_is_not_proof_of_absence(monkeypatch):
 
 
 def test_ambiguous_jobs_cannot_rearm_or_hide_other_failures(monkeypatch):
-    job = dict(name="nightly", enabled=1, last_run_status=0)
+    job = dict(job_id=JOB_ID, name="nightly", enabled=1, last_run_status=0)
     result = dict(result=True, jobs=[job])
     bind(monkeypatch, agent, "agent_jobs", result)
     assert agent.beacon([])
-    result["jobs"] = [dict(job, last_run_status=1), job, dict(job, name="weekly")]
+    result["jobs"] = [
+        dict(job, last_run_status=1), job, dict(job, job_id=OTHER_ID, name="weekly"),
+    ]
     assert [e["job_name"] for e in agent.beacon([])] == ["weekly"]
     result["jobs"] = [job]
     assert not agent.beacon([])

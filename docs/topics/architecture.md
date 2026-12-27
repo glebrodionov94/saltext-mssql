@@ -13,12 +13,38 @@ registry and connects locally using Microsoft ODBC Driver 18 or 17.
 
 - No SQL Server Database Engine installation, upgrade, patch, repair, or removal.
 - No remote SQL Server connections or PowerShell Remoting.
-- No PowerShell DSC or SqlServerDsc runtime dependency.
 - Windows Integrated Authentication is the default.
 - SQL Authentication is opt-in and credentials belong in Pillar/SDB.
 - Windows services, registry, firewall, certificate store, and Failover Cluster operations use local Windows interfaces.
 - S3 backup/restore is delegated to the SQL Server native S3-compatible backup connector only when supported by the installed build.
 - No S3 SDK, CLI, uploader, or custom S3 protocol implementation is included.
+
+## Resource ownership
+
+Use the [pinned SqlServerDsc revision](../coverage/README.md) as a behavioral
+reference, not a runtime dependency. Compare what Get reads, what Test treats
+as drift and what Set changes. Salt uses native Python execution modules and
+states, not DSC calls. The [porting matrix](feature-matrix.md) describes the
+scope, not a promise of identical parameters or side effects.
+
+- **Packages:** In a separate formula, use `pkg.installed` for the Database
+  Engine and ODBC driver with validated Winrepo definitions. Keep `pkg.removed`
+  in a separate, opt-in workflow. Do not remove an instance unless the uninstall
+  command uniquely targets it; a package entry alone cannot distinguish
+  side-by-side instances. A package preview does not provision SQL Server.
+- **SQL settings:** The formula selects desired values. Let `win_mssql_*`
+  states compare, apply and verify them. Give each setting one owner: use
+  either `win_mssql_maxdop.managed` or `win_mssql_configuration.managed` for
+  MAXDOP, and do not duplicate SQL port changes with registry states.
+- **Restarts:** The formula schedules an approved restart and checks SQL
+  readiness and active values afterwards. Do not restart on a generic `watch`:
+  a [static option](configuration.md) can still require a restart on a repeat
+  with empty `changes`. Leave clustered services to the cluster owner.
+
+Existing service controls and the [standalone report server installer](distribution-reporting.md)
+remain available. Do not combine them with another state managing the same
+service or package. Before switching owners, verify the replacement's safeguards
+and keep the previous owner disabled unless rolling back.
 
 ## Salt loader naming
 

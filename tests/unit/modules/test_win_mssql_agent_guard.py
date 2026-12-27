@@ -8,6 +8,7 @@ from saltext.mssql.states import win_mssql_agent_job_mod as job
 from saltext.mssql.states import win_mssql_agent_operator_mod as operator
 from saltext.mssql.states import win_mssql_agent_schedule_mod as schedule
 from saltext.mssql.utils import _agent_plans as plans
+from saltext.mssql.utils import _odbc
 
 
 class AgentGuardTests(unittest.TestCase):
@@ -47,6 +48,56 @@ class AgentGuardTests(unittest.TestCase):
         self.reads.append((sql, conn.autocommit))
         row = self.rows.pop(0)
         return {"rows": [row.copy()] if row else []}
+
+    def test_statement_denial_and_failed_rollback(self):
+        self.rows = [None]
+        self.cursor.execute.side_effect = RuntimeError(
+            "42000",
+            "[42000] [Microsoft][ODBC Driver 18 for SQL Server][SQL Server]"
+            "private statement (229) (SQLExecDirectW)",
+        )
+        self.conn.rollback.side_effect = RuntimeError("private rollback")
+        with patch.object(agent, "connect", return_value=_odbc._Connection(self.conn)) as connect:
+            result = agent.manage_operator("Ops", confirm=True)
+        connect.assert_called_once()
+        self.cursor.execute.assert_called_once()
+        self.conn.commit.assert_not_called()
+        self.conn.rollback.assert_called_once()
+        self.assertIs(result["result"], False)
+        self.assertEqual(result["changes"], {})
+        self.assertNotIn("private", str(result))
+        self.assertIn("ODBC statement failed", result["error"])
+        self.assertIn("permission_denied", result["error"])
+        self.assertIn("rollback outcome uncertain", result["error"])
+
+    def test_verification_and_failed_rollback(self):
+        self.rows = [None, dict(self.parent, enabled=True)]
+        self.conn.rollback.side_effect = RuntimeError("private rollback")
+        result = job.present("J")
+        self.assertIs(result["result"], False)
+        self.assertEqual(result["changes"], {})
+        self.assertEqual(
+            result["comment"], "SQL Agent verification failed; rollback outcome uncertain"
+        )
+        self.assertEqual(self.cursor.execute.call_count, 2)
+        self.conn.commit.assert_not_called()
+        self.conn.rollback.assert_called_once()
+
+    def test_job_commit_and_failed_rollback(self):
+        self.rows = [None, self.parent]
+        self.conn.commit.side_effect = RuntimeError("private commit")
+        self.conn.rollback.side_effect = RuntimeError("private rollback")
+        with patch.object(agent, "connect", return_value=_odbc._Connection(self.conn)) as connect:
+            result = job.present("J")
+        connect.assert_called_once()
+        self.assertEqual(self.cursor.execute.call_count, 2)
+        self.conn.commit.assert_called_once()
+        self.conn.rollback.assert_called_once()
+        self.assertIs(result["result"], False)
+        self.assertEqual(result["changes"], {})
+        self.assertNotIn("private", str(result))
+        self.assertIn("ODBC commit failed", result["comment"])
+        self.assertIn("rollback outcome uncertain", result["comment"])
 
     def test_owner_drift_on_existing_link(self):
         for preview in (True, False):
