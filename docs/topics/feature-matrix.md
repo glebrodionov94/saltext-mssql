@@ -43,6 +43,7 @@ declaring each row complete.
 | SqlScriptQuery | `win_mssql.query` | Initial implementation |
 | SqlSecureConnection | `win_mssql_secure_connection.managed/absent` | [Initial implementation](windows-host.md) |
 | SqlServiceAccount | `win_mssql_service_account.managed` | [Initial implementation](windows-host.md) |
+| Identity and rights | win_mssql.prerequisites | [Read-only scoped permission checks](security.md#read-only-permission-preflight) |
 | Local inventory | win_mssql grain / discover / inventory | [Local facts and live probes](#local-inventory) |
 | SqlSetup | Excluded: installs SQL Server Database Engine | Excluded by design |
 | Windows service status/control | `win_mssql_windows.service_status/service_control`, `win_mssql_service.running/stopped` | Initial implementation |
