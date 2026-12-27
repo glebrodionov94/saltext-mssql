@@ -1,5 +1,6 @@
 """Local health beacon policies and sanitized event contracts."""
 from concurrent.futures import Future
+from datetime import datetime
 from importlib import import_module
 from unittest.mock import Mock
 
@@ -7,9 +8,10 @@ import pytest
 
 from saltext.mssql.utils import _monitoring
 
+NOW = datetime(2026, 1, 1)
 CASES = [
     ("ag", "PrivateAG", (1, 0), (1, 2)),
-    ("replication", 55, (60000, 1), (12, 1)),
+    ("replication", 55, (60000, NOW, 3, NOW), (12, NOW, 3, NOW)),
     ("endpoint", "PrivateEndpoint", (1,), (0,)),
     ("security", "xp_cmdshell", (1,), (0,)),
     ("audit", "PrivateAudit", (1, 2), (1, 1)),
@@ -65,7 +67,7 @@ def test_replication_stale_and_invalid_database():
     beacon = import_module("saltext.mssql.beacons.win_mssql_replication_mod")
     assert not beacon.validate([{"target": 1}, {"distribution_database": "a].remote"}])[0]
     opts = _monitoring._options("replication", [{"target": 1}])
-    events = _monitoring._events("replication", opts, {}, {"instance": (0, 301)})
+    events = _monitoring._events("replication", opts, {}, {"instance": (0, 301, 3)})
     assert events[0]["status"] == "unavailable"
 
 

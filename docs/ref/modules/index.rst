@@ -44,3 +44,4 @@ _________________
     win_mssql_rs_ops_mod
     win_mssql_rs_package_mod
     win_mssql_rs_web_mod
+    win_mssql_readiness_mod

@@ -249,10 +249,10 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn(_SECRET, str(data))
         self.assertTrue(data["publications"])
 
-    def test_missing(self):
+    def test_numbers_in_unstructured_errors_are_not_evidence(self):
         self.rows.side_effect = [[{"observed_at_utc": "now", "is_admin": 1}], self.status,
                                  RuntimeError("(21028)"), []]
-        self.assertEqual(api.report()["status"], "missing_components")
+        self.assertEqual(api.report()["status"], "partial")
 
     def test_remote_and_limit(self):
         self.rows.side_effect = [[{"observed_at_utc": "now", "is_admin": 1}],

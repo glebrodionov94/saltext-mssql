@@ -199,9 +199,16 @@ probe (`sp_MS_replication_installed`, including error 21028) is version dependen
 No peer-only or pull-job history is fetched. Subscription rows collapse articles
 with the same identities, type, status and agent. IDs are local to the reported
 distribution database; merge sessions are not a merge subscription inventory.
+[sys.databases](https://learn.microsoft.com/en-us/sql/relational-databases/system-catalog-views/sys-databases-transact-sql?view=sql-server-ver17)
+always returns zero for `is_subscribed`, even on a Subscriber. The report uses
+null for this flag. Consult `subscriptions` for locally distributed articles;
+`unconfigured` cannot exclude a subscriber-only role.
 
 Expect `partial` for non-sysadmins (metadata filtering), denied or failed reads
-and truncation. Inspect `issues`. Reads require procedure execution, database
+and truncation. Inspect `issues`. Permission to execute
+[sp_get_distributor](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-get-distributor-transact-sql?view=sql-server-ver17)
+does not guarantee access to its results. An empty or indeterminate installation
+probe is `unavailable`, not evidence of absence. Reads require procedure execution, database
 visibility and SELECT on the listed catalogs, agent and history tables. Do not
 grant broad access to replication tables just for reporting: they contain secrets.
 `unconfigured` differs from `missing_components`. `result` describes collection,
@@ -210,8 +217,17 @@ not agent health. Existing dedicated-local management restrictions still apply.
 `observed_at_utc` is SQL UTC at collection start. `event_time` is server local
 history time (merge: session end or start). `outcome` maps the last recorded
 runstatus; `stale` means older than 900 seconds, not failure (consider schedules).
-Null means unknown. Distribution `lag_ms` is current delivery latency from the
-distribution database to subscriber since the preceding history entry, not queue
-depth or end-to-end delay. Each query has a 15-second timeout; at most 100 rows
+`age_seconds` uses SQL Server local time and includes fractional seconds.
+Missing or future history has unknown (`null`) staleness. `lag_ms` measures
+one stage of delivery, not queue depth, history age or end-to-end delay:
+
+- [Log Reader](https://learn.microsoft.com/en-us/sql/relational-databases/system-tables/mslogreader-history-transact-sql?view=sql-server-ver17):
+  `delivery_latency` from the published database to the distribution database.
+- [Distribution](https://learn.microsoft.com/en-us/sql/relational-databases/system-tables/msdistribution-history-transact-sql?view=sql-server-ver17):
+  `current_delivery_latency` from distribution to Subscriber since the last entry.
+- Snapshot and Merge: null. Neither duration nor delivery rate measures lag.
+
+Both latency fields are already in milliseconds.
+Each query has a 15-second timeout; at most 100 rows
 per section per database and agent kind, four distribution databases, one latest
 record per agent. Reads are not a transactionally consistent snapshot.

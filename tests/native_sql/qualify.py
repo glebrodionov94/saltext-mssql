@@ -10,7 +10,9 @@ import re
 import sys
 import uuid
 from contextlib import closing
+from importlib.machinery import PathFinder
 from importlib.metadata import distribution
+from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -186,15 +188,42 @@ class Database:
 
 
 def verify_wheel(args):
+    # -B prevents writes, not reads from an external bytecode tree.
+    require(sys.pycache_prefix is None)
     require(args.wheel.is_absolute())
-    require(hashlib.sha256(args.wheel.read_bytes()).hexdigest() == args.sha256)
+    wheel = args.wheel.read_bytes()
+    require(hashlib.sha256(wheel).hexdigest() == args.sha256)
     root = Path(distribution("saltext.mssql").locate_file("")).resolve()
     package = root / "saltext" / "mssql"
-    sources = {p.relative_to(root).as_posix() for p in package.rglob("*.py")}
-    with ZipFile(args.wheel) as archive:
-        require(sources and sources == set(x for x in archive.namelist() if x.endswith(".py")))
+    sources = set()
+
+    def unreadable(_):
+        raise Refused
+
+    # Inspect the entire private namespace, including executable caches (-B only
+    # prevents writing them). Unlike rglob, walk can fail on unreadable trees.
+    for directory, dirs, files in os.walk(root / "saltext", onerror=unreadable):
+        base = Path(directory)
+        for path in [base, *(base / name for name in dirs + files)]:
+            require(path.resolve(strict=True) == path)
+        for name in files:
+            path = base / name
+            require(path.suffix.lower() not in {".pyd", ".pyc", ".so", ".pyo"})
+            if path.suffix.lower() == ".py":
+                require(path.is_relative_to(package))
+                sources.add(path.relative_to(root).as_posix())
+    with ZipFile(BytesIO(wheel)) as archive:
+        members = [name for name in archive.namelist() if name.lower().endswith(".py")]
+        require(sources and len(members) == len(sources) and set(members) == sources)
         for source in sources:
             require((root / source).read_bytes() == archive.read(source))
+    # find_spec on a dotted name via importlib.util would execute the parent.
+    require(not any(key == "saltext" or key.startswith("saltext.") for key in sys.modules))
+    namespace = PathFinder.find_spec("saltext")
+    require(namespace is not None and namespace.loader is None)
+    spec = PathFinder.find_spec("saltext.mssql", namespace.submodule_search_locations)
+    require(spec is not None and spec.origin)
+    require(Path(spec.origin).resolve() == package / "__init__.py")
     return package
 
 
