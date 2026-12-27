@@ -21,6 +21,23 @@ not a mapped drive, root directory, junction or symbolic link. The Minion
 checks path components again before registering or changing the Publisher.
 Keep the directory and its parents under trusted administrative control.
 
+If the component check fails, `info` and `manage` return `result: false`
+with a `status` and a sanitized `error`. Both `present` and `absent` put the
+same category at the start of the state comment, even in preview. No change
+is planned or attempted after a failed check.
+
+| Status | Meaning and next check |
+| --- | --- |
+| `missing_components` | The probe returned 0 or the ODBC layer identified SQL Server error 21028 (`replication_not_installed`) during that probe. Check the Replication feature in SQL Server Setup. |
+| `permission_denied` | The account lacks sysadmin membership or the operation was denied. Check the effective SQL identity and permissions. |
+| `unavailable` | The check failed or returned indeterminate metadata. Check connectivity and probe support before retrying. This is not evidence that Replication is missing. |
+
+A missing feature is not an unconfigured Distributor. Use `report` for partial
+observations. Only the component probe can establish `missing_components`;
+a failed catalog read or procedure cannot. On a procedure error, inspect the
+named procedure and any `changes.completed` before retrying. Provider messages
+and SQL arguments are not part of these diagnostics.
+
 Use literal booleans for `test`, `confirm` and `allow_drop`. Omit both
 `working_directory` and `admin_link_profile` on removal. An optional profile
 must be a nonblank name without surrounding whitespace or control characters.

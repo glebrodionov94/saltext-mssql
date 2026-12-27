@@ -220,3 +220,11 @@ The ledger counts related inspections as partial, not production coverage.
 from effective TLS. [STOPAT preview](restore.md) reports missing media fields
 instead of guessing on older builds. The [stopped-service lane](native-qualification.md)
 requires an already stopped service; it cannot stop a live engine.
+
+### Release evidence
+
+The [offline gate](release-status.md) distinguishes partial behavior from
+qualified coverage. [Report key backup assessment](rs-backup.md) does not
+export key material. [AG readiness](ag-readiness.md) distinguishes a disabled
+feature from a failed read. [Replication diagnostics](distribution-reporting.md)
+classify missing components during a probe, not arbitrary procedure failures.

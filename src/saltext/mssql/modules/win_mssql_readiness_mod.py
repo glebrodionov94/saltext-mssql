@@ -6,6 +6,7 @@ from contextlib import closing
 
 from saltext.mssql.utils import _connection
 from saltext.mssql.utils import _ha
+from saltext.mssql.utils import _odbc
 from saltext.mssql.utils import _readiness
 from saltext.mssql.utils._connection import connect
 from saltext.mssql.utils._platform import is_windows
@@ -43,6 +44,9 @@ def ag_database(
     connected, synchronized local database. No changes or failover.
     Set include_evidence=True to attach an observation to a successful
     result for offline ag_peers comparison. This exposes catalog names and IDs.
+    Contradictory primary evidence fails with primary_mismatch. Zero attempts
+    means no snapshot was attempted. Check hadr_disabled, hadr_unknown,
+    unsupported and permission_denied separately from unexpected read_failed.
     Specify PRIMARY or SECONDARY. Zero timeout checks once; otherwise wait
     up to 600 seconds, polling only SYNCHRONIZING every 1-60 seconds.
     The deadline includes login and reads; driver cancellation may be late.
@@ -73,9 +77,10 @@ def ag_database(
     try:
         with closing(connect(instance_name, __pillar__, _budget(deadline), "master")) as conn:
             conn.timeout = _budget(deadline)
-            caps = _ha.capabilities(conn, "database")
-            if caps["instance_name"].upper() != instance_name.upper():
-                return _readiness.result("identity_mismatch", 0)
+            caps = _ha.capability_row(conn, readiness=True)
+            failure = _readiness.preflight(caps, instance_name)
+            if failure:
+                return _readiness.result(failure, 0)
             while True:
                 conn.timeout = _budget(deadline)
                 attempts += 1
@@ -95,12 +100,14 @@ def ag_database(
                 time.sleep(min(remaining, poll_interval))
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError
-        report = _readiness.result(status, attempts)
-        if include_evidence and report["ready"]:
-            report["observation"] = _readiness.observation(row, caps, observed_at_ms)
-        return report
+        if include_evidence and status == "ready":
+            return _readiness.evidence_report(row, caps, observed_at_ms, attempts)
+        return _readiness.result(status, attempts)
     except TimeoutError:
         return _readiness.result("timeout", attempts)
+    except _odbc.ODBCError as exc:
+        status = "permission_denied" if exc.classification == "permission_denied" else "read_failed"
+        return _readiness.result(status, attempts)
     except Exception:
         return _readiness.result("read_failed", attempts)
 

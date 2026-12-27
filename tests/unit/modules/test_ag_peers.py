@@ -30,6 +30,7 @@ def catalog(node, role, **changes):
         instance_name="MSSQLSERVER",
         metadata=1,
         server_state=1,
+        performance_state=1,
         hadr=1,
     )
     row = dict(
@@ -286,3 +287,33 @@ def test_timestamp_is_from_start_of_last_read(lab):
     report = api.ag_database("SalesAG", "Sales", "SECONDARY", timeout=30, include_evidence=True)
     assert report["attempts"] == 2
     assert report["observation"]["observed_at_ms"] == NOW + 1000
+
+
+@pytest.mark.parametrize(
+    "node, role, changes, status",
+    [
+        ("SQL02", "SECONDARY", {"primary_replica": None}, "incomplete"),
+        ("SQL02", "SECONDARY", {"primary_replica": " "}, "incomplete"),
+        ("SQL02", "SECONDARY", {"primary_replica": "sql02"}, "primary_mismatch"),
+        ("SQL01", "PRIMARY", {"primary_replica": "SQL02"}, "primary_mismatch"),
+        ("SQL01", "PRIMARY", {"group_id": "a" * 32}, "identity_mismatch"),
+        ("SQL01", "PRIMARY", {"is_suspended": 0.0}, "incomplete"),
+    ],
+)
+def test_no_successful_export_of_invalid_evidence(lab, node, role, changes, status):
+    report = collect(node, role, **changes)
+    assert report == {"result": False, "ready": False, "status": status, "attempts": 1}
+
+
+def test_invalid_collection_time(lab):
+    api.time.time_ns.return_value = 0
+    report = collect("SQL01", "PRIMARY")
+    assert report == {"result": False, "ready": False, "status": "incomplete", "attempts": 1}
+
+
+def test_read_latency_counts_against_peer_freshness(lab):
+    reports = [collect("SQL01", "PRIMARY"), collect("SQL02", "SECONDARY")]
+    api.time.time_ns.return_value += 60_000_000_000
+    assert check(reports)["ready"] is True
+    api.time.time_ns.return_value += 1_000_000
+    rejected(check(reports), "stale")

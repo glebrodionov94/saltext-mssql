@@ -5,6 +5,27 @@ from uuid import UUID
 from saltext.mssql.utils import _ha
 
 
+def preflight(caps, instance_name):
+    """Classify only known capability checks, never exceptions from SQL transport."""
+    if not caps:
+        return "read_failed"
+    if caps["instance_name"].upper() != instance_name.upper():
+        return "identity_mismatch"
+    try:
+        _ha.check_platform(caps, "database")
+    except ValueError:
+        return "unsupported"
+    except PermissionError:
+        return "permission_denied"
+    if type(caps["hadr"]) is not int or caps["hadr"] not in (0, 1):
+        return "hadr_unknown"
+    if not caps["hadr"]:
+        return "hadr_disabled"
+    if caps["major"] >= 16 and caps["performance_state"] != 1:
+        return "permission_denied"
+    return None
+
+
 def snapshot(conn, major, group, database, include_evidence=False):
     primary = ""
     if include_evidence:
@@ -55,7 +76,10 @@ def identity(row):
         db_id = _ha.number(row["database_id"], "database_id", 5, 32767)
     except (ValueError, KeyError):
         return None
-    if not all(value.int for value in ids):
+    if any(
+        not value.int or str(value) != str(row[key]).lower()
+        for key, value in zip(_GUID_KEYS, ids)
+    ):
         return None
     return (*ids, db_id)
 
@@ -113,13 +137,28 @@ _FIELDS = (
 )
 
 
-def observation(row, caps, observed_at_ms):
+def evidence_report(row, caps, observed_at_ms, attempts):
     """Export only the fields needed to repeat local checks and compare peers."""
-    return {
+    report = result("ready", attempts)
+    report["observation"] = {
         **{key: row[key] for key in _FIELDS},
         "server_name": caps["server_name"],
         "observed_at_ms": observed_at_ms,
     }
+    if not _complete(report):
+        return result("incomplete", attempts)
+    primary = row["primary_replica"]
+    try:
+        for name in (primary, caps["server_name"]):
+            _ha.identifier(name)
+            if not name.isprintable():
+                return result("incomplete", attempts)
+    except ValueError:
+        return result("incomplete", attempts)
+    local_primary = primary.casefold() == caps["server_name"].casefold()
+    if local_primary != (row["local_role"] == "PRIMARY"):
+        return result("primary_mismatch", attempts)
+    return report
 
 
 def _complete(report):
@@ -198,8 +237,6 @@ def compare(group, database, primary, secondaries, observations, max_age, now_ms
             return "primary_mismatch"
         # The local database_id can legitimately differ across replicas.
         group_id, replica_id, group_database_id, _ = current
-        if any(str(value) != row[key].lower() for key, value in zip(_GUID_KEYS, current[:3])):
-            return "identity_mismatch"
         if replica_id in replicas:
             return "duplicate"
         replicas.add(replica_id)

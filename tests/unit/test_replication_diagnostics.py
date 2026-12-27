@@ -4,6 +4,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from saltext.mssql.modules import win_mssql_replication_mod as api
+from saltext.mssql.states import win_mssql_replication_mod as state
 from saltext.mssql.utils import _odbc
 from saltext.mssql.utils import _replication
 
@@ -79,3 +81,44 @@ def test_only_safe_category_survives(operation, state, detail, category):
 def test_other_driver_diagnostics_are_not_native_codes():
     text = "[42000] [Microsoft][ODBC Driver Other]private-marker (21028) (SQLExecDirectW)"
     assert _odbc._failure("statement", RuntimeError("42000", text)).classification is None
+
+
+@pytest.mark.parametrize(
+    "code,status",
+    [(21028, "missing_components"), (229, "permission_denied"), (207, "unavailable")],
+)
+def test_component_failure_stops_management(code, status, monkeypatch, caplog):
+    diagnostic = (
+        "[42000] [Microsoft][ODBC Driver 17 for SQL Server][SQL Server]"
+        f"private-marker ({code}) (SQLExecDirectW)"
+    )
+    cursor = Mock()
+    cursor.execute.side_effect = RuntimeError("42000", diagnostic)
+    conn = Mock()
+    conn.cursor.return_value = _odbc._Cursor(cursor)
+    monkeypatch.setattr(api, "connect", Mock(return_value=conn))
+    monkeypatch.setattr(api, "__pillar__", {}, raising=False)
+    monkeypatch.setattr(state, "__salt__", {"win_mssql_replication.manage": api.manage}, raising=False)
+    monkeypatch.setattr(state, "__opts__", {"test": False}, raising=False)
+    original = _replication._rows
+
+    def read(connection, query):
+        if "SERVERPROPERTY" in query:
+            return [dict(major=16, engine=3, edition="Developer", is_admin=1,
+                         server_name="SQL", registered="SQL")]
+        assert "sp_MS_replication_installed" in query
+        return original(connection, query)
+
+    monkeypatch.setattr(_replication, "_rows", read)
+    snapshot = Mock()
+    monkeypatch.setattr(_replication, "snapshot", snapshot)
+    results = [api.info(), api.manage(ensure="absent", allow_drop=True, test=True),
+               state.absent("MSSQLSERVER", allow_drop=True)]
+    for result in results:
+        assert result["result"] is False
+        assert not result.get("changes")
+        assert status in (result.get("error") or result.get("comment"))
+    assert results[0]["status"] == results[1]["status"] == status
+    assert "private-marker" not in repr(results) + caplog.text
+    assert cursor.execute.call_count == len(results)
+    snapshot.assert_not_called()

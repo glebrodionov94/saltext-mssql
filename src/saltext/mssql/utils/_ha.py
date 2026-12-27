@@ -43,10 +43,14 @@ def one(conn, sql, *params):
     return data[0] if data else None
 
 
-def capabilities(conn, resource):
-    caps = one(
+def capability_row(conn, *, readiness=False):
+    extra = ""
+    if readiness:
+        extra = """, HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER PERFORMANCE STATE')
+                      AS performance_state"""
+    return one(
         conn,
-        """SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS int) AS major,
+        f"""SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS int) AS major,
                   CAST(SERVERPROPERTY('EngineEdition') AS int) AS engine,
                   CAST(SERVERPROPERTY('Edition') AS nvarchar(128)) AS edition,
                   CAST(SERVERPROPERTY('ServerName') AS nvarchar(256)) AS server_name,
@@ -60,19 +64,29 @@ def capabilities(conn, resource):
                   HAS_PERMS_BY_NAME(NULL, NULL, 'CREATE ENDPOINT') AS create_endpoint,
                   HAS_PERMS_BY_NAME(NULL, NULL, 'ALTER ANY ENDPOINT') AS alter_endpoint,
                   HAS_PERMS_BY_NAME(NULL, NULL, 'ALTER ANY AVAILABILITY GROUP') AS alter_ag,
-                  HAS_PERMS_BY_NAME(NULL, NULL, 'ALTER ANY DATABASE') AS alter_db""",
+                  HAS_PERMS_BY_NAME(NULL, NULL, 'ALTER ANY DATABASE') AS alter_db{extra}""",
     )
+
+
+def check_platform(caps, resource):
     if not caps or (caps["major"] or 0) < 11 or caps["engine"] not in (2, 3, 4):
         raise ValueError("Requires local SQL Server 2012 or later")
     if caps["metadata"] != 1 or caps["server_state"] != 1:
         raise PermissionError("Requires VIEW ANY DEFINITION and VIEW SERVER STATE")
     if resource == "endpoint":
-        return caps
+        return
     edition = caps["edition"] or ""
     if caps["engine"] not in (2, 3) or "Web Edition" in edition:
         raise ValueError("Always On requires an edition supporting availability groups")
     if caps["engine"] == 2 and caps["major"] < 13:
         raise ValueError("Basic availability groups require SQL Server 2016 or later")
+
+
+def capabilities(conn, resource):
+    caps = capability_row(conn)
+    check_platform(caps, resource)
+    if resource == "endpoint":
+        return caps
     if caps["hadr"] not in (0, 1):
         raise RuntimeError("Cannot determine IsHadrEnabled")
     if resource != "always_on" and not caps["hadr"]:

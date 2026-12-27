@@ -11,6 +11,7 @@ from saltext.mssql.utils import _ha
 CAPS = {
     "major": 16, "engine": 3, "edition": "Enterprise", "server_name": "SQL02",
     "instance_name": "MSSQLSERVER", "metadata": 1, "server_state": 1, "hadr": 1,
+    "performance_state": 1,
 }
 READY = {
     "group_id": "11111111-1111-1111-1111-111111111111",
@@ -104,6 +105,7 @@ def clock(monkeypatch):
     from saltext.mssql.modules import win_mssql_readiness_mod as api
 
     timer = Mock(now=0)
+    timer.time_ns.return_value = 1_800_000_000_000_000_000
     timer.monotonic.side_effect = lambda: timer.now
     timer.sleep.side_effect = lambda delay: setattr(timer, "now", timer.now + delay)
     monkeypatch.setattr(api, "time", timer, raising=False)
@@ -179,4 +181,78 @@ def test_preflight_stops_before_snapshot(lab, override):
     ret = lab.check("SalesAG", "Sales", "SECONDARY")
     assert ret["result"] is False and ret["attempts"] == 0
     assert lab.read.call_count == 1
+    lab.conn.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("override, status", [
+    ({"hadr": 0}, "hadr_disabled"),
+    ({"hadr": None}, "hadr_unknown"),
+    ({"hadr": 2}, "hadr_unknown"),
+    ({"metadata": None}, "permission_denied"),
+    ({"server_state": 0}, "permission_denied"),
+    ({"performance_state": 0}, "permission_denied"),
+    ({"performance_state": None}, "permission_denied"),
+    ({"engine": 4}, "unsupported"),
+    ({"major": 12, "engine": 2}, "unsupported"),
+    ({"edition": "Web Edition", "engine": 2}, "unsupported"),
+    ({"major": 10}, "unsupported"),
+])
+def test_preflight_diagnostics(lab, clock, override, status):
+    lab.read.side_effect = [{"rows": [dict(CAPS, **override)]}]
+    ret = lab.check("SalesAG", "Sales", "SECONDARY", timeout=30, include_evidence=True)
+    assert ret == {"result": False, "ready": False, "status": status, "attempts": 0}
+    assert lab.read.call_count == 1
+    assert "VIEW SERVER PERFORMANCE STATE" in lab.read.call_args.args[1]
+    clock.sleep.assert_not_called()
+    lab.conn.close.assert_called_once_with()
+
+
+def test_management_disabled_hadr_contract(lab):
+    disabled = dict(CAPS, hadr=0)
+    lab.read.side_effect = [{"rows": [disabled]}] * 2
+    assert _ha.capabilities(lab.conn, "always_on") == disabled
+    with pytest.raises(RuntimeError, match="Always On is not active"):
+        _ha.capabilities(lab.conn, "database")
+
+
+@pytest.mark.parametrize("snapshot", [True, False])
+@pytest.mark.parametrize("category, status", [
+    ("permission_denied", "permission_denied"),
+    ("replication_not_installed", "read_failed"),
+    (None, "read_failed"),
+])
+def test_read_errors_are_allowlisted(lab, clock, caplog, snapshot, category, status):
+    from saltext.mssql.utils._odbc import ODBCError
+
+    error = ODBCError("SECRET Always On is not active. permission_denied")
+    error.classification = category
+    lab.read.side_effect = ([{"rows": [CAPS]}] if snapshot else []) + [error]
+    ret = lab.check("SalesAG", "Sales", "SECONDARY", timeout=60, include_evidence=True)
+    assert ret == {"result": False, "ready": False, "status": status, "attempts": int(snapshot)}
+    assert lab.read.call_count == 1 + int(snapshot)
+    assert "SECRET" not in str(ret) + caplog.text
+    clock.sleep.assert_not_called()
+    lab.conn.close.assert_called_once_with()
+
+
+def test_performance_permission_is_only_needed_for_active_2022_dmv_reads(lab):
+    lab.read.side_effect = [
+        {"rows": [dict(CAPS, hadr=0, performance_state=0)]},
+        {"rows": [dict(CAPS, major=15, performance_state=None)]},
+        {"rows": [READY]},
+    ]
+    assert lab.check("SalesAG", "Sales", "SECONDARY")["status"] == "hadr_disabled"
+    assert lab.check("SalesAG", "Sales", "SECONDARY")["ready"] is True
+    assert lab.read.call_count == 3
+
+
+@pytest.mark.parametrize("response", [
+    {"rows": []}, {"rows": [CAPS, CAPS]}, ValueError("SECRET: unsupported"),
+    RuntimeError("Always On is not active"),
+])
+def test_unexpected_preflight_failure_does_not_infer_disabled(lab, response, caplog):
+    lab.read.side_effect = [response]
+    result = lab.check("SalesAG", "Sales", "SECONDARY")
+    assert result == {"result": False, "ready": False, "status": "read_failed", "attempts": 0}
+    assert "SECRET" not in caplog.text
     lab.conn.close.assert_called_once_with()

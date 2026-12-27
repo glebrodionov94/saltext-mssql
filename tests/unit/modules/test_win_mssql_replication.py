@@ -6,6 +6,7 @@ from unittest.mock import patch
 from saltext.mssql.modules import win_mssql_replication_mod as api
 from saltext.mssql.states import win_mssql_replication_mod as state
 from saltext.mssql.utils import _replication as rep
+from saltext.mssql.utils._odbc import ODBCError
 
 _PATH = r"D:\ReplData"
 _SERVER = r"SQL01\ERP"
@@ -257,6 +258,54 @@ class ReplicationTests(unittest.TestCase):
         self.inspect.side_effect = FileNotFoundError
         self.assertFalse(state.present("ERP", _PATH)["result"])
         self.connect.assert_not_called()
+
+    def test_denied_metadata_reads_and_indeterminate_admin(self):
+        for admin, status in ((0, "permission_denied"), (None, "unavailable")):
+            with patch.dict(self.caps, is_admin=admin):
+                result = api.info()
+                self.assertIs(result["result"], False)
+                self.assertEqual(result["status"], status)
+                self.assertIn("sysadmin", result["error"])
+        self.feature = 1
+        for category, expected in (("permission_denied", "permission_denied"),
+                                   ("replication_not_installed", "unavailable"),
+                                   (_SECRET, "unavailable")):
+            failure = ODBCError(_SECRET)
+            failure.classification = category
+            with patch.object(rep, "snapshot", side_effect=failure):
+                result = api.manage(working_directory=_PATH, confirm=True)
+                self.assertIs(result["result"], False)
+                self.assertEqual(result["status"], expected)
+                self.assertNotIn(_SECRET, str(result))
+        self.cursor.execute.assert_not_called()
+
+    def test_component_probe_requires_definitive_evidence(self):
+        for rows, expected in (([], "unavailable"), ([{}, {}], "unavailable"),
+                               ([{"installed": None}], "unavailable"),
+                               ([{"installed": -1}], "unavailable"),
+                               ([{"installed": 0}], "missing_components"),
+                               (RuntimeError("(21028) " + _SECRET), "unavailable")):
+            with patch.object(rep, "_rows", side_effect=[[self.caps], rows]) as read:
+                self.opts["test"] = True
+                result = state.present("ERP", _PATH, admin_link_profile="erp")
+                self.assertIs(result["result"], False)
+                self.assertIn(expected, result["comment"])
+                self.assertNotIn(_SECRET, str(result))
+                self.assertEqual(read.call_count, 2)
+        self.cursor.execute.assert_not_called()
+
+    def test_deferred_permission_error_preserves_progress(self):
+        self.stages(0, 0, 1, 1)
+        failure = ODBCError(_SECRET)
+        failure.classification = "permission_denied"
+        self.cursor.nextset.side_effect = [False, failure]
+        result = state.present("ERP", _PATH, admin_link_profile="erp")
+        self.assertIs(result["result"], False)
+        self.assertEqual(result["changes"], {"completed": ["sp_adddistributor"]})
+        self.assertIn("permission_denied", result["comment"])
+        self.assertIn("sp_adddistributiondb", result["comment"])
+        self.assertNotIn(_SECRET, str(result))
+        self.assertEqual(self.cursor.execute.call_count, 2)
 
     def test_capabilities(self):
         for props in (dict(major=10), dict(edition="Web Edition"), dict(engine=4),
