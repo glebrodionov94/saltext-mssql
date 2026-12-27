@@ -99,6 +99,8 @@ def manage(
     Supply lists keyed by grant, grant_with_grant, deny or revoke. The default
     leaves unlisted permissions untouched. Exact mode requires all three
     permission states and explicit permission to revoke unlisted entries.
+    At database scope, omit unused groups outside exact mode. An empty list
+    in permissions or exclude rejects the entire non-exact policy.
 
     CLI Example:
 

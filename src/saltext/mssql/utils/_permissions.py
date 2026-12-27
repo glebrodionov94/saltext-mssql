@@ -306,6 +306,10 @@ def changes_for(
             raise ValueError("exact requires grant, deny and grant_with_grant lists only")
         if not allow_revoke:
             raise ValueError("exact requires allow_revoke=True")
+    elif target.scope == "database" and (
+        not all(groups.values()) or not all(exclusions.values())
+    ):
+        raise ValueError("Database permission groups cannot be empty outside exact mode")
     elif not any(groups.values()) and not any(exclusions.values()):
         raise ValueError("Specify at least one permission")
     desired = {

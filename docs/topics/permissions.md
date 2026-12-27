@@ -82,6 +82,13 @@ spelling (`ViewServerState`). Permission keywords are resolved against
 `sys.fn_builtin_permissions` on the target engine. Unknown or conflicting
 entries fail before any change. An empty policy without exact mode is invalid.
 
+For database scope, omit groups you do not want to manage. In the default
+mode, each supplied list in `permissions` or `exclude` must contain at least
+one name. For example, `permissions: {grant: [SELECT], deny: []}` fails
+without granting SELECT. Omit `deny` to leave unrelated denies alone.
+In exact mode, `deny: []` instead requests removal of all direct database
+denies for that principal. The usual revocation and cascade guards still apply.
+
 The example below removes a direct UPDATE grant while preserving an existing
 DENY or GRANT WITH GRANT OPTION for UPDATE. Run this as a separate SLS.
 

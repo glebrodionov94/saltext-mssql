@@ -6,6 +6,13 @@
 модели восстановления и начальной сортировки используйте `win_mssql_database.present`.
 Дождитесь создания базы до предварительной проверки её параметров.
 
+`win_mssql_database.absent` не удаляет системные базы. Для удаления существующей
+БД требуется явное `allow_drop: true`. В режиме `test=True` состояние только
+показывает план. После `DROP DATABASE` оно повторно проверяет каталог того же
+экземпляра. Если база всё ещё видна или проверка завершилась ошибкой, состояние
+возвращает `result: false` и не повторяет команду. Перед повторным запуском
+проверьте наличие базы под учётной записью с правами просмотра каталога.
+
 ```bash
 salt 'sql-minion' win_mssql_database_options.info name=Lab instance_name=MSSQLSERVER
 salt 'sql-minion' win_mssql_database_options.manage name=Lab instance_name=MSSQLSERVER properties='{"maxdop":2}' test=True
