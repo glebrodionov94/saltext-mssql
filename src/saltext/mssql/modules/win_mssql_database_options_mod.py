@@ -28,18 +28,29 @@ def info(name, instance_name="MSSQLSERVER"):
         _options.ident(name)
         with closing(connect(instance_name, __pillar__, 15, name)) as conn:
             conn.timeout = 30
-            return {"result": True, **_options.snapshot(conn, name)}
+            return {"result": True, **_options.snapshot(conn, name, instance_name)}
     except _options.Refusal as exc:
         return {"result": False, "error": str(exc)}
     except Exception:
         return {"result": False, "error": "Cannot read database options; check access and catalog"}
 
 
+def _same_target(before, current):
+    return all(
+        before["database"][key] == current["database"][key]
+        for key in ("name", "database_id", "created", "version", "engine", "host", "instance")
+    )
+
+
 def manage(name, properties, instance_name="MSSQLSERVER", test=True, confirm=False):
     """Return a no-write plan or verified progress, including on partial failure.
 
     Apply requires test=False and confirm=True. Only existing local user databases
-    are supported. Omitted properties are unmanaged.
+    are supported. Omitted properties are unmanaged. A non-empty plan requires
+    an idle database and VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE on
+    SQL Server 2022 and later). Use an exclusive maintenance window: activity
+    checks do not reserve the database. Each ALTER commits separately; inspect
+    the database after failure before retrying.
 
     CLI Example:
 
@@ -59,27 +70,38 @@ def manage(name, properties, instance_name="MSSQLSERVER", test=True, confirm=Fal
         _options.ident(name)
         with closing(connect(instance_name, __pillar__, 15, name)) as conn:
             conn.timeout = 30
-            before = _options.snapshot(conn, name)
+            before = _options.snapshot(conn, name, instance_name)
             todo = _options.plan(before, properties)
+            targets = _options.default_ids(before, properties)
             if test:
+                if todo:
+                    _options.require_idle(conn, before["database"])
                 return {"result": True, "changes": {key: diff for key, diff, _ in todo}}
             for index, (step, diff, sql) in enumerate(todo):
-                with closing(conn.cursor()) as cursor:
-                    cursor.execute(sql)
-                    while cursor.nextset():
-                        pass
-                after = _options.snapshot(conn, name)
+                params = _options.require_idle(conn, before["database"])
+                current = _options.snapshot(conn, name, instance_name)
                 if (
-                    any(
-                        before["database"][k] != after["database"][k]
-                        for k in ("database_id", "created", "version", "engine")
-                    )
-                    or _options.plan(after, properties) != todo[index + 1 :]
+                    not _same_target(before, current)
+                    or _options.default_ids(current, properties) != targets
+                    or _options.plan(current, properties) != todo[index:]
                 ):
+                    raise _options.Refusal(f"Plan changed before {step}; inspect database options")
+                _options.alter(conn, params, sql)
+                after = _options.snapshot(conn, name, instance_name)
+                if not _same_target(before, after) or after["properties"][step] != diff["new"]:
                     raise _options.Refusal(
                         f"Readback mismatch after {step}; inspect database options"
                     )
+                if step in targets:
+                    observed = _options.default_ids(after, {step: diff["new"]})
+                    if observed[step] != targets[step]:
+                        raise _options.Refusal(f"Default target changed during {step}")
                 changes[step] = diff
+                if (
+                    _options.default_ids(after, properties) != targets
+                    or _options.plan(after, properties) != todo[index + 1 :]
+                ):
+                    raise _options.Refusal(f"Plan changed after {step}; inspect database options")
         return {"result": True, "changes": changes}
     except _options.Refusal as exc:
         return {"result": False, "changes": changes, "error": str(exc)}

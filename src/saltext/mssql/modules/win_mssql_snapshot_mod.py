@@ -18,6 +18,9 @@ def __virtual__():
 def info(name, instance_name="MSSQLSERVER"):
     """Return result, source metadata, files and native snapshots for a local user database.
 
+    Catalog changes during file lookup invalidate the inventory. A successful
+    read does not lock the source or authorize a restore.
+
     CLI Example:
 
     .. code-block:: bash
@@ -81,9 +84,12 @@ def _run(instance, source, action=None, test=True, confirm=False, **args):
                     while cursor.nextset():
                         pass
                 after = _snapshot.inventory(conn, source, args.get("name"))
-                if (_snapshot.plan(after, action, **args)[0]
-                        or any(after["database"][k] != before["database"][k]
-                               for k in ("database_id", "create_date"))):
+                stable = ("database_id", "create_date", "database_guid", "is_read_committed_snapshot_on")
+                if action == "create":
+                    stable += ("snapshot_isolation_state",)
+                if (any(after["database"][k] != before["database"][k] for k in stable)
+                        or (action == "create" and after["files"] != before["files"])
+                        or _snapshot.plan(after, action, **args)[0]):
                     raise _snapshot.Refusal("Snapshot readback mismatch; inspect the catalog")
             return {"result": True, "changes": changes}
     except _snapshot.Refusal as exc:

@@ -1,6 +1,7 @@
 """Beacon for failed SQL Server Agent jobs."""
 from __future__ import annotations
 import logging
+from saltext.mssql.utils import _monitoring
 from saltext.mssql.utils._platform import is_windows
 
 log = logging.getLogger(__name__)
@@ -11,49 +12,63 @@ def __virtual__():
         return False, "win_mssql_agent beacon is supported only on Windows"
     return __virtualname__
 
+def _options(config):
+    return _monitoring.history_options(__virtualname__, config, include_disabled=False)
+
+
 def validate(config):
-    if not isinstance(config, list):
-        return False, "Configuration for win_mssql_agent must be a list"
-    options = {}
-    for item in config:
-        if not isinstance(item, dict):
-            return False, "Each beacon option must be a dictionary"
-        options.update(item)
-    unknown = set(options) - {"instance_name", "include_disabled"}
-    if unknown:
-        return False, f"Unknown win_mssql_agent options: {sorted(unknown)}"
-    return True, "Valid win_mssql_agent configuration"
+    try:
+        _options(config)
+    except ValueError as exc:
+        return False, str(exc)
+    return True, f"Valid {__virtualname__} configuration"
+
 
 def beacon(config):
-    """Emit events when a job's latest recorded outcome becomes failure."""
-    options = {}
-    for item in config:
-        if isinstance(item, dict):
-            options.update(item)
+    """Emit one failure per job until a confirmed successful outcome."""
+    try:
+        options = _options(config)
+    except ValueError:
+        return []
     instance = options.get("instance_name", "MSSQLSERVER")
-    include_disabled = bool(options.get("include_disabled", False))
+    scope = options.get("_beacon_name", __virtualname__)
     try:
         result = __salt__["win_mssql.agent_jobs"](instance_name=instance)
-        if not result.get("result"):
-            raise RuntimeError(result.get("error", "Unable to read SQL Agent jobs"))
-        events = []
-        for job in result.get("jobs", []):
-            if not include_disabled and not job.get("enabled"):
-                continue
-            status = job.get("last_run_status")
-            state = "failed" if status == 0 else "healthy"
-            key = f"win_mssql_agent:{instance}:{job.get('name')}"
-            previous = __context__.get(key)
-            __context__[key] = state
-            if state == "failed" and previous != state:
-                events.append({
-                    "tag": f"{instance}/job/{job.get('name')}/failed",
-                    "instance_name": instance,
-                    "job_name": job.get("name"),
-                    "last_run_status": status,
-                    "last_run_message": job.get("last_run_message"),
-                })
-        return events
-    except Exception as exc:
-        log.warning("Unable to evaluate SQL Agent beacon: %s", exc)
+        if result.get("result") is not True or not isinstance(result.get("jobs"), list):
+            return []
+    except Exception:
+        log.warning("Unable to evaluate SQL Agent beacon")
         return []
+    jobs = {}
+    for job in result["jobs"]:
+        if not isinstance(job, dict):
+            continue
+        name = job.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        jobs[name] = None if name in jobs else job
+    events = []
+    for name, job in jobs.items():
+        if job is None:  # Conflicting outcomes for one identity.
+            continue
+        enabled = job.get("enabled")
+        if type(enabled) not in (bool, int) or enabled not in (0, 1):
+            continue
+        if not enabled and not options.get("include_disabled", False):
+            continue
+        status = job.get("last_run_status")
+        if type(status) is not int or status not in (0, 1):
+            continue
+        key = f"win_mssql_agent:{(scope, instance, name)!r}"
+        if status == 1:
+            __context__.pop(key, None)
+        elif key not in __context__:
+            __context__[key] = "failed"
+            events.append({
+                "tag": f"{instance}/job/{name}/failed",
+                "instance_name": instance,
+                "job_name": name,
+                "last_run_status": status,
+                "last_run_message": job.get("last_run_message"),
+            })
+    return events

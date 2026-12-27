@@ -30,12 +30,15 @@ def lab(monkeypatch):
     cursor = conn.cursor.return_value
     cursor.nextset.return_value = False
     source = dict(name="Lab", database_id=7, source_database_id=None, state_desc="ONLINE",
+                  database_guid="02f0361c-86c6-4791-9af7-4533192387ca",
                   create_date="2025-01-01", is_read_only=False, replica_id=None, user_access=0,
                   snapshot_isolation_state=0, is_read_committed_snapshot_on=False,
                   active_transactions=0, major=15, engine=3, is_admin=1)
-    files = [dict(name="Data", file_id=1, type_desc="ROWS", physical_name=r"D:\Lab.mdf",
+    files = [dict(file_guid="0429d40d-1559-4741-b984-f4b4d12894d7",
+                  name="Data", file_id=1, type_desc="ROWS", physical_name=r"D:\Lab.mdf",
                   state_desc="ONLINE", is_sparse=False),
-             dict(name="Log", file_id=2, type_desc="LOG", physical_name=r"D:\Lab.ldf",
+             dict(file_guid="ac627b6b-8843-4f4a-af0a-b409bf73a498",
+                  name="Log", file_id=2, type_desc="LOG", physical_name=r"D:\Lab.ldf",
                   state_desc="ONLINE", is_sparse=False)]
     dbs = [source]
     catalog = {7: files}
@@ -43,8 +46,14 @@ def lab(monkeypatch):
     def query(connection, sql, params):
         assert connection is conn
         if "sys.databases" in sql:
-            assert params[0] == "Lab"
-            return {"rows": [r.copy() for r in dbs]}
+            result = [r.copy() for r in dbs]
+            if "AS target_id" in sql:
+                assert params == (params[0], "Lab", params[0])
+                for row in result:
+                    row["target_id"] = dbs[1]["database_id"] if len(dbs) > 1 else None
+            else:
+                assert params == ("Lab", "Lab")
+            return {"rows": result}
         assert "sys.master_files" in sql
         return {"rows": [r.copy() for r in catalog[params[0]]]}
 
@@ -148,7 +157,8 @@ def test_create_cycle(lab, monkeypatch):
 
     check = Mock()
     monkeypatch.setattr(_snapshot, "check_path", check, raising=False)
-    lab.files.append(dict(lab.files[0], file_id=3, name="D'ata]", physical_name=r"D:\Lab.ndf"))
+    lab.files.append(dict(lab.files[0], file_id=3, file_guid="57bde68d-14e5-4e06-9cf4-d214c5e0a7c7",
+                         name="D'ata]", physical_name=r"D:\Lab.ndf"))
     files = {**DEST, "D'ata]": "D:/SQL/Next.ss"}
     preview = lab.state.present("Point", "Lab", files)
     assert preview["result"] is None, preview
@@ -315,4 +325,153 @@ def test_non_sparse_volume(lab, monkeypatch):
     monkeypatch.setattr(_snapshot.ctypes, "windll", Mock(), raising=False)
     failed = lab.api.create("Point", "Lab", DEST, test=False, confirm=True)
     assert failed["result"] is False and "NTFS" in failed["error"]
+    lab.cursor.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["create", "isolation"])
+def test_restored_source_same_id_and_date(lab, monkeypatch, action):
+    monkeypatch.setattr(lab.api._snapshot, "check_path", Mock())
+
+    def swap(sql):
+        lab.source["database_guid"] = "ba690da1-4934-416f-9823-90911f095faa"
+        if action == "create":
+            install_snapshot(lab)
+        else:
+            lab.source["snapshot_isolation_state"] = 1
+
+    lab.cursor.execute.side_effect = swap
+    lab.opts["test"] = False
+    result = (lab.state.present("Point", "Lab", DEST) if action == "create"
+              else lab.state.isolation("Lab", True))
+    assert result["result"] is False and "readback" in result["comment"]
+    lab.cursor.execute.assert_called_once()
+    sql = lab.cursor.execute.call_args.args[0]
+    assert "sys.database_recovery_status" in sql and "database_guid" in sql
+    assert "02f0361c-86c6-4791-9af7-4533192387ca" in sql
+    assert "CONVERT(varbinary" in sql
+
+
+def test_unknown_source_identity_blocks_ddl(lab):
+    lab.source["database_guid"] = None
+    assert not lab.api.isolation("Lab", True, test=False, confirm=True)["result"]
+    lab.cursor.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("drift", ["file_guid", "physical_name", "log", "isolation", "rcsi"])
+def test_create_readback_requires_same_source(lab, monkeypatch, drift):
+    monkeypatch.setattr(lab.api._snapshot, "check_path", Mock())
+
+    def change(sql):
+        install_snapshot(lab)
+        if drift == "isolation":
+            lab.source["snapshot_isolation_state"] = 1
+        elif drift == "rcsi":
+            lab.source["is_read_committed_snapshot_on"] = True
+        elif drift == "log":
+            lab.files[1]["physical_name"] = r"E:\Moved.ldf"
+        elif drift == "file_guid":
+            lab.files[0][drift] = "31590a18-5c13-41be-85d8-870204ff4878"
+        else:
+            lab.files[0][drift] = r"E:\Moved.mdf"
+
+    lab.cursor.execute.side_effect = change
+    result = lab.api.create("Point", "Lab", DEST, test=False, confirm=True)
+    assert result["result"] is False and "readback" in result["error"]
+    assert not result["changes"]
+    lab.cursor.execute.assert_called_once()
+    sql = lab.cursor.execute.call_args.args[0]
+    assert "sys.master_files" in sql and "file_guid" in sql and "physical_name" in sql
+    assert "DB_ID(N'Point') IS NULL" in sql
+    assert "is_read_committed_snapshot_on = 0" in sql
+
+
+def test_isolation_readback_rejects_rcsi_drift(lab):
+    def change(sql):
+        lab.source.update(snapshot_isolation_state=1, is_read_committed_snapshot_on=True)
+
+    lab.cursor.execute.side_effect = change
+    result = lab.api.isolation("Lab", True, test=False, confirm=True)
+    assert result["result"] is False and "readback" in result["error"]
+    lab.cursor.execute.assert_called_once()
+
+
+@pytest.mark.parametrize("defect", ["missing_log", "no_guid", "duplicate_id", "duplicate_guid"])
+def test_incomplete_source_files_block_snapshot(lab, monkeypatch, defect):
+    monkeypatch.setattr(lab.api._snapshot, "check_path", Mock())
+    if defect == "missing_log":
+        lab.files.pop()
+    elif defect == "no_guid":
+        lab.files[0]["file_guid"] = None
+    elif defect == "duplicate_id":
+        lab.files[1]["file_id"] = 1
+    else:
+        lab.files[1]["file_guid"] = lab.files[0]["file_guid"]
+    result = lab.api.create("Point", "Lab", DEST, test=False, confirm=True)
+    assert result["result"] is False and "source" in result["error"]
+    lab.cursor.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["alias", "hidden", "replaced", "duplicate"])
+def test_ambiguous_snapshot_target(lab, monkeypatch, mode):
+    monkeypatch.setattr(lab.api._snapshot, "check_path", Mock())
+    if mode in ("replaced", "duplicate"):
+        install_snapshot(lab)
+    if mode == "duplicate":
+        lab.dbs.append(lab.dbs[1].copy())
+    target_id = {"alias": 7, "hidden": 8, "replaced": 9, "duplicate": 8}[mode]
+
+    def query(connection, sql, params):
+        result = lab.query(connection, sql, params)
+        if "sys.databases" in sql:
+            for row in result["rows"]:
+                row["target_id"] = target_id
+        return result
+
+    monkeypatch.setattr(lab._sql, "execute_query", query)
+    name = "Láb" if mode == "alias" else "Point"
+    result = lab.api.create(name, "Lab", DEST)
+    assert result["result"] is False and "target" in result["error"].lower()
+    lab.cursor.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("drift", ["added", "removed", "reused_id", "restored"])
+def test_info_rejects_torn_dependency_inventory(lab, monkeypatch, drift):
+    if drift in ("removed", "reused_id"):
+        install_snapshot(lab)
+
+    def query(connection, sql, params):
+        result = lab.query(connection, sql, params)
+        if "sys.master_files" in sql and params == (7,):
+            if drift == "added":
+                install_snapshot(lab)
+            elif drift == "removed":
+                lab.dbs.pop()
+            elif drift == "reused_id":
+                lab.dbs[1]["create_date"] = "2026-03-16"
+            else:
+                lab.source["database_guid"] = "9f7feaf3-bba1-4f16-8a69-3a4b9e557565"
+        return result
+
+    monkeypatch.setattr(lab._sql, "execute_query", query)
+    result = lab.api.info("Lab")
+    assert result["result"] is False and "inventory" in result["error"].lower()
+    assert "snapshots" not in result
+    lab.cursor.execute.assert_not_called()
+
+
+def test_inventory_refreshes_activity_without_treating_it_as_identity(lab, monkeypatch):
+    install_snapshot(lab)
+
+    def query(connection, sql, params):
+        result = lab.query(connection, sql, params)
+        if "sys.master_files" in sql:
+            lab.source["active_transactions"] = 2
+            lab.dbs[1]["active_transactions"] = 1
+        return result
+
+    monkeypatch.setattr(lab._sql, "execute_query", query)
+    result = lab.api.info("Lab")
+    assert result["result"] is True
+    assert result["database"]["active_transactions"] == 2
+    assert result["snapshots"][0]["active_transactions"] == 1
     lab.cursor.execute.assert_not_called()

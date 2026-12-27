@@ -13,6 +13,8 @@ def managed(name, properties, instance_name="MSSQLSERVER", confirm=False):
     """Preview without writes, apply with explicit consent and verify each change.
 
     Matching options are a no-op. Use confirm=True even on repeated applies.
+    Plans with changes require an idle database and server activity visibility.
+    A failed apply reports only verified changes; a failed preview reports none.
 
     .. code-block:: yaml
 
@@ -24,17 +26,48 @@ def managed(name, properties, instance_name="MSSQLSERVER", confirm=False):
             - confirm: true
     """
     test = __opts__.get("test", False)
-    result = __salt__["win_mssql_database_options.manage"](
-        name, properties=properties, instance_name=instance_name, test=test, confirm=confirm
-    )
-    changes = result["changes"]
-    ok = result["result"]
+    failed = {
+        "name": name,
+        "result": False,
+        "changes": {},
+        "comment": "Database options call failed; verify current values before retrying",
+    }
+    if type(test) is not bool or type(confirm) is not bool or (not test and not confirm):
+        failed["comment"] = "Use boolean test and confirm flags; apply requires confirm=True"
+        return failed
+    try:
+        result = __salt__["win_mssql_database_options.manage"](
+            name, properties=properties, instance_name=instance_name, test=test, confirm=not test
+        )
+        changes = result["changes"]
+        ok = result["result"]
+        if type(ok) is not bool or not isinstance(changes, dict):
+            return failed
+        if ok and "error" in result:
+            return failed
+        for key, diff in changes.items():
+            if (
+                key not in properties
+                or not isinstance(diff, dict)
+                or set(diff) != {"old", "new"}
+                or diff["new"] != properties[key]
+                or diff["old"] == diff["new"]
+            ):
+                return failed
+        if not ok:
+            if not test:
+                failed["changes"] = changes
+            if isinstance(result.get("error"), str) and result["error"]:
+                failed["comment"] = result["error"]
+            return failed
+    except Exception:
+        return failed
     comment = "Database options already match"
     if changes:
         comment = "Database options would change" if test else "Database options verified"
     return {
         "name": name,
-        "result": None if ok and test and changes else ok,
+        "result": None if test and changes else True,
         "changes": changes,
-        "comment": result.get("error", comment),
+        "comment": comment,
     }

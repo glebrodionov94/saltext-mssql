@@ -1,12 +1,14 @@
 """Narrow pyodbc interface: never forward provider text to Salt callers."""
 
 import re
+from collections.abc import Mapping
 
 
 class ODBCError(RuntimeError):
     """An ODBC operation failed; the outcome of a write may be unknown."""
 
     classification = None
+    _session = None
 
     def __str__(self):
         # Keep the optional SQLSTATE available to consumers, not in log messages.
@@ -28,12 +30,16 @@ def _classification(operation, args):
         r"\[42000\] \[Microsoft\]\[ODBC Driver 1[78] for SQL Server\]\[SQL Server\]", diagnostic
     ):
         return None
-    matches = _NATIVE.findall(diagnostic)
-    if len(matches) == 1:
-        if matches[0] == "21028":
-            return "replication_not_installed"
-        if matches[0] in _DENIED:
-            return "permission_denied"
+    match = _NATIVE.search(diagnostic)
+    if not match or _NATIVE.search(diagnostic, match.end()):
+        return None
+    # An unrecognized primary diagnostic can be followed by a known code.
+    if re.search(r";\s*\[[0-9A-Z]{5}\]", diagnostic[:match.start()]):
+        return None
+    if match[1] == "21028":
+        return "replication_not_installed"
+    if match[1] in _DENIED:
+        return "permission_denied"
     return None
 
 
@@ -57,72 +63,105 @@ def _call(operation, function, *args, **kwargs):
     raise error
 
 
-def installed_drivers(provider):
-    return _call("driver enumeration", provider.drivers)
+def installed_drivers(provider, cached=None):
+    def inventory():
+        names = provider.drivers() if cached is None else cached
+        if isinstance(names, (str, bytes, Mapping)):
+            raise ValueError
+        names = tuple(names)
+        if any(type(name) is not str or not name.strip() for name in names):
+            raise ValueError
+        return names
+
+    return _call("driver enumeration", inventory)
 
 
 def open_connection(provider, connection_string, timeout):
-    return _Connection(
-        _call("connection", provider.connect, connection_string, timeout=timeout, autocommit=True)
-    )
+    def connect():
+        return provider.connect(connection_string, timeout=timeout, autocommit=True)
+
+    return _Connection(_call("connection", connect))
 
 
 class _Handle:
-    def __init__(self, handle):
+    def __init__(self, handle, session=None):
         self._handle = handle
+        self._session = object() if session is None else session
+
+    def _call(self, operation, function, *args):
+        try:
+            return _call(operation, function, *args)
+        except ODBCError as error:
+            error._session = self._session
+            raise
+
+    def _method(self, operation, name, *args):
+        return self._call(operation, lambda: getattr(self._handle, name)(*args))
 
     def close(self):
-        _call("close", self._handle.close)
+        try:
+            self._method("close", "close")
+        except ODBCError as error:
+            # A failing finally block must not replace an interrupt or this
+            # session's original SQLSTATE. Unrelated errors do not mask close.
+            primary = error.__context__
+            interrupted = primary is not None and not isinstance(primary, Exception)
+            same_session = isinstance(primary, ODBCError) and primary._session is self._session
+            if not interrupted and not same_session:
+                raise
+        else:
+            return
+        raise primary
 
 
 class _Connection(_Handle):
     @property
     def timeout(self):
-        return _call("timeout read", getattr, self._handle, "timeout")
+        return self._call("timeout read", getattr, self._handle, "timeout")
 
     @timeout.setter
     def timeout(self, value):
-        _call("timeout update", setattr, self._handle, "timeout", value)
+        self._call("timeout update", setattr, self._handle, "timeout", value)
 
     @property
     def autocommit(self):
-        return _call("autocommit read", getattr, self._handle, "autocommit")
+        return self._call("autocommit read", getattr, self._handle, "autocommit")
 
     @autocommit.setter
     def autocommit(self, value):
-        _call("autocommit update", setattr, self._handle, "autocommit", value)
+        self._call("autocommit update", setattr, self._handle, "autocommit", value)
 
     def cursor(self):
-        return _Cursor(_call("cursor creation", self._handle.cursor))
+        return _Cursor(self._method("cursor creation", "cursor"), self._session)
 
     def commit(self):
-        _call("commit", self._handle.commit)
+        self._method("commit", "commit")
 
     def rollback(self):
-        _call("rollback", self._handle.rollback)
+        self._method("rollback", "rollback")
 
 
 class _Cursor(_Handle):
     @property
     def description(self):
-        return _call("metadata read", getattr, self._handle, "description")
+        return self._call("metadata read", getattr, self._handle, "description")
 
     @property
     def rowcount(self):
-        return _call("row count", getattr, self._handle, "rowcount")
+        return self._call("row count", getattr, self._handle, "rowcount")
 
     def execute(self, statement, *params):
-        _call("statement", self._handle.execute, statement, *params)
+        self._method("statement", "execute", statement, *params)
         return self
 
     def fetchone(self):
-        return _call("row fetch", self._handle.fetchone)
+        return self._method("row fetch", "fetchone")
 
     def fetchmany(self, size):
-        return _call("row fetch", self._handle.fetchmany, size)
+        return self._method("row fetch", "fetchmany", size)
 
     def nextset(self):
-        return _call("next result", self._handle.nextset)
+        return self._method("next result", "nextset")
 
     def __iter__(self):
         try:
@@ -130,4 +169,5 @@ class _Cursor(_Handle):
             return
         except Exception as exc:
             error = _failure("row fetch", exc)
+            error._session = self._session
         raise error

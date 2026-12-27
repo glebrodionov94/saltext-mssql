@@ -2,6 +2,7 @@
 from __future__ import annotations
 import logging
 from datetime import datetime, timezone
+from saltext.mssql.utils import _monitoring
 from saltext.mssql.utils._platform import is_windows
 
 log = logging.getLogger(__name__)
@@ -12,53 +13,53 @@ def __virtual__():
         return False, "win_mssql_s3 beacon is supported only on Windows"
     return __virtualname__
 
+def _options(config):
+    return _monitoring.history_options(__virtualname__, config, database_name=None,
+                                       max_age=86400, emit_recovery=True)
+
+
 def validate(config):
-    if not isinstance(config, list):
-        return False, "Configuration for win_mssql_s3 must be a list"
-    options = {}
-    for item in config:
-        if not isinstance(item, dict):
-            return False, "Each beacon option must be a dictionary"
-        options.update(item)
-    unknown = set(options) - {"instance_name", "database_name", "max_age", "emit_recovery"}
-    if unknown:
-        return False, f"Unknown win_mssql_s3 options: {sorted(unknown)}"
     try:
-        if int(options.get("max_age", 86400)) < 1:
-            return False, "max_age must be positive seconds"
-    except (TypeError, ValueError):
-        return False, "max_age must be integer seconds"
-    return True, "Valid win_mssql_s3 configuration"
+        _options(config)
+    except ValueError as exc:
+        return False, str(exc)
+    return True, f"Valid {__virtualname__} configuration"
+
 
 def beacon(config):
     """Check only SQL Server backup history; never call an S3 endpoint."""
-    options = {}
-    for item in config:
-        if isinstance(item, dict):
-            options.update(item)
-    instance = options.get("instance_name", "MSSQLSERVER")
-    database = options.get("database_name")
-    max_age = int(options.get("max_age", 86400))
-    emit_recovery = bool(options.get("emit_recovery", True))
+    try:
+        options = _options(config)
+    except ValueError:
+        return []
+    instance = options["instance_name"]
+    database = options["database_name"]
+    max_age = options["max_age"]
+    emit_recovery = options["emit_recovery"]
+    limit = 1000
     try:
         result = __salt__["win_mssql.backup_history"](
-            database_name=database, instance_name=instance, limit=1000
+            database_name=database, instance_name=instance, limit=limit
         )
-        if not result.get("result"):
-            raise RuntimeError(result.get("error", "Unable to read backup history"))
-        backups = [
-            row for row in result.get("backups", [])
-            if str(row.get("physical_device_name", "")).lower().startswith("s3://")
-        ]
-        latest = max(backups, key=lambda row: row.get("backup_finish_date") or "", default=None)
-        value = latest.get("backup_finish_date") if latest else None
-        finished = datetime.fromisoformat(str(value).replace("Z", "+00:00")) if value else None
-        if finished and finished.tzinfo is None:
-            finished = finished.replace(tzinfo=datetime.now().astimezone().tzinfo)
-        finished = finished.astimezone(timezone.utc) if finished else None
-        age = int((datetime.now(timezone.utc) - finished).total_seconds()) if finished else None
-        status = "missing" if finished is None else ("stale" if age > max_age else "healthy")
-        key = f"win_mssql_s3:{instance}:{database or '*'}"
+        rows = result.get("backups")
+        if result.get("result") is not True or not isinstance(rows, list):
+            return []
+        # backup_history orders by finish time descending, not by ISO string.
+        latest = next((row for row in rows
+                       if row["physical_device_name"].lower().startswith("s3://")), None)
+        if latest is None:
+            if len(rows) >= limit:
+                return []  # Older S3 history may be outside the window.
+            value = age = None
+            status = "missing"
+        else:
+            value = latest["backup_finish_date"]
+            finished = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            age = (datetime.now(timezone.utc) - finished.astimezone(timezone.utc)).total_seconds()
+            if age < 0:
+                return []
+            status = "stale" if age > max_age else "healthy"
+        key = f"win_mssql_s3:{(options['_beacon_name'], instance, database)!r}"
         previous = __context__.get(key)
         __context__[key] = status
         if previous == status or (previous is None and status == "healthy"):
@@ -75,6 +76,6 @@ def beacon(config):
             "max_age_seconds": max_age,
             "last_backup": value,
         }]
-    except Exception as exc:
-        log.warning("Unable to evaluate native S3 backup beacon: %s", exc)
+    except Exception:
+        log.warning("Unable to evaluate native S3 backup beacon")
         return []

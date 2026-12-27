@@ -1,0 +1,1 @@
+Verify local database and default object identities before changing SQL Server options. Refuse changes when other sessions, requests or locks are present or cannot be checked, and preserve verified progress on partial failure without reporting failed previews as changes.
