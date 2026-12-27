@@ -15,6 +15,12 @@ def __virtual__():
     return __virtualname__
 
 
+def _error(exc):
+    if isinstance(exc, _mail.MailError):
+        return str(exc)
+    return "Database Mail operation failed. Check the target before retrying."
+
+
 def info(name, profile_name, instance_name="MSSQLSERVER"):
     """
     Return account and profile settings without SMTP credentials.
@@ -23,7 +29,7 @@ def info(name, profile_name, instance_name="MSSQLSERVER"):
 
     .. code-block:: bash
 
-        salt-call --local win_mssql_database_mail.info Operations OpsProfile
+        salt-call --local win_mssql_database_mail.info name=Ops profile_name=Alerts
     """
     try:
         _mail.text(name, "account")
@@ -31,9 +37,14 @@ def info(name, profile_name, instance_name="MSSQLSERVER"):
         with closing(connect(instance_name, __pillar__, 10, "msdb")) as conn:
             status = _mail.capabilities(conn)
             current = _mail.snapshot(conn, name, profile_name)
-            return {"result": True, **status, **current}
+            public = (
+                "account", "profile", "external_credentials", "linked", "other_accounts",
+                "other_profiles", "granted", "next_sequence", "logging_level",
+            )
+            return {"result": True, "enabled": status["enabled"], "broker": status["broker"],
+                    **{key: current[key] for key in public}}
     except Exception as exc:
-        return {"result": False, "error": str(exc)}
+        return {"result": False, "error": _error(exc)}
 
 
 def _execute(conn, plan):
@@ -59,35 +70,41 @@ def manage(
     """
     Reconcile an account, its profile and membership in one msdb transaction.
 
+    A preview returns result=None for changes and True on a no-op. Apply
+    requires confirm=True. Removal also requires allow_drop=True and a
+    private, dedicated pair. Failures return result=False and empty changes;
+    check the target after a provider failure before retrying.
+
     CLI Example:
 
     .. code-block:: bash
 
-        salt-call --local win_mssql_database_mail.manage Ops Alerts email_address=ops@example.org mail_server_name=smtp.example.org test=True
+        salt-call --local win_mssql_database_mail.manage name=Ops profile_name=Alerts email_address=ops@example.org mail_server_name=smtp.example.org test=True
     """
     try:
         _mail.text(name, "account")
         _mail.text(profile_name, "profile")
         if type(test) is not bool or not (test or confirm is True):
-            raise ValueError("Use test=True or confirm=True")
+            raise _mail.MailError("Use test=True or confirm=True")
         if ensure not in ("present", "absent"):
-            raise ValueError("ensure must be present or absent")
+            raise _mail.MailError("ensure must be present or absent")
         if ensure == "absent" and allow_drop is not True:
-            raise ValueError("Removing an account and profile requires allow_drop=True")
+            raise _mail.MailError("Removing an account and profile requires allow_drop=True")
         args = (name, profile_name, ensure, email_address, mail_server_name, display_name,
                 reply_to_address, description, tcp_port, use_default_credentials, enable_ssl,
                 logging_level)
         with closing(connect(instance_name, __pillar__, 15, "msdb")) as conn:
             status = _mail.capabilities(conn)
             if ensure == "present" and not all(status.values()):
-                raise ValueError("Enable Database Mail XPs and msdb Service Broker first")
+                raise _mail.MailError("Enable Database Mail XPs and msdb Service Broker first")
             if not test:
                 conn.autocommit = False
             try:
                 if not test:
                     with closing(conn.cursor()) as cursor:
                         cursor.execute("SET XACT_ABORT ON; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
-                plan = _mail.plan(_mail.snapshot(conn, name, profile_name), *args)
+                before = _mail.snapshot(conn, name, profile_name)
+                plan = _mail.plan(before, *args)
                 if not plan.calls:
                     if not test:
                         conn.rollback()
@@ -95,8 +112,9 @@ def manage(
                 if test:
                     return {"result": None, "changes": plan.changes, "comment": "Would update Database Mail"}
                 _execute(conn, plan)
-                if _mail.plan(_mail.snapshot(conn, name, profile_name), *args).calls:
-                    raise RuntimeError("Database Mail verification failed")
+                after = _mail.snapshot(conn, name, profile_name, previous=before)
+                if not _mail.verified(before, after, plan.changes):
+                    raise _mail.MailError("Database Mail verification failed")
                 conn.commit()
                 return {"result": True, "changes": plan.changes, "comment": "Verified Database Mail"}
             except Exception:
@@ -104,4 +122,4 @@ def manage(
                     conn.rollback()
                 raise
     except Exception as exc:
-        return {"result": False, "changes": {}, "error": str(exc)}
+        return {"result": False, "changes": {}, "error": _error(exc)}

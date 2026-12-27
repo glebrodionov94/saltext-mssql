@@ -39,7 +39,7 @@ class AuditGroupTests(unittest.TestCase):
         self.write.assert_not_called()
         self.opts["test"] = False
         final = self.catalog(actions=["FAILED_LOGIN_GROUP", "LOGOUT_GROUP"])
-        self.read.side_effect = [self.catalog(), final, final]
+        self.read.side_effect = [self.catalog(), self.catalog(), final, final]
         applied = state.managed("Spec", **self.args)
         self.assertTrue(applied["result"], applied)
         self.assertEqual(applied["changes"]["add_groups"], ["LOGOUT_GROUP"])
@@ -64,7 +64,7 @@ class AuditGroupTests(unittest.TestCase):
             self.assertIn("allow_remove=True", refused["comment"])
         self.write.assert_not_called()
         final = self.catalog(actions=[keep, new])
-        self.read.side_effect = [self.catalog(), final, final]
+        self.read.side_effect = [self.catalog(), self.catalog(), final, final]
         applied = state.managed("Spec", allow_remove=True, **args)
         self.assertTrue(applied["result"], applied)
         self.assertEqual(applied["changes"]["remove_groups"], [old])
@@ -100,7 +100,7 @@ class AuditGroupTests(unittest.TestCase):
                       self.catalog(actions=expected, enabled=True),
                       self.catalog(actions=expected, guid="other"),
                       self.catalog(actions=expected, individual=True), RuntimeError("private")):
-            self.read.side_effect = [self.catalog(), final]
+            self.read.side_effect = [self.catalog(), self.catalog(), final]
             self.write.reset_mock()
             result = state.managed("Spec", **self.args)
             self.assertIs(result["result"], False, result)
@@ -109,7 +109,7 @@ class AuditGroupTests(unittest.TestCase):
             self.write.assert_called_once()
         self.write.reset_mock()
         self.write.side_effect = RuntimeError("private")
-        self.read.side_effect = [self.catalog(), self.catalog(actions=expected)]
+        self.read.side_effect = [self.catalog(), self.catalog(), self.catalog(actions=expected)]
         result = state.managed("Spec", **self.args)
         self.assertIs(result["result"], False, result)
         self.assertNotIn("private", str(result))
@@ -126,7 +126,7 @@ class AuditGroupTests(unittest.TestCase):
         self.assertEqual(preview["changes"]["remove_groups"], ["LOGOUT_GROUP"])
         self.write.assert_not_called()
         final = self.catalog(actions=["FAILED_LOGIN_GROUP"])
-        self.read.side_effect = [self.catalog(), final, final]
+        self.read.side_effect = [self.catalog(), self.catalog(), final, final]
         applied = api.manage("Spec", confirm=True, allow_remove=True, **args)
         self.assertTrue(applied["result"], applied)
         repeat = api.manage("Spec", test=True, allow_remove=True, **args)

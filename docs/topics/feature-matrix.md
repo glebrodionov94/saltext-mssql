@@ -236,3 +236,7 @@ classify missing components during a probe, not arbitrary procedure failures.
 reserves. [Agent](agent-jobs.md) and [scheduled backups](backup-policy.md)
 check related owners and schedules. [Principal reconciliation](principals.md)
 requires complete identity evidence and exclusive administration.
+
+### Catalog identity and verification
+
+[Permissions](permissions.md), [audits](audit.md), [storage](storage.md) and [Database Mail](database-mail.md) check catalog identity before changes. [Scripts](scripts.md) reject ambiguous results. Exclusive administration is still required.

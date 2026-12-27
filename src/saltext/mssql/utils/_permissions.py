@@ -116,56 +116,118 @@ def check_visibility(conn, target):
         raise PermissionError(f"{required} is required to inspect direct permissions")
 
 
+def _catalog_id(row, field, *, allow_zero=False):
+    value = row.get(field)
+    if type(value) is not int or not (0 if allow_zero else 1) <= value <= 2147483647:
+        raise ValueError(f"Invalid or missing SQL catalog {field}")
+    return value
+
+
+@dataclass(frozen=True)
+class _Identity:
+    principal_id: int
+    major_id: int
+    database_id: int | None
+    schema_id: int | None
+    object_code: str | None
+
+    @property
+    def kind(self):
+        return _OBJECT_TYPES.get(self.object_code)
+
+
+def _exact_name(row, expected, field="name"):
+    if row.get(field) != expected:
+        raise ValueError(f"Missing or mismatched SQL catalog {field}; use exact spelling")
+
+
 def resolve(conn, target):
-    """Resolve names under SQL Server's collation, without parsing multipart identifiers."""
-    principals = "sys.server_principals" if target.server_level else "sys.database_principals"
-    principal = _one(
-        conn, f"SELECT principal_id FROM {principals} WHERE name = ?", target.principal
+    """Require exact catalog spelling even under a case-insensitive collation."""
+    database_id = None
+    if target.server_level:
+        principal = _one(
+            conn,
+            "SELECT principal_id, name FROM sys.server_principals WHERE name = ?",
+            target.principal,
+        )
+    else:
+        principal = _one(
+            conn,
+            """SELECT principal_id, name, DB_NAME() AS database_name, DB_ID() AS database_id
+               FROM sys.database_principals WHERE name = ?""",
+            target.principal,
+        )
+        _exact_name(principal, target.database, "database_name")
+        database_id = _catalog_id(principal, "database_id")
+    _exact_name(principal, target.principal)
+    principal_id = _catalog_id(
+        principal, "principal_id", allow_zero=not target.server_level and target.principal == "public"
     )
     major_id = 0
-    kind = None
+    schema_id = object_code = None
     if target.scope == "endpoint":
-        major_id = _one(
-            conn, "SELECT endpoint_id FROM sys.endpoints WHERE name = ?", target.endpoint
-        )["endpoint_id"]
+        endpoint = _one(
+            conn, "SELECT endpoint_id, name FROM sys.endpoints WHERE name = ?", target.endpoint
+        )
+        _exact_name(endpoint, target.endpoint)
+        major_id = _catalog_id(endpoint, "endpoint_id")
     elif target.scope == "schema":
-        major_id = _one(
-            conn, "SELECT schema_id FROM sys.schemas WHERE name = ?", target.schema_name
-        )["schema_id"]
+        schema = _one(
+            conn, "SELECT schema_id, name FROM sys.schemas WHERE name = ?", target.schema_name
+        )
+        _exact_name(schema, target.schema_name)
+        schema_id = major_id = _catalog_id(schema, "schema_id")
     elif target.scope == "object":
         obj = _one(
             conn,
-            """SELECT o.object_id, o.type FROM sys.objects AS o
-               JOIN sys.schemas AS s ON o.schema_id = s.schema_id
+            """SELECT o.object_id, o.type, o.name, s.schema_id, s.name AS schema_name
+               FROM sys.objects AS o JOIN sys.schemas AS s ON o.schema_id = s.schema_id
                WHERE s.name = ? AND o.name = ? AND o.is_ms_shipped = 0""",
             target.schema_name,
             target.object_name,
         )
-        kind = _OBJECT_TYPES.get(obj["type"].strip())
+        _exact_name(obj, target.schema_name, "schema_name")
+        _exact_name(obj, target.object_name)
+        schema_id = _catalog_id(obj, "schema_id")
+        major_id = _catalog_id(obj, "object_id")
+        code = obj.get("type")
+        object_code = code.rstrip(" ") if isinstance(code, str) else None
+        kind = _OBJECT_TYPES.get(object_code)
         if not kind or (target.object_type and kind != target.object_type):
             raise ValueError("Unsupported or mismatched object type")
-        major_id = obj["object_id"]
-    return principal["principal_id"], major_id, kind
+    return _Identity(principal_id, major_id, database_id, schema_id, object_code)
 
 
 def snapshot(conn, target, ids):
     """Keep column exceptions separate. Never collapse multiple grantors into one."""
-    principal_id, major_id, _ = ids
     rows = _rows(
         conn,
-        f"""SELECT permission_name, state, minor_id, grantor_principal_id
+        f"""SELECT class, major_id, grantee_principal_id, grantor_principal_id,
+                   permission_name, state, minor_id
             FROM {target.catalog}
             WHERE class = ? AND major_id = ? AND grantee_principal_id = ?""",
         _CLASSES[target.scope],
-        major_id,
-        principal_id,
+        ids.major_id,
+        ids.principal_id,
     )
     current = {}
     columns = set()
     for row in rows:
-        name = row["permission_name"]
-        if row["minor_id"] != 0:
-            columns.add((name, row["minor_id"], row["state"], row["grantor_principal_id"]))
+        if (
+            _catalog_id(row, "class", allow_zero=True) != _CLASSES[target.scope]
+            or _catalog_id(row, "major_id", allow_zero=True) != ids.major_id
+            or _catalog_id(row, "grantee_principal_id", allow_zero=True) != ids.principal_id
+        ):
+            raise ValueError("Permission row does not match the resolved principal or securable")
+        grantor = _catalog_id(row, "grantor_principal_id")
+        minor = _catalog_id(row, "minor_id", allow_zero=True)
+        name = row.get("permission_name")
+        if not isinstance(name, str) or not _TOKEN.fullmatch(name):
+            raise ValueError("Invalid or missing SQL catalog permission_name")
+        if minor:
+            if target.scope != "object" or row["state"] not in (*_STATES, "R"):
+                raise ValueError("Invalid column permission row")
+            columns.add((name, minor, row["state"], grantor))
             continue
         if name in current or row["state"] not in _STATES:
             raise ValueError(f"Ambiguous grantors or unsupported state for {name}")
@@ -307,7 +369,7 @@ def check_authority(conn, target, ids, changes):
             WHERE class = ? AND major_id = ? AND minor_id = 0
             AND grantee_principal_id = {actor} AND state = 'W'""",
         _CLASSES[target.scope],
-        ids[1],
+        ids.major_id,
     )
     granted = {row["permission_name"] for row in delegated}
     for name, change in changes.items():

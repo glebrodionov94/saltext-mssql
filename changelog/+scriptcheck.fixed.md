@@ -1,0 +1,1 @@
+Reject ambiguous query columns and malformed marker results, verify write autocommit and affected counts, and preserve ODBC interruptions through cleanup. Limit script state changes to validated marker fields.

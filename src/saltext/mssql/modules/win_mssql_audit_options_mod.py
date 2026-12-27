@@ -49,6 +49,7 @@ def manage(name, guid, instance_name="MSSQLSERVER", queue_delay=None,
 
         salt-call --local win_mssql_audit_options.manage name=Trail guid=dae45032-9914-43aa-839f-f4a6d051baff queue_delay=2000 allow_change=True test=True
     """
+    outcome = None
     try:
         if type(test) is not bool or not (test or confirm is True):
             raise _options.Refusal("Use test=True or confirm=True")
@@ -56,8 +57,12 @@ def manage(name, guid, instance_name="MSSQLSERVER", queue_delay=None,
                                     max_rollover_files, on_failure, filter_event_id,
                                     remove_filter)
         with closing(connect(instance_name, __pillar__, 15, "master")) as conn:
-            return _options.reconcile(conn, name, guid, desired, allow_change, test)
+            outcome = _options.reconcile(conn, name, guid, desired, allow_change, test)
+        return outcome
     except _options.Refusal as exc:
         return dict(result=False, error=str(exc))
     except Exception:
+        if outcome and not test:
+            return dict(result=False, changes=outcome["changes"],
+                        error=outcome.get("error", "Audit connection close failed; inspect before retrying"))
         return dict(result=False, error="Audit options unavailable; inspect before retrying")

@@ -39,6 +39,7 @@ def driver(monkeypatch):
 def test_execution_failure(driver, stage, state, expected, caplog):
     conn = driver.connect.return_value
     raw = conn.cursor.return_value
+    conn.autocommit = True
     raw.rowcount = 1
     method = driver.connect if stage == "connect" else getattr(raw, stage)
     method.side_effect = RuntimeError(state, DIAGNOSTIC)

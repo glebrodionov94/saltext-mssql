@@ -60,3 +60,38 @@ def test_failure_sanitized(state):
         result = module.applied("marker", **OPTIONS, confirm=True)
         assert result["result"] is False and "sentinel" not in str(result)
         assert result["changes"] == expected
+
+
+@pytest.mark.parametrize("changes", [
+    None, [], "sentinel", {"sql": "sentinel"},
+    {"compliant": {"old": 0, "new": 1}},
+    {"compliant": {"old": False, "new": True, "debug": "sentinel"}},
+])
+@pytest.mark.parametrize("preview", [True, False])
+def test_invalid_changes_never_reach_state_output(state, changes, preview):
+    module, apply = state
+    module.__opts__["test"] = preview
+    apply.return_value = {"result": True, "changes": changes}
+    result = module.applied("marker", confirm=True, **OPTIONS)
+    assert result["result"] is False and result["changes"] == {}
+    assert "sentinel" not in repr(result)
+
+
+def test_preview_never_claims_an_executed_write(state):
+    module, apply = state
+    module.__opts__["test"] = True
+    apply.return_value = {"result": False, "error_type": "VerificationError"}
+    result = module.applied("marker", **OPTIONS)
+    assert result["result"] is False and result["changes"] == {}
+    assert "completed" not in result["comment"]
+
+
+
+@pytest.mark.parametrize("result,changes", [(0, {"set_executed": True}), (False, {}),
+                                            (False, {"set_executed": 1})])
+def test_verification_failure_requires_explicit_evidence(state, result, changes):
+    module, apply = state
+    apply.return_value = {"result": result, "error_type": "VerificationError", "changes": changes}
+    ret = module.applied("marker", confirm=True, **OPTIONS)
+    assert ret["result"] is False and ret["changes"] == {}
+    assert "completed" not in ret["comment"]

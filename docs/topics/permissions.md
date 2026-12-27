@@ -109,7 +109,19 @@ leaves a direct deny intact.
 ## Checks and boundaries
 
 - Use local Windows SQL Server 2012 or later. The module checks the engine and
-  resolves the target and principal before making a change.
+  resolves the target and principal before reading direct permissions. Use the
+  exact catalog spelling of the principal, database, schema, object and endpoint,
+  including case, even on a case-insensitive instance. `info`, preview and apply
+  fail on missing, ambiguous or mismatched identities rather than interpreting
+  them as an empty permission set. Catalog IDs must be integers; the database
+  role `public` can have principal ID zero. Server and database permissions use
+  major ID zero by design.
+- Permission rows must identify the resolved class, securable and grantee and
+  include a valid grantor and minor ID. The module rechecks the target and
+  principal before each `GRANT`, `DENY` or `REVOKE` and again before commit.
+  If an identity changes, the state stops and rolls back any earlier statements
+  in that transaction. Avoid concurrent changes to the same principals or targets;
+  the checks do not lock out other administrators.
 - The Minion needs permission to inspect security metadata. The module checks
   VIEW ANY DEFINITION for server scopes or VIEW DEFINITION on the database.
   On SQL Server 2022 and later it checks VIEW ANY SECURITY DEFINITION or

@@ -1,6 +1,7 @@
 """Database Mail snapshots and plans. All SQL parameters are bound by the caller."""
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from dataclasses import field
 
@@ -9,22 +10,36 @@ from saltext.mssql.utils._sql import execute_query
 _LEVELS = {"normal": "1", "extended": "2", "verbose": "3"}
 
 
+class MailError(ValueError):
+    """Operator-safe Database Mail diagnostic."""
+
+
 def text(value, label, size=128):
     if (not isinstance(value, str) or not value.strip() or value != value.strip()
             or re.search(r"[\x00-\x1f]", value) or len(value.encode("utf-16-le")) > 2 * size):
-        raise ValueError(f"Invalid {label}, expected 1 to {size} characters")
+        raise MailError(f"Invalid {label}, expected 1 to {size} characters")
     return value
 
 
 def _address(value):
     if not re.fullmatch(r"[^@\s,;<>]+@[^@\s,;<>]+", text(value, "email address")):
-        raise ValueError("Specify a single email address")
+        raise MailError("Specify a single email address")
     return value
 
 
-def _rows(conn, query):
-    data = execute_query(conn, query)["rows"]
+def _rows(conn, query, *required):
+    result = execute_query(conn, query)
+    columns = [key.lower() for key in result["columns"]]
+    if not set(required).issubset(columns) or len(columns) != len(set(columns)):
+        raise MailError("Missing or ambiguous Database Mail result columns")
+    data = result["rows"]
     return [{key.lower(): value for key, value in row.items()} for row in data]
+
+
+def _bit(value):
+    if type(value) not in (bool, int) or value not in (0, 1):
+        raise MailError("Invalid Database Mail flag metadata")
+    return bool(value)
 
 
 def capabilities(conn):
@@ -39,32 +54,82 @@ def capabilities(conn):
                   OBJECT_ID(N'dbo.sysmail_help_account_sp', N'P') AS provider""",
     )
     if len(rows) != 1 or (rows[0]["major"] or 0) < 11 or rows[0]["engine"] not in (2, 3):
-        raise ValueError("Requires SQL Server 2012 or later with Database Mail support")
-    if rows[0]["is_admin"] != 1:
-        raise PermissionError("Managing Database Mail requires sysadmin")
+        raise MailError("Requires SQL Server 2012 or later with Database Mail support")
+    if not _bit(rows[0]["is_admin"]):
+        raise MailError("Managing Database Mail requires sysadmin")
     if not rows[0]["provider"]:
-        raise ValueError("Database Mail procedures are unavailable in msdb")
-    return {"enabled": bool(rows[0]["enabled"]), "broker": bool(rows[0]["broker"])}
+        raise MailError("Database Mail procedures are unavailable in msdb")
+    return {"enabled": _bit(rows[0]["enabled"]), "broker": _bit(rows[0]["broker"])}
 
 
-def _lookup(rows, name):
-    matches = [row for row in rows if row["name"].casefold() == name.casefold()]
+def _name_key(value):
+    # Conservative collision screen, not a substitute for the msdb collation.
+    folded = unicodedata.normalize("NFKD", value.strip().casefold())
+    return "".join(c for c in folded if unicodedata.category(c) not in ("Mn", "Cf"))
+
+
+def _id(row, kind):
+    value = row[f"{kind}_id"]
+    if type(value) is not int or value <= 0:
+        raise MailError("Invalid Database Mail ownership metadata")
+    return value
+
+
+def _check_reference(row, kind, expected_id, name):
+    actual_id = _id(row, kind)
+    key = f"{kind}_name"
+    if key in row:
+        actual = row[key]
+        if (actual_id == expected_id and actual != name) or (
+            actual_id != expected_id and _name_key(actual) == _name_key(name)
+        ):
+            raise MailError("Inconsistent Database Mail ownership metadata")
+
+
+def _lookup(rows, name, kind, previous_id):
+    if previous_id is not None and any(
+        _id(row, kind) == previous_id and row["name"] != name for row in rows
+    ):
+        raise MailError("Database Mail verification failed: object renamed")
+    if len({_id(row, kind) for row in rows}) != len(rows):
+        raise MailError("Duplicate Database Mail object ID")
+    key = _name_key(name)
+    matches = [row for row in rows if _name_key(row["name"]) == key]
     if len(matches) > 1 or (matches and matches[0]["name"] != name):
-        raise ValueError("Use the exact, unambiguous spelling of the existing mail object")
+        raise MailError("Use the exact, unambiguous spelling of the existing mail object")
     return matches[0] if matches else None
 
 
-def snapshot(conn, name, profile_name):
-    account = _lookup(_rows(conn, "EXEC dbo.sysmail_help_account_sp"), name)
-    profile = _lookup(_rows(conn, "EXEC dbo.sysmail_help_profile_sp"), profile_name)
-    links = _rows(conn, "EXEC dbo.sysmail_help_profileaccount_sp")
-    levels = _rows(conn, "EXEC dbo.sysmail_help_configure_sp")
-    level = next(row["paramvalue"] for row in levels if row["paramname"] == "LoggingLevel")
+def snapshot(conn, name, profile_name, previous=None):
+    previous = previous or {}
+    accounts = _rows(conn, "EXEC dbo.sysmail_help_account_sp", "account_id", "name", "username")
+    profiles = _rows(conn, "EXEC dbo.sysmail_help_profile_sp", "profile_id", "name")
+    account = _lookup(accounts, name, "account", previous.get("account_id"))
+    profile = _lookup(profiles, profile_name, "profile", previous.get("profile_id"))
+    links = _rows(conn, "EXEC dbo.sysmail_help_profileaccount_sp",
+                  "account_id", "profile_id", "sequence_number")
+    levels = _rows(conn, "EXEC dbo.sysmail_help_configure_sp", "paramname", "paramvalue")
+    values = [str(row["paramvalue"]) for row in levels if row["paramname"] == "LoggingLevel"]
+    if len(values) != 1 or values[0] not in _LEVELS.values():
+        raise MailError("Missing or ambiguous Database Mail logging level")
     account_id = account["account_id"] if account else None
     profile_id = profile["profile_id"] if profile else None
+    for row in links:
+        _check_reference(row, "account", account_id, name)
+        _check_reference(row, "profile", profile_id, profile_name)
+    associations = {
+        (row["account_id"], row["profile_id"]): row["sequence_number"] for row in links
+    }
+    if len(associations) != len(links):
+        raise MailError("Duplicate Database Mail association")
     members = [row for row in links if row["profile_id"] == profile_id]
-    principals = _rows(conn, "EXEC dbo.sysmail_help_principalprofile_sp") if profile else []
+    principals = _rows(conn, "EXEC dbo.sysmail_help_principalprofile_sp", "profile_id") if profile else []
+    for row in principals:
+        _check_reference(row, "profile", profile_id, profile_name)
     return {
+        "associations": associations,
+        "account_id": account_id,
+        "profile_id": profile_id,
         "account": None if not account else {
             "email_address": account["email_address"],
             "display_name": account["display_name"],
@@ -72,10 +137,10 @@ def snapshot(conn, name, profile_name):
             "description": account["description"] or "",
             "mailserver_name": account["servername"],
             "port": account["port"],
-            "enable_ssl": bool(account["enable_ssl"]),
-            "use_default_credentials": bool(account["use_default_credentials"]),
+            "enable_ssl": _bit(account["enable_ssl"]),
+            "use_default_credentials": _bit(account["use_default_credentials"]),
         },
-        "external_credentials": bool(account and account["username"]),
+        "external_credentials": account is not None and account["username"] not in (None, ""),
         "profile": {"description": profile["description"] or ""} if profile else None,
         "linked": any(row["account_id"] == account_id for row in members),
         "other_accounts": any(row["account_id"] != account_id for row in members),
@@ -83,8 +148,27 @@ def snapshot(conn, name, profile_name):
                               for row in links),
         "granted": any(row["profile_id"] == profile_id for row in principals),
         "next_sequence": max((row["sequence_number"] for row in members), default=0) + 1,
-        "logging_level": next(k for k, v in _LEVELS.items() if v == str(level)),
+        "logging_level": next(k for k, v in _LEVELS.items() if v == values[0]),
     }
+
+
+def verified(before, after, changes):
+    """Verify against the original plan, not defaults inherited from readback."""
+    for key in ("account_id", "profile_id"):
+        if before[key] is not None and after[key] not in (None, before[key]):
+            return False
+    for key in ("account", "profile", "linked", "logging_level", "external_credentials",
+                "granted", "other_accounts", "other_profiles"):
+        expected = changes[key]["new"] if key in changes else before[key]
+        if expected != after[key]:
+            return False
+    expected_links = before["associations"].copy()
+    if "linked" in changes:
+        if changes["linked"]["new"]:
+            expected_links[after["account_id"], after["profile_id"]] = before["next_sequence"]
+        else:
+            del expected_links[before["account_id"], before["profile_id"]]
+    return expected_links == after["associations"]
 
 
 @dataclass
@@ -104,27 +188,29 @@ def plan(current, name, profile_name, ensure, email_address, mail_server_name, d
     account, profile = current["account"], current["profile"]
     link = {"account_name": name, "profile_name": profile_name}
     if current["external_credentials"]:
-        raise ValueError("Existing SMTP username/password accounts are outside the managed scope")
+        raise MailError("Existing SMTP username/password accounts are outside the managed scope")
     if ensure == "absent":
         if current["other_profiles"] or current["other_accounts"] or current["granted"]:
-            raise ValueError("Refusing to delete shared mail objects or a profile with principals")
+            raise MailError("Refusing to delete shared mail objects or a profile with principals")
         if not current["linked"] and (account or profile):
-            raise ValueError("Refusing to delete unrelated or unlinked mail objects")
+            raise MailError("Refusing to delete unrelated or unlinked mail objects")
         if current["linked"]:
-            result.add("linked", True, False, "delete_profileaccount", **link)
-            result.add("profile", profile, None, "delete_profile", profile_name=profile_name)
-            result.add("account", account, None, "delete_account", account_name=name)
+            account_id, profile_id = current["account_id"], current["profile_id"]
+            result.add("linked", True, False, "delete_profileaccount",
+                       account_id=account_id, profile_id=profile_id)
+            result.add("profile", profile, None, "delete_profile", profile_id=profile_id)
+            result.add("account", account, None, "delete_account", account_id=account_id)
         return result
 
     if description is not None and description != "":
         text(description, "description", 256)
     if tcp_port is not None and (type(tcp_port) is not int or not 1 <= tcp_port <= 65535):
-        raise ValueError("tcp_port must be an integer from 1 to 65535")
+        raise MailError("tcp_port must be an integer from 1 to 65535")
     for value in (use_default_credentials, enable_ssl):
         if value is not None and type(value) is not bool:
-            raise ValueError("Authentication and TLS switches must be booleans")
+            raise MailError("Authentication and TLS switches must be booleans")
     if not re.fullmatch(r"[a-zA-Z0-9_.:-]+", text(mail_server_name, "mail_server_name")):
-        raise ValueError("Invalid SMTP host")
+        raise MailError("Invalid SMTP host")
     wanted = dict(account) if account else {
         "display_name": email_address, "replyto_address": email_address,
         "description": "", "port": 25, "use_default_credentials": False, "enable_ssl": True,
@@ -137,8 +223,6 @@ def plan(current, name, profile_name, ensure, email_address, mail_server_name, d
     if reply_to_address is not None:
         optional["replyto_address"] = _address(reply_to_address)
     wanted.update({key: value for key, value in optional.items() if value is not None})
-    if account != wanted and current["other_profiles"]:
-        raise ValueError("Refusing to change an account used by another profile")
     result.add("account", account, wanted, "update_account" if account else "add_account",
                account_name=name, **wanted)
     desired_profile = {"description": description if description is not None
@@ -147,10 +231,16 @@ def plan(current, name, profile_name, ensure, email_address, mail_server_name, d
                profile_name=profile_name, **desired_profile)
     result.add("linked", current["linked"], True, "add_profileaccount",
                sequence_number=current["next_sequence"], **link)
+    if result.calls and current["other_profiles"]:
+        raise MailError("Refusing to change a pair whose account is used by another profile")
+    if result.calls and current["granted"]:
+        raise MailError("Refusing to change mail settings for a profile with principals")
+    if "profile" in result.changes and current["other_accounts"]:
+        raise MailError("Refusing to change the description of a profile with other accounts")
     if logging_level is not None:
         level = str(logging_level).lower()
         if level not in _LEVELS:
-            raise ValueError("logging_level must be Normal, Extended or Verbose")
+            raise MailError("logging_level must be Normal, Extended or Verbose")
         result.add("logging_level", current["logging_level"], level, "configure",
                    parameter_name="LoggingLevel", parameter_value=_LEVELS[level])
     return result

@@ -53,6 +53,11 @@ def info(
         return {"result": False, "error": str(exc)}
 
 
+def _check_identity(conn, target, ids):
+    if perms.resolve(conn, target) != ids:
+        raise RuntimeError("The SQL principal or securable changed during the operation")
+
+
 def _apply(conn, target, ids, current, columns, changes):
     expected = current.copy()
     for name, change in changes.items():
@@ -62,11 +67,11 @@ def _apply(conn, target, ids, current, columns, changes):
             expected[name] = change["new"]
     with closing(conn.cursor()) as cursor:
         for sql in perms.statements(target, changes):
+            _check_identity(conn, target, ids)
             cursor.execute(sql)
             while cursor.nextset():
                 pass
-    if perms.resolve(conn, target) != ids:
-        raise RuntimeError("The SQL principal or securable changed during the operation")
+    _check_identity(conn, target, ids)
     if perms.snapshot(conn, target, ids) != (expected, columns):
         raise RuntimeError("Direct permission verification failed")
 
@@ -115,7 +120,7 @@ def manage(
                 perms.check_visibility(conn, target)
                 ids = perms.resolve(conn, target)
                 current, columns = perms.snapshot(conn, target, ids)
-                names = perms.available(conn, target, ids[2])
+                names = perms.available(conn, target, ids.kind)
                 changes = perms.changes_for(
                     target,
                     current,

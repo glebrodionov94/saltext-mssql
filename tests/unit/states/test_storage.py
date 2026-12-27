@@ -23,32 +23,38 @@ def catalog(monkeypatch):
     data = {
         "db": {"name": "Lab", "database_id": 9, "major": 16, "engine": 3,
                "state_desc": "ONLINE", "is_read_only": False, "source_database_id": None,
-               "replica_id": None, "has_access": 1},
-        "groups": [{"name": "PRIMARY", "type": "FG", "is_read_only": False, "is_default": True}],
+               "replica_id": None, "has_access": 1, "can_view": 1},
+        "groups": [{"name": "PRIMARY", "data_space_id": 1, "type": "FG", "is_read_only": False, "is_default": True}],
         "files": [file_row(), file_row("log", 2, None)],
         "opts": {"test": True}, "module": module, "state": state, "conn": conn, "writes": [],
     }
 
     def query(connection, sql, params=()):
         assert connection is conn and sql.count("?") == len(params)
-        if "SERVERPROPERTY" in sql:
+        if "sys.dm_os_file_exists" in sql:
+            data.setdefault("path_probes", []).append((sql, params))
+            rows = data.get("destination", [{"file_exists": 0, "file_is_a_directory": 0,
+                                             "parent_directory_exists": 1, "used": 0, "can_view": 1}])
+        elif "SERVERPROPERTY" in sql:
             rows = [data["db"]]
         elif "sys.dm_db_file_space_usage" in sql:
             data["probes"].append((sql, params))
             if "probe_error" in data:
                 raise data["probe_error"]
             rows = data["usage"]
+        elif "dm_db_log_info" in sql:
+            data.setdefault("vlf_probes", []).append((sql, params))
+            rows = data.get("log_info", [])
         elif "sys.database_files" in sql:
             rows = data["files"]
         elif "sys.filegroups" in sql:
             rows = data["groups"]
-        elif "dm_db_log_info" in sql:
-            rows = data.get("log_info", [])
         else:
             raise AssertionError(sql)
         return {"rows": deepcopy(rows)}
 
-    def execute(sql):
+    def execute(sql, params=()):
+        data.setdefault("write_params", []).append(params)
         data["writes"].append(sql)
         if "apply" in data:
             data["apply"](sql)
@@ -121,7 +127,7 @@ def new_layout():
 
 
 def add_group(catalog):
-    catalog["groups"].append({"name": "Reports", "type": "FG", "is_default": False, "has_references": 0,
+    catalog["groups"].append({"name": "Reports", "data_space_id": 2, "type": "FG", "is_default": False, "has_references": 0,
                               "is_read_only": False})
 
 
@@ -216,7 +222,8 @@ def test_metadata_only_file_then_group(unused_ndf):
     (sql, params), = catalog["probes"]
     assert "sys.allocation_units" in sql and "VIEW DEFINITION" in sql
     assert "mixed_extent_page_count" in sql and "allocated_extent_page_count" in sql
-    assert params == (3, "report", "Reports", 8)
+    assert "f.physical_name = ?" in sql and "f.type = 0" in sql
+    assert params == (3, "report", "Reports", 8, r"D:\SQL\report.ndf")
     catalog["opts"]["test"] = False
     catalog["apply"] = lambda sql: catalog["files"].pop()
     applied = managed("Lab", files=files, allow_remove=True)
@@ -225,8 +232,11 @@ def test_metadata_only_file_then_group(unused_ndf):
     assert len(catalog["probes"]) == 2
     catalog["apply"] = lambda sql: catalog["groups"].pop()
     assert managed("Lab", filegroups=groups, allow_remove=True)["result"] is True
-    assert catalog["writes"] == ["ALTER DATABASE [Lab] REMOVE FILE [report]",
-                                 "ALTER DATABASE [Lab] REMOVE FILEGROUP [Reports]"]
+    file_sql, group_sql = catalog["writes"]
+    assert file_sql.endswith("ALTER DATABASE [Lab] REMOVE FILE [report]")
+    assert group_sql.endswith("ALTER DATABASE [Lab] REMOVE FILEGROUP [Reports]")
+    assert "THROW" in group_sql and "data_space_id" in group_sql
+    assert catalog["write_params"][-1] == (9, 2, "Reports")
 
 
 def assert_removal_refused(catalog, flag=True):
@@ -330,8 +340,11 @@ def test_guarded_cleanup(unused_ndf):
     catalog["apply"] = lambda sql: catalog["groups"].pop()
     assert managed("Lab", filegroups=group, allow_remove=True)["result"] is True
     assert managed("Lab", filegroups=group, allow_remove=True)["changes"] == {}
-    assert catalog["writes"] == ["ALTER DATABASE [Lab] REMOVE FILE [report]",
-                                 "ALTER DATABASE [Lab] REMOVE FILEGROUP [Reports]"]
+    file_sql, group_sql = catalog["writes"]
+    assert file_sql.endswith("ALTER DATABASE [Lab] REMOVE FILE [report]")
+    assert group_sql.endswith("ALTER DATABASE [Lab] REMOVE FILEGROUP [Reports]")
+    assert "THROW" in group_sql and "data_space_id" in group_sql
+    assert catalog["write_params"][-1] == (9, 2, "Reports")
 
 
 def test_log_add_remove_and_active_vlf(catalog, monkeypatch):
@@ -348,6 +361,9 @@ def test_log_add_remove_and_active_vlf(catalog, monkeypatch):
     catalog["log_info"] = [{"active": 1}]
     drop = {"log2": {"ensure": "absent"}}
     assert managed("Lab", files=drop, allow_remove=True)["result"] is False
+    sql, params = catalog["vlf_probes"][0]
+    assert "CASE WHEN vlf_active = 0 THEN 0 ELSE 1 END" in sql
+    assert "sys.database_files" in sql and params == (3, "log2", r"D:\SQL\log2.ldf")
     catalog["log_info"] = [{"active": 0}]
     catalog["apply"] = lambda sql: catalog["files"].pop()
     assert managed("Lab", files=drop, allow_remove=True)["result"] is True
@@ -436,3 +452,195 @@ def test_deferred_sql_error_is_not_success(catalog):
     assert not result["result"] and result["changes"] == {} and "SQL text" not in str(result)
     assert len(catalog["writes"]) == 1
     catalog["conn"].close.assert_called_once()
+
+
+@pytest.mark.parametrize("drift", [dict(file_id=8), dict(file_guid="replacement"),
+                                   dict(physical_name=r"D:\SQL\other.ldf")])
+def test_storage_guard_rejects_replaced_file_despite_matching_growth(catalog, drift):
+    catalog["files"][1]["file_guid"] = "original"
+    catalog["opts"]["test"] = False
+    catalog["apply"] = lambda sql: catalog["files"][1].update(growth=256, **drift)
+    result = catalog["state"].managed("Lab", files={"log": {"growth": "2MB"}})
+    assert result["result"] is False and not result["changes"]
+    assert "identity" in result["comment"] and len(catalog["writes"]) == 1
+
+
+def test_storage_guard_rename_is_not_removal(unused_ndf):
+    catalog = unused_ndf
+    catalog["opts"]["test"] = False
+    catalog["apply"] = lambda sql: catalog["files"][-1].update(name="renamed")
+    result = catalog["state"].managed("Lab", files={"report": {"ensure": "absent"}},
+                                      allow_remove=True)
+    assert result["result"] is False and not result["changes"]
+    assert "identity" in result["comment"] and len(catalog["writes"]) == 1
+
+
+def test_storage_guard_group_replacement_blocks_drop(catalog):
+    add_group(catalog)
+    catalog["groups"][-1]["data_space_id"] = 2
+    catalog["opts"]["test"] = False
+
+    def apply(sql):
+        if "MODIFY FILE" in sql:
+            catalog["files"][0].update(growth=256)
+            catalog["groups"][-1]["data_space_id"] = 3
+        else:
+            catalog["groups"].pop()
+
+    catalog["apply"] = apply
+    result = catalog["state"].managed("Lab", files={"data": {"growth": "2MB"}},
+                                      filegroups={"Reports": {"ensure": "absent"}}, allow_remove=True)
+    assert len(catalog["writes"]) == 1
+    assert result["result"] is False and "identity" in result["comment"]
+
+
+def test_storage_guard_add_uses_planned_default(catalog, monkeypatch):
+    from saltext.mssql.utils import _storage
+
+    monkeypatch.setattr(_storage, "check_destination", lambda path: None)
+    add_group(catalog)
+    catalog["opts"]["test"] = False
+    catalog["apply"] = lambda sql: catalog["files"].append(file_row("new", 3, "Reports"))
+    files = {"new": {"size": "8MB", "physical_name": "D:/SQL/new.ndf"}}
+    result = catalog["state"].managed("Lab", files=files)
+    assert catalog["writes"][0].endswith("TO FILEGROUP [PRIMARY]")
+    assert result["result"] is False and not result["changes"]
+    assert "Readback" in result["comment"]
+
+
+def test_storage_guard_keep_verified_progress_when_next_path_taken(catalog, monkeypatch):
+    from saltext.mssql.utils import _storage
+
+    def destination(path):
+        if catalog["writes"]:
+            raise _storage.Refusal("File path is already occupied")
+
+    monkeypatch.setattr(_storage, "check_destination", destination)
+    catalog["opts"]["test"] = False
+    catalog["apply"] = lambda sql: add_group(catalog)
+    result = catalog["state"].managed("Lab", **new_layout())
+    assert result["result"] is False and "occupied" in result["comment"]
+    assert list(result["changes"]) == ["add_group:Reports"]
+    assert len(catalog["writes"]) == 1
+
+
+@pytest.mark.parametrize("drift", [{"used": 1}, {"can_view": None}, {"file_exists": 1},
+                                   {"file_is_a_directory": 1}, {"parent_directory_exists": 0},
+                                   {"used": False}, {"used": None}, None])
+def test_storage_guard_new_path_requires_server_evidence(catalog, monkeypatch, drift):
+    from saltext.mssql.utils import _storage
+
+    monkeypatch.setattr(_storage, "check_destination", lambda path: None)
+    clear = {"file_exists": 0, "file_is_a_directory": 0, "parent_directory_exists": 1,
+             "used": 0, "can_view": 1}
+    catalog["destination"] = [] if drift is None else [{**clear, **drift}]
+    for test in (False, True):
+        catalog["opts"]["test"] = test
+        result = catalog["state"].managed("Lab", **new_layout())
+        assert not catalog["writes"]
+        assert result["result"] is False and "path" in result["comment"]
+    sql, params = catalog["path_probes"][0]
+    assert "sys.master_files" in sql and "VIEW ANY DEFINITION" in sql
+    assert params == (r"D:\SQL\report.ndf",) * 2
+
+
+@pytest.mark.parametrize("case", ["unknown_vlf", "offline_survivor", "readonly_survivor"])
+def test_storage_guard_log_deletion_evidence(catalog, case):
+    catalog["files"].append(file_row("log2", 3, None))
+    catalog["log_info"] = [{"active": False if case == "unknown_vlf" else 0}]
+    if case == "offline_survivor":
+        catalog["files"][1]["state_desc"] = "OFFLINE"
+    if case == "readonly_survivor":
+        catalog["files"][1]["is_read_only"] = True
+    catalog["opts"]["test"] = False
+    catalog["apply"] = lambda sql: catalog["files"].pop()
+    result = catalog["state"].managed("Lab", files={"log2": {"ensure": "absent"}}, allow_remove=True)
+    assert not catalog["writes"]
+    assert result["result"] is False and not result["changes"]
+
+
+@pytest.mark.parametrize("drift", [dict(file_id=2), dict(name="log"),
+                                   dict(physical_name="d:/sql/LOG.ldf")])
+def test_storage_guard_ambiguous_drop_identity(catalog, drift):
+    row = file_row("extra", 3, None)
+    row.update(drift)
+    catalog["files"].append(row)
+    catalog["files"].append(file_row("retained", 4, None))
+    catalog["log_info"] = [{"active": 0}]
+    catalog["opts"]["test"] = False
+    result = catalog["state"].managed("Lab", files={row["name"]: {"ensure": "absent"}},
+                                      allow_remove=True)
+    assert not catalog["writes"]
+    assert result["result"] is False and "identity" in result["comment"]
+
+
+def test_storage_guard_disabled_max_allows_exact_size_repeat_not_growth(catalog):
+    catalog["files"][0].update(max_size=0, growth=0)
+    catalog["opts"]["test"] = False
+    managed = catalog["state"].managed
+    result = managed("Lab", files={"data": {"size": "8MB", "growth": "0KB"}})
+    assert result["result"] is True and not result["changes"] and not catalog["writes"]
+    assert managed("Lab", files={"data": {"size": "16MB"}})["result"] is False
+    assert not catalog["writes"]
+
+
+@pytest.mark.parametrize("growth", ["2MB", "10%"])
+def test_storage_guard_disabled_max_requires_explicit_enable(catalog, growth):
+    catalog["files"][0].update(max_size=0, growth=0)
+    catalog["opts"]["test"] = False
+    managed = catalog["state"].managed
+    result = managed("Lab", files={"data": {"growth": growth}})
+    assert not catalog["writes"]
+    assert result["result"] is False and "max_size" in result["comment"]
+    catalog["opts"]["test"] = True
+    result = managed("Lab", files={"data": {"growth": growth, "max_size": "64MB"}})
+    assert result["result"] is None and not catalog["writes"]
+
+
+@pytest.mark.parametrize("drift", [dict(state_desc="OFFLINE"), dict(is_read_only=True)])
+def test_storage_guard_default_requires_writable_data(catalog, drift):
+    add_group(catalog)
+    row = file_row("report", 3, "Reports")
+    row.update(drift)
+    catalog["files"].append(row)
+    catalog["opts"]["test"] = False
+    result = catalog["state"].managed("Lab", default_filegroup="Reports")
+    assert not catalog["writes"]
+    assert result["result"] is False and "Default group" in result["comment"]
+
+
+def test_storage_guard_cannot_drop_group_without_reference_visibility(catalog):
+    add_group(catalog)
+    catalog["db"]["can_view"] = 0
+    catalog["opts"]["test"] = False
+    result = catalog["state"].managed("Lab", filegroups={"Reports": {"ensure": "absent"}},
+                                      allow_remove=True)
+    assert not catalog["writes"]
+    assert result["result"] is False and "VIEW DEFINITION" in result["comment"]
+
+
+@pytest.mark.parametrize("action", ["modify", "remove"])
+def test_storage_guard_write_batch_checks_pinned_file(unused_ndf, action):
+    catalog = unused_ndf
+    catalog["files"][-1]["file_guid"] = "original"
+    catalog["opts"]["test"] = False
+    spec = {"ensure": "absent"} if action == "remove" else {"growth": "2MB"}
+    result = catalog["state"].managed("Lab", files={"report": spec}, allow_remove=True)
+    sql, = catalog["writes"]
+    assert "THROW" in sql and sql.index("THROW") < sql.index("ALTER DATABASE")
+    assert "DB_ID() = ?" in sql and "file_guid" in sql and "physical_name" in sql
+    assert catalog["write_params"] == [(9, 3, "report", r"D:\SQL\report.ndf", "original", 2)]
+    assert result["result"] is False and not result["changes"]
+
+
+def test_storage_guard_log_engine_ceiling_repeats_without_write(catalog):
+    catalog["opts"]["test"] = False
+    managed = catalog["state"].managed
+    catalog["files"][1]["max_size"] = 4096
+    files = {"log": {"max_size": "unlimited"}}
+    catalog["apply"] = lambda sql: catalog["files"][1].update(max_size=268435456)
+    assert managed("Lab", files=files)["result"] is True
+    repeat = managed("Lab", files=files)
+    assert repeat["result"] is True and not repeat["changes"]
+    assert len(catalog["writes"]) == 1 and "MAXSIZE = UNLIMITED" in catalog["writes"][0]
+    assert catalog["write_params"] == [(9, 2, "log", r"D:\SQL\log.ldf", "", 0)]

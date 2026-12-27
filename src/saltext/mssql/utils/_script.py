@@ -96,7 +96,9 @@ def _prepare(source, params, *, write=False):
             raise ValueError
     if not statement.isascii():
         raise ValueError
-    text = statement.strip().removesuffix(";").rstrip()
+    # Match the ASCII grammar; str.strip() also discards U+001C through U+001F.
+    whitespace = " \t\r\n\v\f"
+    text = statement.strip(whitespace).removesuffix(";").rstrip(whitespace)
     match = re.fullmatch(_INSERT if write else _READ, text, re.I | re.ASCII)
     if write and not match:
         match = re.fullmatch(_UPDATE, text, re.I | re.ASCII)
@@ -113,10 +115,14 @@ def _prepare(source, params, *, write=False):
 
 def _count(salt, target, statement, params):
     report = salt["win_mssql.query"](statement=statement, parameters=params, **target)
-    (column,) = report["columns"]
-    if report.get("result") is not True or column.lower() != "value":
+    if (report.get("result") is not True or not isinstance(report["columns"], list)
+            or not isinstance(report["rows"], list)):
         raise ValueError
+    (column,) = report["columns"]
     (row,) = report["rows"]
+    if (type(column) is not str or column.lower() != "value"
+            or not isinstance(row, Mapping) or set(row) != {column}):
+        raise ValueError
     value = row[column]
     if type(value) is not int or value < 0:
         raise ValueError
@@ -162,7 +168,10 @@ def run(salt, operation, instance, database, timeout, statement_timeout, read, p
     except Exception:
         return failure("WriteError", "Write failed. Verify the outcome before retrying.")
     try:
-        if _count(salt, target, read, params) != 1:
+        verified = _count(salt, target, read, params)
+        affected = report.get("rowcount")
+        # -1 is ODBC's unknown count, not a reported zero-row update.
+        if verified != 1 or type(affected) is not int or affected not in (-1, 1):
             raise ValueError
     except Exception:
         error = failure("VerificationError", "Write completed but marker could not be verified.")

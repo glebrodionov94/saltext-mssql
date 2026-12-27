@@ -64,16 +64,18 @@ def manage(name, files=None, filegroups=None, default_filegroup=None, allow_remo
             for index, (step, diff, sql) in enumerate(todo):
                 cursor = conn.cursor()
                 try:
-                    cursor.execute(sql)
+                    guard, params = _storage.write_guard(before, step)
+                    cursor.execute(guard + sql, params)
                     while cursor.nextset():
                         pass
                 finally:
                     cursor.close()
                 after = _storage.snapshot(conn, name)
-                if (before["database"]["database_id"] != after["database"]["database_id"]
-                        or _storage.plan(conn, after, *args) != todo[index + 1:]):
-                    raise _storage.Refusal(f"Readback mismatch after {step}; inspect storage")
+                _storage.check_step(before, after, step, diff)
                 changes[step] = diff
+                if _storage.plan(conn, after, *args) != todo[index + 1:]:
+                    raise _storage.Refusal(f"Readback mismatch after {step}; inspect storage")
+                before = after
             return {"result": True, "changes": changes}
         finally:
             conn.close()

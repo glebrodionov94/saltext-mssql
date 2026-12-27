@@ -57,7 +57,17 @@ Preview with `test=True`. Preview reads real dependencies: stage the parent
 first if missing. Enabling a specification requires a started audit. Changes
 to an existing destination, binding or full `actions` set, and disabling, require
 `allow_change: true`. These can interrupt collection for all dependent resources.
-Execution stops on failure. Inspect `changes.completed`, `changes.enabled`
+
+Before changing an existing resource and after each DDL statement, the module
+rechecks the catalog, including dependencies, audit identity, specification ID,
+and the remaining plan. It checks queue, retention, reservation, failure policy
+and filter for unexpected changes without returning the filter text. A failed
+read, replacement or unexpected change stops subsequent steps. These checks do
+not lock the resource: another writer could still change it between a read and
+DDL. Keep exclusive access throughout the operation.
+
+Inspect `changes.completed` (statements that returned without error, not proof
+of the final state), `changes.enabled`
 (null if absent or unknown) and inventory before recovery. DDL is not atomic;
 there is no automatic replay or rollback. Startup verification requires STARTED.
 

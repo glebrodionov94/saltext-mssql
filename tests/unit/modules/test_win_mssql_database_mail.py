@@ -48,10 +48,17 @@ class DatabaseMailTests(unittest.TestCase):
     def query(self, conn, sql):
         self.assertIs(conn, self.conn)
         if "SERVERPROPERTY" in sql:
-            return {"rows": [self.caps]}
+            return {"rows": [self.caps], "columns": list(self.caps)}
         action, rows = self.answers.pop(0)
         self.assertEqual(sql, f"EXEC dbo.sysmail_{action}_sp")
-        return {"rows": rows}
+        columns = {
+            "help_account": ["account_id", "name", "username"],
+            "help_profile": ["profile_id", "name"],
+            "help_profileaccount": ["profile_id", "account_id", "sequence_number"],
+            "help_principalprofile": ["profile_id"],
+            "help_configure": ["paramname", "paramvalue"],
+        }
+        return {"rows": rows, "columns": columns[action]}
 
     def commands(self):
         return [call.args for call in self.cursor.execute.call_args_list if "sysmail_" in call.args[0]]
@@ -148,7 +155,8 @@ class DatabaseMailTests(unittest.TestCase):
         result = state.managed(**_CONFIG)
         self.assertFalse(result["result"])
         self.assertEqual(result["changes"], {})
-        self.assertIn("profile creation failed", result["comment"])
+        self.assertNotIn("profile creation failed", result["comment"])
+        self.assertIn("Check the target", result["comment"])
         self.conn.rollback.assert_called_once()
         self.conn.commit.assert_not_called()
 
@@ -209,3 +217,197 @@ class DatabaseMailTests(unittest.TestCase):
             result = state.managed(**{**_CONFIG, **invalid})
             self.assertFalse(result["result"], invalid)
         self.assertFalse(self.commands())
+
+    def test_provider_errors_are_private(self):
+        self.connect.side_effect = ValueError("synthetic-provider-marker")
+        for response in (api.info("Ops", "Alerts"), state.managed(**_CONFIG)):
+            self.assertIs(response["result"], False)
+            self.assertNotIn("synthetic-provider-marker", str(response))
+
+    def test_removal_requires_unambiguous_ownership(self):
+        for account, profile, links, grants in (
+            (None, _PROFILE, [dict(_LINK, account_id=None)], []),
+            (_ACCOUNT, _PROFILE, [_LINK, _LINK], []),
+            (_ACCOUNT, _PROFILE, [_LINK], [{"profile_id": None}]),
+            (_ACCOUNT, _PROFILE, [dict(_LINK, profile_name="Foreign")], []),
+            (_ACCOUNT, _PROFILE, [dict(_LINK, account_name="Foreign")], []),
+        ):
+            with self.subTest(links=links, grants=grants):
+                self.answers.clear()
+                self.data(account, profile, links, grants)
+                result = state.absent("Ops", "Alerts", allow_drop=True)
+                self.assertIs(result["result"], False)
+                self.assertFalse(self.commands())
+        self.conn.commit.assert_not_called()
+
+    def test_shadow_names_are_not_absence(self):
+        self.opts["test"] = True
+        for shadow in ("Ops ", "ops", "Ｏps", "Ops\u0301"):
+            with self.subTest(shadow=shadow):
+                self.answers.clear()
+                self.data(dict(_ACCOUNT, name=shadow))
+                result = state.absent("Ops", "Alerts", allow_drop=True)
+                self.assertIs(result["result"], False)
+                self.assertIn("unambiguous", result["comment"])
+        self.cursor.execute.assert_not_called()
+
+    def test_delete_uses_only_verified_ids(self):
+        self.existing()
+        self.opts["test"] = True
+        preview = state.absent("Ops", "Alerts", allow_drop=True)
+        self.assertIsNone(preview["result"])
+        self.cursor.execute.assert_not_called()
+        self.existing()
+        self.data()
+        self.opts["test"] = False
+        applied = state.absent("Ops", "Alerts", allow_drop=True)
+        self.assertIs(applied["result"], True)
+        self.assertEqual(preview["changes"], applied["changes"])
+        self.assertEqual([args for _, args in self.commands()], [(7, 3), (3,), (7,)])
+        for sql, _ in self.commands():
+            self.assertNotIn("_name =", sql)
+            self.assertIn("_id =", sql)
+
+    def test_verification_pins_identity_and_preserved_settings(self):
+        for changed in (dict(account_id=9), dict(enable_ssl=0)):
+            with self.subTest(changed=changed):
+                self.existing()
+                account = dict(_ACCOUNT, port=587, **changed)
+                self.data(account, _PROFILE, [dict(_LINK, account_id=account["account_id"])])
+                result = state.managed(**_CONFIG, tcp_port=587)
+                self.assertIs(result["result"], False)
+                self.assertIn("verification", result["comment"])
+                self.assertFalse(result["changes"])
+        self.conn.commit.assert_not_called()
+
+    def test_renamed_pair_does_not_verify_removal(self):
+        self.existing()
+        self.data(dict(_ACCOUNT, name="Renamed"), dict(_PROFILE, name="NewProfile"))
+        result = state.absent("Ops", "Alerts", allow_drop=True)
+        self.assertIs(result["result"], False)
+        self.conn.rollback.assert_called_once()
+        self.conn.commit.assert_not_called()
+
+    def test_missing_grant_result_set_cannot_authorize_removal(self):
+        def missing(conn, sql):
+            data = self.query(conn, sql)
+            if "help_principalprofile" in sql:
+                data["columns"] = []
+            return data
+
+        self.existing()
+        self.data()
+        with patch.object(mail, "execute_query", missing):
+            result = state.absent("Ops", "Alerts", allow_drop=True)
+        self.assertIs(result["result"], False)
+        self.assertFalse(self.commands())
+        self.conn.commit.assert_not_called()
+
+    def test_present_cannot_expand_access_or_repurpose_shared_objects(self):
+        for links, grants, changes in (
+            ([dict(_LINK, profile_id=8)], [], {}),
+            ([], [{"profile_id": 3}], {}),
+            ([_LINK], [{"profile_id": 3}], {"tcp_port": 587}),
+            ([_LINK, dict(_LINK, account_id=10)], [], {"description": "Other"}),
+        ):
+            with self.subTest(links=links, grants=grants):
+                for preview in (True, False):
+                    self.opts["test"] = preview
+                    self.data(_ACCOUNT, _PROFILE, links, grants)
+                    response = state.managed(**_CONFIG, **changes)
+                    self.assertIs(response["result"], False)
+                    self.assertFalse(response["changes"])
+                    self.assertFalse(self.commands())
+
+    def test_shared_matching_pair_is_read_only(self):
+        for preview in (True, False):
+            self.opts["test"] = preview
+            self.data(_ACCOUNT, _PROFILE, [_LINK, dict(_LINK, profile_id=8)], [{"profile_id": 3}])
+            result = state.managed(**_CONFIG)
+            self.assertIs(result["result"], True)
+            self.assertEqual(result["changes"], {})
+        self.assertFalse(self.commands())
+        self.conn.commit.assert_not_called()
+
+    def test_bad_evidence_does_not_authorize_changes(self):
+        self.opts["test"] = True
+        for key in ("broker", "enabled"):
+            with self.subTest(key=key), patch.dict(self.caps, {key: "0"}):
+                self.answers.clear()
+                self.data()
+                self.assertIs(state.managed(**_CONFIG)["result"], False)
+        for invalid in (dict(username=0), dict(enable_ssl="0"), dict(use_default_credentials=None)):
+            with self.subTest(invalid=invalid):
+                self.answers.clear()
+                self.data(dict(_ACCOUNT, **invalid), _PROFILE, [_LINK])
+                self.assertIs(state.absent("Ops", "Alerts", allow_drop=True)["result"], False)
+        self.cursor.execute.assert_not_called()
+
+    def test_removal_cannot_leave_orphan_link(self):
+        self.existing()
+        self.data(links=[_LINK])
+        result = state.absent("Ops", "Alerts", allow_drop=True)
+        self.assertIs(result["result"], False)
+        self.conn.commit.assert_not_called()
+
+    def test_append_verifies_order_and_existing_members(self):
+        for new_id, sequence in ((10, 1), (11, 9)):
+            with self.subTest(new_id=new_id, sequence=sequence):
+                other = dict(_LINK, account_id=10, sequence_number=8)
+                self.data(_ACCOUNT, _PROFILE, [other])
+                self.data(_ACCOUNT, _PROFILE, [dict(other, account_id=new_id),
+                                              dict(_LINK, sequence_number=sequence)])
+                result = state.managed(**_CONFIG)
+                self.assertIs(result["result"], False)
+                self.assertFalse(result["changes"])
+        self.conn.commit.assert_not_called()
+
+    def test_info_returns_only_public_fields(self):
+        self.existing()
+        original = mail.snapshot
+
+        def traced(*args, **kwargs):
+            return dict(original(*args, **kwargs), internal="private-marker")
+
+        with patch.object(mail, "snapshot", traced):
+            result = api.info("Ops", "Alerts")
+        self.assertIs(result["result"], True)
+        self.assertEqual(set(result), {
+            "result", "enabled", "broker", "account", "profile", "external_credentials",
+            "linked", "other_accounts", "other_profiles", "granted", "next_sequence",
+            "logging_level",
+        })
+
+    def test_deferred_provider_failure_rolls_back_without_disclosure(self):
+        self.existing()
+        self.cursor.nextset.side_effect = RuntimeError("synthetic-provider-marker")
+        result = state.absent("Ops", "Alerts", allow_drop=True)
+        self.assertIs(result["result"], False)
+        self.assertEqual(result["changes"], {})
+        self.assertNotIn("synthetic-provider-marker", str(result))
+        self.assertEqual(len(self.commands()), 1)
+        self.conn.rollback.assert_called_once()
+        self.conn.commit.assert_not_called()
+
+    def test_conflicting_global_logging_evidence_is_not_a_noop(self):
+        self.existing()
+        self.answers[3][1].append({"paramname": "LoggingLevel", "paramvalue": "3"})
+        response = api.manage(**_CONFIG, logging_level="Extended", test=True)
+        self.assertIs(response["result"], False)
+        self.assertFalse(response["changes"])
+        self.cursor.execute.assert_not_called()
+
+    def test_exact_name_with_shadow_cannot_authorize_deletion(self):
+        for index, shadow in (
+            (0, dict(_ACCOUNT, name="Ops ", account_id=8)),
+            (1, dict(_PROFILE, name="alerts", profile_id=4)),
+        ):
+            with self.subTest(index=index):
+                self.answers.clear()
+                self.existing()
+                self.answers[index][1].append(shadow)
+                result = state.absent("Ops", "Alerts", allow_drop=True)
+                self.assertIs(result["result"], False)
+                self.assertIn("unambiguous", result["comment"])
+                self.assertFalse(self.commands())
+        self.conn.commit.assert_not_called()

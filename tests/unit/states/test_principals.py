@@ -232,11 +232,12 @@ def test_direct_permissions_independent_of_inherited(monkeypatch):
         assert "grantee_principal_id = ?" in sql and params == (0, 0, 300)
         rows = {300: {"DELETE": "grant"}, 301: inherited}
         return {"rows": [{"permission_name": name, "state": "G" if kind == "grant" else "D",
-                          "minor_id": 0, "grantor_principal_id": 1}
+                          "minor_id": 0, "grantor_principal_id": 1,
+                          "class": 0, "major_id": 0, "grantee_principal_id": 300}
                          for name, kind in rows[params[-1]].items()]}
 
     monkeypatch.setattr(perms, "execute_query", query)
-    direct, _ = perms.snapshot(None, target, (300, 0, None))
+    direct, _ = perms.snapshot(None, target, perms._Identity(300, 0, 7, None, None))
     names = {key: key for key in inherited}
     desired = {"grant": ["SELECT"], "deny": ["UPDATE"], "revoke": ["DELETE"]}
     for _ in range(2):

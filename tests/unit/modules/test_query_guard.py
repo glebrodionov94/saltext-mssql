@@ -81,6 +81,7 @@ class Cursor:
 
 
 class Session:
+    autocommit = True
     proof = ("Lab", READER)
     fail = None
     timeout = 0
@@ -287,3 +288,85 @@ def test_caller_batch_itself_requires_reader(db):
     sql, params = db.calls[-1]
     assert sql.startswith("IF USER_NAME() = N'saltext_mssql_reader'\nBEGIN\n")
     assert sql.endswith("\nEND") and params == (SECRET,)
+
+
+@pytest.mark.parametrize("names, values", [
+    (("id", "id"), (7, SECRET)), (("id", "ID"), (7, SECRET)),
+    (("", ""), (7, SECRET)), ((None,), (SECRET,)),
+    (("id",), (7, SECRET)), (("id", "label"), (7,)),
+])
+def test_ambiguous_or_incomplete_rows_are_not_projected(db, monkeypatch, names, values):
+    original = Cursor.execute
+
+    def execute(self, sql, params=()):
+        self.description = [(name,) for name in names]
+        return original(self, sql, params)
+
+    monkeypatch.setattr(Cursor, "execute", execute)
+    monkeypatch.setattr(Cursor, "__iter__", lambda _: iter([values]))
+    result = api.query("SELECT * FROM dbo.Reports", database="Lab")
+    assert result["result"] is False and result["error_type"] == "SQLError"
+    assert "rows" not in result and SECRET not in repr(result)
+    db.check_closed()
+
+
+
+@pytest.mark.parametrize("mode", [False, 1, None, "True"])
+def test_execute_requires_verified_autocommit(db, mode):
+    db.autocommit = mode
+    result = api.execute(WRITE, [SECRET], confirm=True)
+    assert result["result"] is False and result["error_type"] == "ConnectionError"
+    assert db.closed and not db.cursors and len(db.connections) == 1
+    assert db.autocommit is mode
+
+
+@pytest.mark.parametrize("observed", [True, 1.0])
+def test_timeout_readback_requires_integer(db, monkeypatch, observed):
+    monkeypatch.setattr(Session, "timeout", property(lambda _: observed, lambda *_: None))
+    result = api.query(READ, [SECRET], database="Lab", statement_timeout=1)
+    assert result["result"] is False and not db.cursors and db.closed
+
+
+@pytest.mark.parametrize("count", [True, "1", 1.5, -2])
+def test_invalid_driver_count_is_not_coerced(db, monkeypatch, count):
+    original = Cursor.execute
+
+    def execute(self, sql, params=()):
+        self.rowcount = count
+        return original(self, sql, params)
+
+    monkeypatch.setattr(Cursor, "execute", execute)
+    result = api.execute(WRITE, [SECRET], confirm=True)
+    assert result["result"] is False and result["error_type"] == "SQLError"
+    assert db.calls == [(WRITE, (SECRET,))]
+    db.check_closed()
+
+
+@pytest.mark.parametrize("state, expected", [("HYT00", "Timeout"), ("HY008", "Cancelled")])
+def test_failed_cleanup_does_not_mask_primary_interruption(db, monkeypatch, state, expected):
+    def interrupted(*args):
+        raise RuntimeError(state, SECRET)
+
+    def broken_close(handle):
+        handle.closed = True
+        raise RuntimeError(SECRET)
+
+    monkeypatch.setattr(Cursor, "nextset", interrupted)
+    monkeypatch.setattr(Cursor, "close", broken_close)
+    monkeypatch.setattr(Session, "close", broken_close)
+    result = api.execute(WRITE, [SECRET], confirm=True)
+    assert result["result"] is False and result["error_type"] == expected
+    assert SECRET not in repr(result) and db.calls == [(WRITE, (SECRET,))]
+    db.check_closed()
+
+
+def test_cleanup_failure_alone_does_not_return_success(db, monkeypatch):
+    def broken_close(handle):
+        handle.closed = True
+        raise RuntimeError(SECRET)
+
+    monkeypatch.setattr(Cursor, "close", broken_close)
+    result = api.execute(WRITE, [SECRET], confirm=True)
+    assert result["result"] is False and result["error_type"] == "SQLError"
+    assert SECRET not in repr(result) and len(db.calls) == 1
+    db.check_closed()

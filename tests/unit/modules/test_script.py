@@ -265,9 +265,10 @@ def test_real_query_and_execute_with_recording_odbc(api, monkeypatch):
     for cursor, count in zip(cursors, (0, 0, 1)):
         cursor.nextset.return_value = None
         cursor.description = [("VALUE",)]
+        cursor.rowcount = 1
         cursor.fetchone.return_value = ("Reports", "saltext_mssql_reader")
         cursor.__iter__.return_value = [(count,)]
-        session = Mock()
+        session = Mock(autocommit=True)
         session.cursor.return_value = cursor
         sessions.append(session)
     connect = Mock(side_effect=sessions)
@@ -283,3 +284,46 @@ def test_real_query_and_execute_with_recording_odbc(api, monkeypatch):
     cursors[1].execute.assert_called_once_with(WRITE.upper(), (7,))
     for session in sessions:
         session.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("probe", [
+    dict(row(0), rows=[{"value": 0, "extra": "sentinel"}]),
+    dict(row(0), columns={"value": 0}),
+    dict(row(0), rows=({"value": 0},)),
+])
+def test_ambiguous_probe_cannot_authorize_write(api, probe):
+    module, sql = api
+    sql.query.side_effect = [probe, row(1)]
+    report = module.apply(**OPTIONS, test=False, confirm=True)
+    assert report["result"] is False and report["error_type"] == "ReadError"
+    assert "sentinel" not in repr(report)
+    sql.execute.assert_not_called()
+
+
+
+@pytest.mark.parametrize("count", [0, 2, True, 1.0, None, -2])
+def test_readback_cannot_override_contradictory_write_count(api, count):
+    module, sql = api
+    sql.query.side_effect = [row(0), row(1)]
+    sql.execute.return_value = {"result": True, "rowcount": count}
+    result = module.apply(**OPTIONS, test=False, confirm=True)
+    assert result["result"] is False and result["error_type"] == "VerificationError"
+    assert result["changes"] == {"set_executed": True}
+    assert sql.query.call_count == 2 and sql.execute.call_count == 1
+
+
+def test_unknown_odbc_count_requires_matching_readback(api):
+    module, sql = api
+    sql.query.side_effect = [row(0), row(1)]
+    sql.execute.return_value = {"result": True, "rowcount": -1}
+    result = module.apply(**OPTIONS, test=False, confirm=True)
+    assert result["result"] is True and sql.query.call_count == 2
+
+
+@pytest.mark.parametrize("options", [{"test_sql": READ + "\x1c"}, {"set_sql": "\x1f" + WRITE}])
+def test_control_separators_are_not_stripped_for_preview(api, options):
+    module, sql = api
+    sql.query.return_value = row(0)
+    result = module.apply(**{**OPTIONS, **options})
+    assert result["result"] is False and result["error_type"] == "InvalidInput"
+    assert not sql.mock_calls
