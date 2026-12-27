@@ -36,10 +36,12 @@ def _lookup(provider, *args, **kwargs):
     return {"result": False, "error": "Incomplete database inventory"}
 
 
-def list(instance_name="MSSQLSERVER", detailed=False):
+def list(instance_name="MSSQLSERVER", detailed=False, include_system=True, include_files=None,
+        include_options=False, include_size=False, include_backup=False):
     """Return result and visible databases, or result=False on lookup failure.
 
-    Set detailed=True to include owners and files.
+    Set include_system=False to omit system databases. include_files overrides
+    detailed. Options, allocated size and backup history are opt-in.
 
     CLI Example:
 
@@ -47,13 +49,17 @@ def list(instance_name="MSSQLSERVER", detailed=False):
 
         salt-call --local win_mssql_database.list instance_name=ERP detailed=True
     """
-    return _lookup("win_mssql.database_list", instance_name=instance_name, detailed=detailed)
+    return _lookup("win_mssql.database_list", instance_name=instance_name, detailed=detailed,
+                   include_system=include_system, include_files=include_files,
+                   include_options=include_options, include_size=include_size, include_backup=include_backup)
 
 
-def info(name, instance_name="MSSQLSERVER", include_files=True):
+def info(name, instance_name="MSSQLSERVER", include_files=True,
+        include_options=False, include_size=False, include_backup=False):
     """Return result, existence and available properties, or result=False on failure.
 
-    Set include_files=False to skip the file catalog.
+    Set include_files=False to omit file details. Options, allocated size and
+    backup history are opt-in. Files are also exposed at the legacy top level.
 
     CLI Example:
 
@@ -61,9 +67,13 @@ def info(name, instance_name="MSSQLSERVER", include_files=True):
 
         salt-call --local win_mssql_database.info name=Sales instance_name=ERP
     """
-    return _lookup(
-        "win_mssql.database_info", name, instance_name=instance_name, include_files=include_files
+    reply = _lookup(
+        "win_mssql.database_info", name, instance_name=instance_name, include_files=include_files,
+        include_options=include_options, include_size=include_size, include_backup=include_backup,
     )
+    if "files" in reply and isinstance(reply.get("database"), dict):
+        return {**reply, "database": {**reply["database"], "files": reply["files"]}}
+    return reply
 
 
 def exists(name, instance_name="MSSQLSERVER"):

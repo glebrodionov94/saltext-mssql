@@ -165,7 +165,20 @@ _DATABASE_FIELDS = {
 }
 
 
-def _database_rows(instance_name, name, files):
+_INVENTORY_OPTIONS = {
+    "auto_close": "is_auto_close_on",
+    "auto_shrink": "is_auto_shrink_on",
+    "auto_create_statistics": "is_auto_create_stats_on",
+    "auto_update_statistics": "is_auto_update_stats_on",
+    "auto_update_statistics_async": "is_auto_update_stats_async_on",
+    "read_committed_snapshot": "is_read_committed_snapshot_on",
+    "snapshot_isolation": "snapshot_isolation_state_desc",
+    "page_verify": "page_verify_option_desc",
+}
+_BACKUP_FIELDS = ("full_finish", "differential_finish", "log_finish")
+
+
+def _database_rows(instance_name, name, files, system, options, size, backup):
     """Stream a single catalog query, checking for truncated and deferred results."""
     columns = _DATABASE_COLUMNS + ", COUNT(*) OVER () AS catalog_count"
     expected = _DATABASE_FIELDS | {"catalog_count"}
@@ -180,13 +193,43 @@ def _database_rows(instance_name, name, files):
                          OR HAS_PERMS_BY_NAME('master', 'DATABASE', 'CREATE DATABASE') = 1
                          THEN 1 ELSE 0 END AS can_confirm_absence"""
         expected.add("can_confirm_absence")
+    if options:
+        columns += "".join(f", d.{field} AS {key}" for key, field in _INVENTORY_OPTIONS.items())
+        expected.update(_INVENTORY_OPTIONS)
+    if backup:
+        # Group before joining files. A reused database name must not inherit history.
+        columns += """, r.database_guid AS inventory_guid,
+                      h.full_finish, h.differential_finish, h.log_finish"""
+        expected.update(("inventory_guid", *_BACKUP_FIELDS))
+        source += """ LEFT JOIN sys.database_recovery_status AS r ON r.database_id = d.database_id
+            LEFT JOIN (
+                SELECT database_guid,
+                       MAX(CASE WHEN type = 'D' THEN backup_finish_date END) AS full_finish,
+                       MAX(CASE WHEN type = 'I' THEN backup_finish_date END) AS differential_finish,
+                       MAX(CASE WHEN type = 'L' THEN backup_finish_date END) AS log_finish
+                FROM msdb.dbo.backupset
+                WHERE type IN ('D','I','L') AND backup_finish_date IS NOT NULL
+                  AND is_copy_only = 0 AND is_damaged = 0 AND is_snapshot = 0
+                GROUP BY database_guid
+            ) AS h ON h.database_guid = r.database_guid"""
+    if size:
+        columns += ", sizes.data_pages, sizes.log_pages"
+        expected.update(("data_pages", "log_pages"))
+        source += """ LEFT JOIN (
+            SELECT database_id,
+                   SUM(CASE WHEN type_desc = 'ROWS' THEN CAST(size AS bigint) END) AS data_pages,
+                   SUM(CASE WHEN type_desc = 'LOG' THEN CAST(size AS bigint) END) AS log_pages
+            FROM sys.master_files GROUP BY database_id
+        ) AS sizes ON sizes.database_id = d.database_id"""
     order = "d.name"
     if files:
         columns += """, f.file_id, f.name AS logical_name, f.type_desc AS file_type,
-                       f.physical_name, f.size / 128 AS size_mb, f.growth, f.is_percent_growth"""
+                       f.physical_name, f.size / 128.0E0 AS size_mb, f.growth, f.is_percent_growth"""
         expected.update(("file_id", *_FILE_FIELDS))
         source += " LEFT JOIN sys.master_files AS f ON f.database_id = d.database_id"
         order += ", f.file_id"
+    if not system:
+        source += " WHERE d.database_id > 4"
     sql = f"SELECT {columns} FROM {source} ORDER BY {order}"
     with closing(connect(instance_name, __pillar__, 5, "master")) as conn:
         with closing(conn.cursor()) as cursor:
@@ -219,12 +262,15 @@ def _database_rows(instance_name, name, files):
                 raise ValueError
 
 
-def _database_details(instance_name, files, name=None):
+def _database_details(instance_name, files, name=None, *, system=True, options=False, size=False, backup=False):
     """Fold ordered file rows without merging conflicting database identities."""
     databases = []
     ids, names = set(), set()
     previous = None
-    with closing(_database_rows(instance_name, name, files)) as rows:
+    flags = (files, system, options, size, backup)
+    if not all(type(flag) is bool for flag in flags):
+        raise ValueError("Inventory switches must be boolean")
+    with closing(_database_rows(instance_name, name, *flags)) as rows:
         for row in rows:
             database_id = row["database_id"]
             if (type(database_id) is not int or database_id < 1 or not row["name"]
@@ -252,6 +298,18 @@ def _database_details(instance_name, files, name=None):
                         raise ValueError
                     databases[-1]["files"].append(file_data)
                 last_file = file_id
+    for item in databases:
+        if options:
+            item["options"] = {key: item.pop(key) for key in _INVENTORY_OPTIONS}
+        if backup:
+            history = {key: item.pop(key) for key in _BACKUP_FIELDS}
+            item["backup"] = history if item.pop("inventory_guid") else None
+        if size:
+            data, log_pages = item.pop("data_pages"), item.pop("log_pages")
+            item["size"] = None if data is None or log_pages is None else {
+                "data_mb": data / 128, "log_mb": log_pages / 128,
+                "total_mb": (data + log_pages) / 128,
+            }
     return databases
 
 
@@ -261,7 +319,8 @@ def _database_read_error():
     return {"result": False, "error": message}
 
 
-def database_list(instance_name="MSSQLSERVER", detailed=False):
+def database_list(instance_name="MSSQLSERVER", detailed=False, include_system=True, include_files=None,
+        include_options=False, include_size=False, include_backup=False):
     """
     List visible databases in name order, including database_id, create_date
     and owner. Set detailed=True to include visible files in the same query.
@@ -276,13 +335,16 @@ def database_list(instance_name="MSSQLSERVER", detailed=False):
     try:
         if type(detailed) is not bool:
             raise ValueError("detailed must be a boolean")
-        databases = _database_details(instance_name, detailed)
+        files = detailed if include_files is None else include_files
+        databases = _database_details(instance_name, files, system=include_system,
+                                      options=include_options, size=include_size, backup=include_backup)
         return {"result": True, "instance_name": instance_name, "databases": databases}
     except Exception:
         return _database_read_error()
 
 
-def database_info(name, instance_name="MSSQLSERVER", include_files=True):
+def database_info(name, instance_name="MSSQLSERVER", include_files=True,
+        include_options=False, include_size=False, include_backup=False):
     """
     Return properties and file layout for one local database. Pass
     include_files=False to skip the file catalog and omit the files key.
@@ -302,7 +364,8 @@ def database_info(name, instance_name="MSSQLSERVER", include_files=True):
             raise ValueError("Invalid database name")
         if type(include_files) is not bool:
             raise ValueError("include_files must be a boolean")
-        rows = _database_details(instance_name, include_files, name)
+        rows = _database_details(instance_name, include_files, name, options=include_options,
+                                 size=include_size, backup=include_backup)
         result = {"result": True, "exists": bool(rows), "name": name, "instance_name": instance_name}
         if rows:
             result["database"] = rows[0]

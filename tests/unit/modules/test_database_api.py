@@ -26,11 +26,13 @@ def test_inventory(salt):
     listing = salt["win_mssql.database_list"]
     listing.return_value = {"result": True, "databases": []}
     assert api.list("ERP", detailed=True) is listing.return_value
-    listing.assert_called_once_with(instance_name="ERP", detailed=True)
+    listing.assert_called_once_with(instance_name="ERP", detailed=True, include_system=True,
+                                    include_files=None, include_options=False, include_size=False, include_backup=False)
     reader = salt["win_mssql.database_info"]
     reader.return_value = {"result": True, "exists": True, "database": {"name": "Sales"}, "files": []}
-    assert api.info("Sales") is reader.return_value
-    reader.assert_called_once_with("Sales", instance_name="MSSQLSERVER", include_files=True)
+    assert api.info("Sales")["database"] == {"name": "Sales", "files": []}
+    reader.assert_called_once_with("Sales", instance_name="MSSQLSERVER", include_files=True,
+                                   include_options=False, include_size=False, include_backup=False)
 
 
 @pytest.mark.parametrize("found", [False, True])
@@ -40,7 +42,8 @@ def test_exists_requires_explicit_answer(salt, found):
     assert api.exists("Sales", "ERP") == {
         "result": True, "exists": found, "name": "Sales", "instance_name": "ERP"
     }
-    reader.assert_called_once_with("Sales", instance_name="ERP", include_files=False)
+    reader.assert_called_once_with("Sales", instance_name="ERP", include_files=False,
+                                   include_options=False, include_size=False, include_backup=False)
 
 
 @pytest.mark.parametrize("reply", [None, {"result": False, "error": "denied"},

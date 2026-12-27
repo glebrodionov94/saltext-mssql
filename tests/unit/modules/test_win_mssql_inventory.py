@@ -56,6 +56,54 @@ class DatabaseInventoryTests(unittest.TestCase):
             self.assertEqual([f["physical_name"] for f in item["files"]], [f"{i}-1", f"{i}-2"])
             self.assertNotIn("file_id", item["files"][0])
 
+    def test_optional_size_and_system_filter_in_one_statement(self):
+        db = self.catalog(1000)
+        db.execute("UPDATE sys.master_files SET size=129 WHERE file_id=1")
+        self.queries.clear()
+        rows = api.database_list(detailed=True, include_system=False, include_files=False,
+                                 include_size=True)["databases"]
+        self.assertEqual(len(self.queries), 1)
+        self.assertNotIn("backupset", self.queries[0])
+        self.assertEqual(len(rows), 996)
+        self.assertEqual(rows[0]["database_id"], 5)
+        self.assertNotIn("files", rows[0])
+        self.assertEqual(rows[0]["size"], {"data_mb": 129/128, "log_mb": 2, "total_mb": 385/128})
+        self.catalog()
+        self.assertEqual(api.database_info("db0001", include_size=True)["database"]["size"]["total_mb"], 3)
+
+    def test_invalid_inventory_switches_before_connect(self):
+        for key in ("include_size", "include_options", "include_backup", "include_files"):
+            self.assertFalse(api.database_info("db", **{key: 1})["result"])
+            self.assertFalse(api.database_list(**{key: 1})["result"])
+        self.assertFalse(api.database_list(include_system=0)["result"])
+        self.connect.assert_not_called()
+
+    def test_backup_history_grouped_by_identity_before_files(self):
+        db = self.catalog()
+        db.executescript("""
+            CREATE TABLE sys.database_recovery_status(database_id, database_guid);
+            INSERT INTO sys.database_recovery_status VALUES (1, 'current');
+            CREATE TABLE backupset(database_guid, type, backup_finish_date, is_copy_only, is_damaged, is_snapshot);
+            INSERT INTO backupset VALUES ('old','D','2026-03-01',0,0,0),
+              ('current','D','2026-01-01',0,0,0), ('current','D','2026-02-01',0,0,0),
+              ('current','L','2026-02-02',1,0,0), ('current','I','2026-02-03',0,1,0);
+        """)
+        # SQLite has no three-part object names.
+        cursor = MagicMock()
+        def execute(query, params):
+            rows = db.execute(query.replace("msdb.dbo.backupset", "backupset"), params)
+            cursor.description = rows.description
+            cursor.__iter__.return_value = iter(rows)
+        cursor.execute.side_effect = execute
+        cursor.nextset.return_value = None
+        self.connect.return_value = MagicMock()
+        self.connect.return_value.cursor.return_value = cursor
+        rows = api.database_list(include_backup=True, include_files=True)["databases"]
+        cursor.execute.assert_called_once()
+        self.assertEqual(len(rows[0]["files"]), 2)
+        self.assertEqual(rows[0]["backup"], {"full_finish": "2026-02-01", "differential_finish": None, "log_finish": None})
+        self.assertIsNone(rows[1]["backup"])
+
     def test_default_list_stays_lightweight(self):
         self.catalog()
         result = api.database_list()
