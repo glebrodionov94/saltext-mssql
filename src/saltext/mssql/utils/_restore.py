@@ -1,0 +1,348 @@
+"""Internal native restore planning; never round numeric(25,0) LSNs to floats."""
+
+import re
+from contextlib import closing
+from datetime import datetime
+from decimal import Decimal
+from uuid import UUID
+
+from saltext.mssql.utils._discovery import s3_capability
+from saltext.mssql.utils._sql import quote_identifier
+
+
+class Refusal(Exception):
+    """Safe, static diagnostic for an unsupported or unverifiable operation."""
+
+
+def require(condition, message):
+    if not condition:
+        raise Refusal(message)
+
+
+def _literal(value):
+    return "N'" + value.replace("'", "''") + "'"
+
+
+def _query(conn, sql, args=()):
+    # Keep raw Decimal and datetime values, and surface deferred ODBC errors.
+    with closing(conn.cursor()) as cursor:
+        cursor.execute(sql, args)
+        rows = None
+        while True:
+            if cursor.description:
+                require(rows is None, "Unexpected additional result set")
+                columns = [field[0] for field in cursor.description]
+                rows = [dict(zip(columns, row, strict=True)) for row in cursor]
+            if not cursor.nextset():
+                return rows or []
+
+
+def _move_sql(move):
+    return "".join(f", MOVE {_literal(key)} TO {_literal(path)}" for key, path in move.items())
+
+
+def _path(value):
+    require(isinstance(value, str) and len(value.encode("utf-16le")) <= 518
+            and re.fullmatch(r"[A-Za-z]:[\\/].+", value), "Expected drive-qualified local path")
+    path = value.replace("/", "\\")
+    for part in path[3:].split("\\"):
+        require(part and not part.endswith((".", " ")) and not re.search(r'[<>:"|?*~\x00-\x1f]', part)
+                and not re.fullmatch(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:LPT|COM)[0-9¹²³]",
+                                     part.split(".")[0].rstrip(), re.I), "Unsafe Windows path")
+    return path
+
+
+def _url(value):
+    match = re.fullmatch(r"s3://([A-Za-z0-9.-]+)(?::([0-9]{1,5}))?/"
+                         r"([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])/([A-Za-z0-9._/-]+)", value)
+    require(match and len(value) <= 259, "Invalid native S3 URL")
+    host, port, bucket, key = match.groups()
+    require(all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", part)
+                for part in host.split(".")) and (not port or 1 <= int(port) <= 65535)
+            and ".." not in bucket and not {"", ".", ".."}.intersection(key.split("/")),
+            "Invalid native S3 URL")
+    return value
+
+
+def _name(value):
+    return (isinstance(value, str) and value and value == value.strip()
+            and len(value.encode("utf-16le")) <= 256 and value.isprintable())
+
+
+def inputs(name, source, media, move, instance, timeout):
+    require(_name(instance) and re.fullmatch(r"[\w$-]+", instance), "Invalid local instance")
+    require(type(timeout) is int and 0 < timeout <= 86400, "Expected a bounded timeout")
+    for database in (name, source):
+        require(_name(database) and database.casefold() not in {"master", "model", "msdb", "tempdb"},
+                "Expected a user database")
+    require(name.casefold() != source.casefold(), "Specify a new target name")
+    require(isinstance(move, dict) and move and all(_name(key) for key in move), "Invalid MOVE map")
+    paths = {key: _path(value) for key, value in move.items()}
+    targets = {value.casefold() for value in paths.values()}
+    require(len(targets) == len(move) == len({key.casefold() for key in move}), "Duplicate MOVE")
+    require(isinstance(media, list) and media, "Expected ordered media")
+    devices = []
+    for item in media:
+        require(isinstance(item, dict) and set(item) == {"source", "position"},
+                "Expected source and position")
+        position, path = item["position"], item["source"]
+        require(type(position) is int and 1 <= position <= 32767 and isinstance(path, str),
+                "Invalid backup source or position")
+        url = path.startswith("s3://")
+        if url:
+            require(position == 1, "A native URL must contain one backup set")
+        path = _url(path) if url else _path(path)
+        require(path.casefold() not in targets, "MOVE collides with media")
+        devices.append(dict(source=path, position=position, url=url))
+    return devices, paths
+
+
+def _vacant(conn, name, move):
+    target, = _query(conn, "SELECT DB_ID(?) AS target_id", (name,))
+    require(target["target_id"] is None, "Target database already exists")
+    for path in move.values():
+        probe, = _query(conn, """
+            SELECT file_exists, file_is_a_directory, parent_directory_exists,
+                   (SELECT COUNT(*) FROM sys.master_files
+                    WHERE UPPER(REPLACE(physical_name, '/', '\\')) = UPPER(?)) AS used
+            FROM sys.dm_os_file_exists(?)
+        """, (path, path))
+        require(probe["file_exists"] == probe["file_is_a_directory"] == probe["used"] == 0
+                and probe["parent_directory_exists"] == 1, "Unavailable MOVE path")
+
+
+def _layout(files, move, full):
+    layout = {}
+    targets = {value.casefold() for value in move.values()}
+    for file in files:
+        row = {key.lower(): value for key, value in file.items()}
+        key = row["logicalname"]
+        require(key in move and key not in layout and row["type"] in ("D", "L")
+                and (not full or row["ispresent"] is True),
+                "Unsupported file or incomplete MOVE map")
+        # FILELISTONLY can report numeric zero instead of NULL for an active file.
+        drop_lsn = row["droplsn"]
+        require(drop_lsn is None or (type(drop_lsn) is int and drop_lsn == 0)
+                or (type(drop_lsn) is Decimal and drop_lsn.is_zero()),
+                "Dropped file or invalid DropLSN")
+        require(_path(row["physicalname"]).casefold() not in targets, "MOVE reuses source file")
+        require(type(row["fileid"]) is int and row["fileid"] > 0, "Invalid file ID")
+        layout[key] = (row["type"], row["fileid"], _guid(row["uniqueid"]))
+    require(len({v[1] for v in layout.values()}) == len({v[2] for v in layout.values()})
+            == len(layout), "Ambiguous file identity")
+    require(set(layout) == set(move) and {v[0] for v in layout.values()} == {"D", "L"},
+            "Expected a complete data and log file map")
+    return layout
+
+
+def _from(item):
+    return ("FROM URL = " if item["url"] else "FROM DISK = ") + _literal(item["source"])
+
+
+def _options(item):
+    if item["url"]:
+        return " WITH CHECKSUM, STOP_ON_ERROR"
+    return f" WITH FILE = {item['position']}, CHECKSUM, STOP_ON_ERROR"
+
+
+def _header(conn, item):
+    rows = _query(conn, "RESTORE HEADERONLY " + _from(item))
+    require(not item["url"] or len(rows) == 1, "Ambiguous S3 media")
+    selected = [row for row in rows if type(row["Position"]) is int
+                and row["Position"] == item["position"]]
+    require(len(selected) == 1, "Missing or ambiguous media position")
+    return selected[0]
+
+
+def _guid(value):
+    parsed = UUID(str(value))
+    require(parsed.int, "Missing GUID")
+    return str(parsed)
+
+
+def _lsn(value):
+    require(type(value) in (int, Decimal) and 0 < value == int(value), "Invalid LSN")
+    return int(value)
+
+
+def _stop_time(value):
+    if value is None:
+        return None
+    require(isinstance(value, str) and re.fullmatch(r"[0-9]{4}-\d\d-\d\dT\d\d:\d\d:\d\d", value),
+            "STOPAT requires local YYYY-MM-DDTHH:MM:SS")
+    return datetime.fromisoformat(value)
+
+
+def _validate_chain(headers, source, stop, major):
+    full = headers[0]
+    fork = _guid(full["RecoveryForkID"])
+    seen = set()
+    end = finish = valid_until = None
+    has_logs = False
+    for index, row in enumerate(headers):
+        kind = row["BackupType"]
+        require(type(kind) is int and (kind == 1 if not index else
+                kind == 2 or (index == 1 and kind == 5)), "Expected full, optional diff, then logs")
+        require(type(row["SoftwareVersionMajor"]) is int and 14 <= row["SoftwareVersionMajor"] <= major
+                and row["HasBackupChecksums"] is True
+                and row["IsDamaged"] is False and row["IsSnapshot"] is False
+                and row["HasIncompleteMetaData"] is False, "Unsupported or unsafe backup set")
+        require(row["DatabaseName"] == source and all(
+            _guid(row[key]) == _guid(full[key]) for key in ("FamilyGUID", "BindingID")
+        ), "Source database identity mismatch")
+        require(_guid(row["FirstRecoveryForkID"]) == _guid(row["RecoveryForkID"]) == fork
+                and row["ForkPointLSN"] is None, "Recovery fork mismatch")
+        if headers[-1]["BackupType"] == 2:
+            require(row["RecoveryModel"] == "FULL", "Log chains require FULL recovery")
+        if stop:
+            require(row["SoftwareVersionMajor"] >= 16 and _name(row.get("TimeZone"))
+                    and row["TimeZone"] == full["TimeZone"], "STOPAT requires a common time zone")
+        backup_id = _guid(row["BackupSetGUID"])
+        require(backup_id not in seen, "Repeated backup set")
+        seen.add(backup_id)
+        first, last = _lsn(row["FirstLSN"]), _lsn(row["LastLSN"])
+        require(first < last and (end is None or end < last), "Non-advancing LSN range")
+        require(row["BackupStartDate"] <= row["BackupFinishDate"] and
+                (not finish or finish <= row["BackupFinishDate"]), "Invalid backup chronology")
+        finish = row["BackupFinishDate"]
+        if kind == 5:
+            require(full["IsCopyOnly"] is False and row["IsCopyOnly"] is False
+                    and _guid(row["DifferentialBaseGUID"]) == _guid(full["BackupSetGUID"])
+                    and _lsn(row["DatabaseBackupLSN"]) == _lsn(full["CheckpointLSN"])
+                    and _lsn(row["DifferentialBaseLSN"]) == _lsn(full["FirstLSN"]),
+                    "Incompatible differential base")
+        if kind == 2:
+            # The first log may overlap the data backup. Later regular logs must abut.
+            require(row["IsCopyOnly"] is False and first <= end and
+                    (not has_logs or (first == end and row["BeginsLogChain"] is False)),
+                    "Missing, overlapping or restarted log chain")
+            has_logs = True
+            if stop:
+                current = row.get("LastValidRestoreTime")
+                require(row["HasBulkLoggedData"] is False and isinstance(current, datetime)
+                        and current <= finish and (not valid_until or valid_until <= current)
+                        and (current > stop) == (index == len(headers) - 1),
+                        "STOPAT not proven by log restore times")
+                valid_until = current
+        elif stop:
+            require(finish < stop, "Data backup too late for STOPAT")
+        end = last
+    require(not stop or has_logs, "STOPAT requires logs")
+
+
+def _server(conn):
+    info, = _query(conn, """
+        SELECT CONVERT(nvarchar(128), SERVERPROPERTY('ProductVersion')) AS product_version,
+               CONVERT(nvarchar(128), SERVERPROPERTY('Edition')) AS edition,
+               IS_SRVROLEMEMBER('sysadmin') AS admin
+    """)
+    require(info["admin"] == 1, "Complete visibility requires a trusted lab sysadmin")
+    return info
+
+
+def preflight(conn, report, name, source_database, media, move, stop_at):
+    report.update(phase="metadata", database=name, source_database=source_database)
+    info = _server(conn)
+    if any(item["url"] for item in media):
+        require(s3_capability(info)["s3_backup_supported"] is True, "Native S3 unavailable")
+    _vacant(conn, name, move)
+    headers = [_header(conn, item) for item in media]
+    _validate_chain(headers, source_database, _stop_time(stop_at),
+                    int(info["product_version"].partition(".")[0]))
+    for number, (item, header) in enumerate(zip(media, headers), 1):
+        kind = {1: "full", 5: "differential", 2: "log"}[header["BackupType"]]
+        files = _query(conn, "RESTORE FILELISTONLY " + _from(item) + _options(item))
+        layout = _layout(files, move, number == 1)
+        if number == 1:
+            original = layout
+        else:
+            require(layout == original, "File layout changed during chain")
+        report["plan"].append(dict(step=number, type=kind, position=item["position"],
+                                   device="URL" if item["url"] else "DISK",
+                                   backup_set_guid=_guid(header["BackupSetGUID"]),
+                                   first_lsn=str(_lsn(header["FirstLSN"])),
+                                   last_lsn=str(_lsn(header["LastLSN"])),
+                                   no_recovery=True, move=move if number == 1 else {},
+                                   stop_at=stop_at if kind == "log" else None))
+    report["plan"].append(dict(step=len(media) + 1, type="recovery", no_recovery=False))
+    report["phase"] = "verify"
+    for step, item in zip(report["plan"][:-1], media, strict=True):
+        report["step"] = step["step"]
+        _query(conn, "RESTORE VERIFYONLY " + _from(item) + _options(item) + _move_sql(step["move"]))
+        report["verified_media"].append(step["step"])
+    report.pop("step", None)
+    return headers
+
+
+def _check_target(conn, name, move, expected_state, database_id=None):
+    rows = _query(conn, """
+        SELECT d.database_id, d.name, d.state_desc, f.name AS logical_name, f.physical_name
+        FROM sys.databases AS d JOIN sys.master_files AS f ON d.database_id = f.database_id
+        WHERE d.name = ?
+    """, (name,))
+    require(len(rows) == len(move), "Target or file set not verified")
+    if database_id is None:
+        database_id = rows[0]["database_id"]
+    require(database_id > 4 and all(row["name"] == name and row["database_id"] == database_id
+                                    and row["state_desc"] == expected_state for row in rows),
+            "Unexpected target identity or state")
+    observed = {row["logical_name"]: _path(row["physical_name"]).casefold() for row in rows}
+    require(observed == {key: path.casefold() for key, path in move.items()}, "MOVE not verified")
+    return database_id
+
+
+def _check_history(conn, name, step, watermark):
+    row, = _query(conn, """
+        SELECT h.restore_history_id, b.backup_set_uuid, h.recovery, h.stop_at
+        FROM msdb.dbo.restorehistory AS h
+        JOIN msdb.dbo.backupset AS b ON h.backup_set_id = b.backup_set_id
+        WHERE h.destination_database_name = ? AND h.restore_history_id > ?
+          AND h.restore_type IN ('D', 'I', 'L')
+    """, (name, watermark))
+    require(row["restore_history_id"] > watermark and row["recovery"] is False
+            and _guid(row["backup_set_uuid"]) == step["backup_set_guid"]
+            and row["stop_at"] == _stop_time(step["stop_at"]), "Restore history not verified")
+    return row["restore_history_id"]
+
+
+def _complete(report, number):
+    report["completed_steps"].append(number)
+    report["last_verified_step"] = number
+
+
+def apply(conn, report, name, media, move, headers):
+    """Consume only a fresh in-process plan. Never retry even a failed first step."""
+    report["phase"] = "guard"
+    baseline, = _query(conn, """
+        SELECT COALESCE(MAX(restore_history_id), 0) AS watermark FROM msdb.dbo.restorehistory
+    """)
+    watermark = baseline["watermark"]
+    target = quote_identifier(name)
+    database_id = None
+    for step, item, header in zip(report["plan"][:-1], media, headers, strict=True):
+        report.update(phase="guard", step=step["step"])
+        require(_header(conn, item) == header, "Media changed after verification")
+        if database_id is None:
+            _vacant(conn, name, move)
+        else:
+            _check_target(conn, name, move, "RESTORING", database_id)
+        action = "LOG" if step["type"] == "log" else "DATABASE"
+        sql = f"RESTORE {action} {target} " + _from(item) + _options(item) + ", NORECOVERY"
+        sql += _move_sql(step["move"])
+        if step["stop_at"]:
+            sql += ", STOPAT = " + _literal(step["stop_at"])
+        report["phase"] = "restore"
+        _query(conn, sql)
+        report["phase"] = "readback"
+        database_id = _check_target(conn, name, move, "RESTORING", database_id)
+        watermark = _check_history(conn, name, step, watermark)
+        _complete(report, step["step"])
+
+    report.update(phase="recovery", step=len(media) + 1)
+    _check_target(conn, name, move, "RESTORING", database_id)
+    _query(conn, f"RESTORE DATABASE {target} WITH RECOVERY")
+    report["phase"] = "checks"
+    _check_target(conn, name, move, "ONLINE", database_id)
+    report["checks"] = dict(database_id=database_id, state="ONLINE", files_match=True)
+    report["recovered"] = True
+    _complete(report, report["step"])

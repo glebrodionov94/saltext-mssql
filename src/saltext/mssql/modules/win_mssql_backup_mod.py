@@ -5,6 +5,7 @@ import ntpath
 import re
 from typing import Any
 from saltext.mssql.utils._connection import connect
+from saltext.mssql.utils import _connection
 from saltext.mssql.utils._discovery import s3_capability as _s3_capability
 from saltext.mssql.utils._platform import is_windows
 from saltext.mssql.utils._sql import execute_query, quote_identifier
@@ -170,7 +171,7 @@ def credential_info(name, instance_name="MSSQLSERVER"):
         return {"result": False, "error": str(exc)}
 
 def _target(profile, instance, expected):
-    cfg = __pillar__.get("win_mssql", {}).get("s3", {}).get("credentials", {}).get(profile)
+    cfg = _connection.pillar_root(__pillar__).get("s3", {}).get("credentials", {}).get(profile)
     if not isinstance(cfg, dict):
         raise ValueError("Missing S3 credential profile")
     endpoint, bucket, access, secret = (

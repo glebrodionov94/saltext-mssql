@@ -117,8 +117,8 @@ def _submit(kind, opts, salt):
         return None
     try:
         name = opts["instance_name"]
-        cfg = salt["pillar.get"](f"win_mssql:instances:{name}", {})
-        pillar = {"win_mssql": {"instances": {name: dict(cfg)}}}
+        root = _connection.read_root(salt["pillar.get"])
+        pillar = _connection.profile_snapshot(root, name)
         future = _POOL.submit(_sample, kind, opts, pillar)
     except Exception:
         _SLOTS.release()

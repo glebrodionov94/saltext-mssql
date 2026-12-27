@@ -1,63 +1,150 @@
-"""Local ODBC connection handling."""
+"""Local ODBC connections using already compiled Salt Pillar."""
+
 from __future__ import annotations
+
+import re
 from collections.abc import Mapping
 from typing import Any
+
+from saltext.mssql.utils import _odbc
 from saltext.mssql.utils._platform import require_windows
 
-def _odbc_value(value: object) -> str:
-    return "{" + str(value).replace("}", "}}") + "}"
+_DRIVERS = ("ODBC Driver 18 for SQL Server", "ODBC Driver 17 for SQL Server")
+_OPTIONS = {"driver", "authentication", "username", "password", "encrypt", "trust_server_certificate"}
+
+
+def _odbc_value(value: str) -> str:
+    return "{" + value.replace("}", "}}") + "}"
+
 
 def _local_server(instance_name: str) -> str:
-    name = str(instance_name or "MSSQLSERVER").strip()
-    if name.upper() == "MSSQLSERVER":
-        return "localhost"
-    if not name or any(c in name for c in "\\;/"):
+    if not isinstance(instance_name, str) or not re.fullmatch(r"[A-Za-z0-9_$#]{1,16}", instance_name):
         raise ValueError("Invalid local SQL Server instance name")
-    return "localhost\\" + name
+    if instance_name.upper() == "MSSQLSERVER":
+        return "localhost"
+    return "localhost\\" + instance_name
 
-def connect(instance_name: str = "MSSQLSERVER", pillar: Mapping[str, Any] | None = None,
-            timeout: int = 5, database: str = "master", *, drivers=None):
+
+class InvalidProfile(ValueError):
+    """Invalid connection settings; messages contain no profile data."""
+
+
+def _mapping(value):
+    if not isinstance(value, Mapping):
+        raise InvalidProfile("Invalid SQL Server Pillar mapping")
+    return value
+
+
+def pillar_root(pillar):
+    """Reject partial compilations before accessing any MSSQL credentials."""
+    return read_root(_mapping(pillar).get)
+
+
+def read_root(get):
+    """Use in-memory pillar.get for beacons which lack a __pillar__ mapping."""
+    if get("_errors", []):
+        raise InvalidProfile("Pillar compilation failed")
+    return _mapping(get("win_mssql", {}))
+
+
+def _instance_options(root, instance_name):
+    instances = _mapping(root.get("instances", {}))
+    # Windows instance names are case-insensitive. Never bypass a SQL profile
+    # by spelling its name differently, or pick between ambiguous profiles.
+    matches = []
+    for key in instances:
+        _local_server(key)
+        if key.upper() == instance_name.upper():
+            matches.append(key)
+    if len(matches) > 1:
+        raise InvalidProfile("Ambiguous SQL Server instance profile")
+    return _mapping(instances[matches[0]]) if matches else {}
+
+
+def profile_snapshot(root, instance_name):
+    """Keep only validated scalar options for one local worker, never Salt objects."""
+    cfg = _instance_options(root, instance_name)
+    options = {key: cfg.get(key) for key in cfg}
+    _profile(options)
+    return {"win_mssql": {"instances": {instance_name: options}}}
+
+
+def _profile(cfg):
+    driver = cfg.get("driver")
+    if set(cfg) - _OPTIONS or ("driver" in cfg and driver not in _DRIVERS):
+        raise InvalidProfile("Unsupported SQL Server connection option or driver")
+    if cfg.get("encrypt", True) is not True:
+        raise InvalidProfile("encrypt must be true")
+    trust = cfg.get("trust_server_certificate", False)
+    if not isinstance(trust, bool):
+        raise InvalidProfile("trust_server_certificate must be a boolean")
+    return driver, trust, _authentication(cfg)
+
+
+def resolved_credential(value):
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or "\x00" in value
+        or value.lstrip().lower().startswith("sdb:")
+    ):
+        raise InvalidProfile("SQL Authentication requires resolved credentials in protected Pillar.")
+    return value
+
+
+def _authentication(cfg):
+    auth = cfg.get("authentication", "windows")
+    if isinstance(auth, str) and auth.lower() == "windows":
+        if "username" in cfg or "password" in cfg:
+            raise InvalidProfile("Windows Authentication does not accept SQL credentials")
+        return ["Trusted_Connection=yes"]
+    if isinstance(auth, str) and auth.lower() == "sql":
+        user = resolved_credential(cfg.get("username"))
+        password = resolved_credential(cfg.get("password"))
+        return [f"UID={_odbc_value(user)}", f"PWD={_odbc_value(password)}"]
+    raise InvalidProfile("authentication must be 'windows' or 'sql'")
+
+
+def connect(
+    instance_name: str = "MSSQLSERVER",
+    pillar: Mapping[str, Any] | None = None,
+    timeout: int = 5,
+    database: str = "master",
+    *,
+    drivers=None,
+):
     """Connect only to a SQL Server instance on this Minion."""
     require_windows()
+    server = _local_server(instance_name)
+    try:
+        root = pillar_root({} if pillar is None else pillar)
+        configured, trust, auth = _profile(_instance_options(root, instance_name))
+    except InvalidProfile:
+        raise
+    except Exception:
+        raise InvalidProfile("Cannot read SQL Server Pillar profile") from None
+    if not isinstance(database, str) or not database.strip() or "\x00" in database:
+        raise ValueError("Invalid database name")
+    try:
+        timeout = max(1, int(timeout))
+    except (ValueError, TypeError, OverflowError):
+        raise ValueError("Invalid login timeout") from None
     try:
         import pyodbc
-    except ImportError as exc:
-        raise RuntimeError("pyodbc is missing; install saltext-mssql dependencies.") from exc
-    data = pillar or {}
-    root = data.get("win_mssql", {})
-    instances = root.get("instances", {}) if isinstance(root, Mapping) else {}
-    cfg = instances.get(instance_name, {}) if isinstance(instances, Mapping) else {}
-    if not isinstance(cfg, Mapping):
-        cfg = {}
-    # Inventory already enumerated SQL Server drivers for this call. Preserve
-    # explicitly configured drivers whose names do not match that filter.
-    configured = cfg.get("driver")
-    available = drivers
-    if available is None or (configured and configured not in available):
-        available = [str(x) for x in pyodbc.drivers()]
-    driver = configured or next(
-        (x for x in ("ODBC Driver 18 for SQL Server", "ODBC Driver 17 for SQL Server") if x in available),
-        None,
-    )
+    except ImportError:
+        raise RuntimeError("pyodbc is missing; install saltext-mssql dependencies.") from None
+    available = _odbc.installed_drivers(pyodbc) if drivers is None else drivers
+    driver = configured or next((x for x in _DRIVERS if x in available), None)
     if not driver or driver not in available:
-        raise RuntimeError(f"Microsoft ODBC Driver 18 or 17 not found. Detected: {available!r}")
+        raise RuntimeError("Required Microsoft ODBC Driver 18 or 17 not found")
     parts = [
         f"DRIVER={_odbc_value(driver)}",
-        f"SERVER={_odbc_value(_local_server(instance_name))}",
+        f"SERVER={_odbc_value(server)}",
         f"DATABASE={_odbc_value(database)}",
         "Encrypt=yes",
-        f"TrustServerCertificate={'yes' if cfg.get('trust_server_certificate', False) else 'no'}",
-        f"Connection Timeout={max(1, int(timeout))}",
+        f"TrustServerCertificate={'yes' if trust else 'no'}",
+        f"Connection Timeout={timeout}",
         "APP=saltext-mssql",
+        *auth,
     ]
-    auth = str(cfg.get("authentication", "windows")).lower()
-    if auth == "windows":
-        parts.append("Trusted_Connection=yes")
-    elif auth == "sql":
-        user, password = cfg.get("username"), cfg.get("password")
-        if not user or not password:
-            raise ValueError("SQL Authentication requires username/password in protected Pillar.")
-        parts.extend([f"UID={_odbc_value(user)}", f"PWD={_odbc_value(password)}"])
-    else:
-        raise ValueError("authentication must be 'windows' or 'sql'")
-    return pyodbc.connect(";".join(parts) + ";", timeout=max(1, int(timeout)), autocommit=True)
+    return _odbc.open_connection(pyodbc, ";".join(parts) + ";", timeout)
