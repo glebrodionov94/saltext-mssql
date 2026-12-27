@@ -1,9 +1,10 @@
-# Локальная проверка каталога Report Server (#62)
+# Локальный каталог Report Server (#62)
 
-`win_mssql_rs_catalog` читает только метаданные локального WMI через Windows
-PowerShell. Это не средство применения изменений. Нет SQL-подключений,
-удалённых сеансов, вызовов методов провайдера, чтения паролей, генерации или
-выполнения скриптов, установки DSC либо компонентов SQL Server.
+`win_mssql_rs_catalog.info` и `plan` только читают локальные метаданные CIM.
+`manage_timeouts` и состояние `timeouts` меняют только таймауты через Windows
+PowerShell и WMI. Модуль не открывает соединений SQL, не создаёт удалённых
+сеансов, не читает паролей, не генерирует и не выполняет SQL-скрипты,
+не устанавливает DSC или компоненты сервера и не перезапускает службу.
 
 ```powershell
 salt-call --local win_mssql_rs_catalog.info name=SSRS
@@ -58,7 +59,54 @@ salt-call --local win_mssql_rs_catalog.plan name=PBIRS action=create instance_na
 Для `create` и `rebind` обязательны оба имени. База: `[A-Za-z_][A-Za-z0-9_]{0,99}`,
 кроме `master`, `model`, `tempdb`, `msdb`, `resource`, `distribution`. Экземпляр:
 `[A-Za-z_][A-Za-z0-9_$]{0,15}`; `MSSQLSERVER` — основной. Параметры адреса,
-учётных данных и применения не предусмотрены.
+учётных данных и применения для этих планов не предусмотрены.
+
+## Изменение таймаутов
+
+```powershell
+salt-call --local win_mssql_rs_catalog.manage_timeouts name=SSRS query_timeout=60 test=True
+```
+
+```yaml
+SSRS:
+  win_mssql_rs_catalog.timeouts:
+    - query_timeout: 60
+    - confirm: true
+```
+
+Сначала выполните состояние с `test=True`. Предпросмотр возвращает `result: null`
+и различия `old`/`new`, при совпадении — `true` и `{}`. Без `confirm=True`
+изменение запрещено. Оба флага строго логические. Укажите хотя бы один таймаут:
+`logon_timeout` и/или `query_timeout`, целые секунды 1…2147483647. Ноль не
+устанавливается (для входа это бесконечное ожидание). Оба текущих значения
+должны быть в диапазоне 0…2147483647. Пропущенное свойство не меняется.
+
+В отличие от `plan`, нужны инициализация, локальная привязка от имени службы,
+подходящие сигнатуры всех требуемых методов, для записи — права Execute Methods
+в пространстве WMI и разрешение провайдера на изменение конфигурации. До записи
+проверьте редакцию и сборку, права Minion, ограничения нагрузки, необходимость
+перезапуска и способ восстановления настроек. Исключите параллельную запись:
+проверка и вызов не атомарны.
+
+Сначала `SetDatabaseLogonTimeout`, затем `SetDatabaseQueryTimeout`, только при
+различиях. Ожидается один вход `SInt32` и выход `HRESULT` типа `SInt32`.
+В документации Microsoft оба входа названы `LogonTimeout`; для запроса также
+допускается `QueryTimeout`, как в SqlServerDsc, только если его объявляет CIM.
+Подбора повторными вызовами нет. Перед каждым вызовом сверяются установка,
+привязка и текущие значения. Успех требует `HRESULT=0` и независимого чтения
+обоих значений. При отказе, таймауте или расхождении выполнение прекращается;
+`changes` содержит только ранее подтверждённые изменения. Последний вызов мог
+изменить настройку. Отката и автоматического повтора нет: снова проверьте `info`.
+
+## План обновления
+
+`plan action=upgrade` показывает в `script_inputs` только проверенные входы
+`DatabaseName` и `ServerVersion` из `DatabaseName` и `Version` одного экземпляра.
+При отсутствии корректной версии `Major.Minor.Build.Revision` входы пусты.
+Это не версия схемы базы и не номер пространства WMI. Microsoft описывает
+`GenerateDatabaseUpgradeScript` для старых схем SQL Server 2000/2005/2008
+с целью SQL Server 2008. Для современных SSRS/PBIRS совместимость не доказана:
+`result: false` даже при наличии метода и параметров. Метод не вызывается.
 
 ## Квалификация (#7)
 
@@ -78,3 +126,6 @@ Manager, отличить отказ доступа от отсутствия, �
 - [Свойства и методы WMI](https://learn.microsoft.com/en-us/sql/reporting-services/wmi-provider-library-reference/msreportserver-configurationsetting-members)
 - [InitializeReportServer](https://learn.microsoft.com/en-us/sql/reporting-services/wmi-provider-library-reference/configurationsetting-method-initializereportserver)
 - [GenerateDatabaseUpgradeScript](https://learn.microsoft.com/en-us/sql/reporting-services/wmi-provider-library-reference/configurationsetting-method-generatedatabaseupgradescript)
+- [SetDatabaseLogonTimeout](https://learn.microsoft.com/en-us/sql/reporting-services/wmi-provider-library-reference/configurationsetting-method-setdatabaselogontimeout?view=sql-server-ver17)
+- [SetDatabaseQueryTimeout](https://learn.microsoft.com/en-us/sql/reporting-services/wmi-provider-library-reference/configurationsetting-method-setdatabasequerytimeout?view=sql-server-ver17)
+- [Version](https://learn.microsoft.com/en-us/sql/reporting-services/wmi-provider-library-reference/configurationsetting-property-version)

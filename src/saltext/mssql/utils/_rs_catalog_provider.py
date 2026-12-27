@@ -1,4 +1,4 @@
-"""Read a narrow projection of local Report Server CIM metadata, never call methods."""
+"""Inspect local Report Server CIM metadata and guard individual timeout writes."""
 
 import json
 import os
@@ -7,11 +7,14 @@ import subprocess
 
 from saltext.mssql.utils import _platform
 
-_SCRIPT = r"""
+TIMEOUTS = {"logon_timeout": "SetDatabaseLogonTimeout", "query_timeout": "SetDatabaseQueryTimeout"}
+
+_HEADER = r"""
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$name = [Console]::In.ReadToEnd()
+"""
+_DISCOVER = r"""
 if ($name -cnotin @('SSRS','PBIRS')) { exit 1 }
 $root = 'root\Microsoft\SQLServer\ReportServer\RS_' + $name
 $versions = @(Get-CimInstance -Namespace $root -ClassName __NAMESPACE |
@@ -23,29 +26,88 @@ $schema = Get-CimClass -Namespace $ns -ClassName $class
 $fields = @('InstanceName','InstallationID','IsSharePointIntegrated','IsInitialized',
     'DatabaseServerName','DatabaseName','DatabaseLogonType','DatabaseLogonTimeout',
     'DatabaseQueryTimeout')
+if ($upgrade) { $fields += 'Version' }
 $rows = @(Get-CimInstance -Namespace $ns -ClassName $class -Property $fields |
     Where-Object { $_.InstanceName -eq $name })
 if ($rows.Count -ne 1) { exit 1 }
 $c = $rows[0]
-@{
+$setters = @{}
+foreach ($method in $schema.CimClassMethods) {
+    if ($method.Name -cnotin @('SetDatabaseLogonTimeout','SetDatabaseQueryTimeout')) { continue }
+    $params = @($method.Parameters | Where-Object { $_.CimType -eq 'SInt32' })
+    if ($method.Parameters.Count -ne 2 -or $params.Count -ne 2) { continue }
+    $inParam = @($params | Where-Object { $_.Qualifiers['In'].Value -eq $true })
+    $outParam = @($params | Where-Object { $_.Qualifiers['Out'].Value -eq $true })
+    if ($inParam.Count -ne 1 -or $outParam.Count -ne 1 -or $outParam[0].Name -cne 'HRESULT') {
+        continue
+    }
+    $arg = $inParam[0].Name
+    if ($arg -ceq 'LogonTimeout' -or
+        ($method.Name -ceq 'SetDatabaseQueryTimeout' -and $arg -ceq 'QueryTimeout')) {
+        $setters[$method.Name] = $arg
+    }
+}
+$row = @{
+    version=$c.Version
+    identity=$c.InstallationID; setters=$setters
     name=$c.InstanceName; provider=[int]$versions[0].Name.Substring(1)
     native=($c.IsSharePointIntegrated -is [bool] -and !$c.IsSharePointIntegrated)
     initialized=$c.IsInitialized; installation=(![string]::IsNullOrWhiteSpace($c.InstallationID))
     machine=[Environment]::MachineName; server=$c.DatabaseServerName; database=$c.DatabaseName
     logon_type=$c.DatabaseLogonType; logon_timeout=$c.DatabaseLogonTimeout
     query_timeout=$c.DatabaseQueryTimeout; methods=@($schema.CimClassMethods | ForEach-Object Name)
-} | ConvertTo-Json -Compress
+}
+"""
+
+_SCRIPT = _HEADER + '$name = [Console]::In.ReadToEnd()' + _DISCOVER + "\n$row | ConvertTo-Json -Compress"
+_WRITE = _HEADER + r"""
+$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$before = $request.before
+$name = $before.name
+""" + _DISCOVER + r"""
+if ($row.initialized -isnot [bool] -or !$row.initialized -or !$row.native) { exit 1 }
+foreach ($field in 'logon_type','logon_timeout','query_timeout') {
+    if ($row[$field] -isnot [int] -and $row[$field] -isnot [uint32] -and
+        $row[$field] -isnot [uint16] -and $row[$field] -isnot [int16]) { exit 1 }
+}
+foreach ($key in 'name','identity','provider','native','initialized','machine','server',
+        'database','logon_type','logon_timeout','query_timeout') {
+    if ($null -eq $row[$key] -or $row[$key] -cne $before.$key) { exit 1 }
+}
+$method = $request.method
+$arg = $setters[$method]
+if (!$arg -or $arg -cne $before.setters.$method) { exit 1 }
+$arguments = @{}
+$arguments[$arg] = [int]$request.value
+$result = Invoke-CimMethod -InputObject $c -MethodName $method -Arguments $arguments
+if (@($result).Count -ne 1 -or $result.HRESULT -isnot [int] -or $result.HRESULT -ne 0) { exit 1 }
+if ($null -ne $result.ReturnValue) {
+    if ($result.ReturnValue -isnot [int] -and $result.ReturnValue -isnot [uint32]) { exit 1 }
+    if ($result.ReturnValue -ne 0) { exit 1 }
+}
+$result.HRESULT | ConvertTo-Json -Compress
 """
 
 
-def _read(name):
+def _read(name, upgrade=False):
+    script = "$upgrade = $true\n" + _SCRIPT if upgrade else _SCRIPT
+    return _run(script, name.encode("ascii"))
+
+
+def _set_timeout(row, key, value):
+    method = TIMEOUTS[key]
+    payload = {"before": row, "method": method, "value": value}
+    return _run(_WRITE, json.dumps(payload).encode("ascii"))
+
+
+def _run(script, payload):
     _platform.require_windows()
     executable = os.path.join(
         os.environ["SystemRoot"], "System32", "WindowsPowerShell", "v1.0", "powershell.exe"
     )
     proc = subprocess.run(
-        [executable, "-NoProfile", "-NonInteractive", "-Command", _SCRIPT],
-        input=name.encode("ascii"),
+        [executable, "-NoProfile", "-NonInteractive", "-Command", script],
+        input=payload,
         capture_output=True,
         timeout=30,
         check=True,
@@ -108,20 +170,28 @@ def _project(row, name):
     return state
 
 
-def inspect(name, methods):
+def inspect(name, methods, upgrade=False):
     if not isinstance(name, str) or not name.isascii() or name.upper() not in ("SSRS", "PBIRS"):
         return failure("Select SSRS or PBIRS")
     try:
-        row = _read(name.upper())
+        row = _read(name.upper(), upgrade=True) if upgrade else _read(name.upper())
     except Exception:
         return failure("Cannot read the local Report Server CIM provider; check setup and rights")
     try:
-        return {
+        report = {
             "result": True,
             "changes": {},
             "catalog": _project(row, name.upper()),
             "advertised_methods": sorted(set(row["methods"]).intersection(methods)),
         }
+        if upgrade:
+            version = row.get("version")
+            report["script_inputs"] = {}
+            if isinstance(version, str) and re.fullmatch(r"[1-9][0-9]{0,3}(?:\.[0-9]{1,6}){3}", version):
+                report["script_inputs"] = {
+                    "DatabaseName": report["catalog"]["database"], "ServerVersion": version
+                }
+        return report
     except (AttributeError, KeyError, TypeError, ValueError):
         return failure("Expected a native v14+ provider and complete, local catalog settings")
 
@@ -141,3 +211,58 @@ def review(report, action, required, checks, proposed=None, blockers=()):
     if not report["result"]:
         report["error"] = "Review local blockers and missing provider methods"
     return report
+
+
+def reconcile(name, requested, confirm, test):
+    if not isinstance(name, str) or not name.isascii() or name.upper() not in ("SSRS", "PBIRS"):
+        return failure("Select SSRS or PBIRS")
+    name = name.upper()
+    try:
+        row = _read(name)
+        state = _project(row, name)
+        if not state["initialized"] or state["logon_type"] != 2:
+            return failure("Require an initialized local service account binding")
+        if (
+            not isinstance(row["identity"], str)
+            or not row["identity"].strip()
+            or any(state[key] >= 2**31 for key in TIMEOUTS)
+        ):
+            return failure("Invalid installation or timeout metadata")
+        diff = {
+            key: {"old": state[key], "new": value}
+            for key, value in requested.items() if state[key] != value
+        }
+        for key in diff:
+            method = TIMEOUTS[key]
+            allowed = ("LogonTimeout", "QueryTimeout") if key == "query_timeout" else ("LogonTimeout",)
+            if method not in row["methods"] or row["setters"].get(method) not in allowed:
+                return failure("Missing or unsupported catalog timeout method")
+    except Exception:
+        return failure("Cannot validate local Report Server catalog and rights")
+    if not diff:
+        return {"result": True, "changes": {}, "comment": "Catalog timeouts already match"}
+    if test:
+        return {"result": None, "changes": diff, "comment": "Catalog timeouts would change"}
+    if not confirm:
+        return failure("Changing catalog timeouts requires confirm=True")
+    changes = {}
+    for key, delta in diff.items():
+        try:
+            status = _set_timeout(row, key, delta["new"])
+            if type(status) is not int or status != 0:
+                raise ValueError
+            after = _read(name)
+            expected = {**state, key: delta["new"]}
+            if _project(after, name) != expected or any(
+                row[field] != after[field] for field in ("identity", "machine", "server", "setters")
+            ):
+                raise ValueError
+        except Exception:
+            return {
+                "result": False,
+                "changes": changes,
+                "error": f"Cannot confirm {key}; inspect both timeouts before retrying. No rollback.",
+            }
+        row, state = after, expected
+        changes[key] = delta
+    return {"result": True, "changes": changes, "comment": "Catalog timeouts verified"}
