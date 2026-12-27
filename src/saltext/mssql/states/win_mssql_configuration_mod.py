@@ -1,7 +1,7 @@
 """Idempotent state for SQL Server sp_configure options."""
 from __future__ import annotations
 
-from saltext.mssql.modules.win_mssql_configuration_mod import _plan
+from saltext.mssql.modules.win_mssql_configuration_mod import _plan, _read
 
 __virtualname__ = "win_mssql_configuration"
 
@@ -28,14 +28,9 @@ def managed(name, value, instance_name="MSSQLSERVER"):
     ret = {"name": name, "result": True, "changes": {}, "comment": ""}
     try:
         reader = __salt__["win_mssql_configuration.option_info"]
-        current = reader(name, instance_name)
-        if not current.get("result") or not current.get("exists"):
-            error = current.get("error", f"Unknown configuration option {name!r}")
-            ret.update(result=False, comment=error)
-            return ret
-        option = current["option"]
+        option = _read(name, instance_name, reader)
         desired, changes, _ = _plan(
-            option, value, current.get("pending_options", {}), reader, instance_name
+            option, value, option["pending_options"], reader, instance_name
         )
         restart = not option["is_dynamic"] and option["value_in_use"] != desired
         suffix = "; restart required" if restart else ""

@@ -10,6 +10,7 @@ from saltext.mssql.modules import win_mssql_instance_mod as api
 from saltext.mssql.states import win_mssql_alias_mod as alias
 from saltext.mssql.states import win_mssql_database_default_location_mod as location
 from saltext.mssql.states import win_mssql_trace_flag_mod as trace
+from saltext.mssql.utils import _discovery
 from saltext.mssql.utils import _instance_registry as registry
 from saltext.mssql.utils import _startup
 
@@ -41,6 +42,7 @@ class InstanceTests(unittest.TestCase):
         self.reg.DeleteValue.side_effect = lambda key, name: self.values.pop((key, name))
         self.local = dict(name="ERP", instance_id="MSSQL16.ERP", service_name="MSSQL$ERP")
         self.enterContext(patch.object(api, "discover_instances", return_value=[self.local]))
+        self.enterContext(patch.object(_discovery, "discover_instances", return_value=[self.local]))
         self.connect = self.enterContext(patch.object(api, "connect"))
         self.caps = dict(major=16, engine=3, clustered=0, instance_name="ERP")
         self.enterContext(patch.object(api, "execute_query", return_value={"rows": [self.caps]}))
@@ -151,6 +153,34 @@ class InstanceTests(unittest.TestCase):
         self.reg.QueryValueEx.return_value = (123, 4)
         self.assertFalse(alias.absent("App", allow_drop=True)["result"])
         self.reg.DeleteValue.assert_not_called()
+
+    def test_location_rechecks_registration_after_read(self):
+        def move_registration(key, name):
+            if key[0].endswith(r"\MSSQLServer"):
+                self.local["instance_id"] = "MSSQL16.Replacement"
+            return self.query(key, name)
+
+        self.reg.QueryValueEx.side_effect = move_registration
+        result = location.managed("Log", r"D:\SQL", "ERP")
+        self.assertFalse(result["result"], result)
+        self.reg.SetValueEx.assert_not_called()
+
+    def test_location_renamed_between_plan_and_write(self):
+        replacement = dict(self.local, name="OTHER")
+        with patch.object(_discovery, "discover_instances", side_effect=[[self.local], [replacement]]):
+            result = location.managed("Log", r"D:\SQL", "ERP")
+        self.assertFalse(result["result"], result)
+        self.assertIn("registration changed", result["comment"])
+        self.reg.SetValueEx.assert_not_called()
+
+    def test_location_custom_id_case_insensitive(self):
+        self.local["instance_id"] = "MSSQL16.Custom"
+        current = dict(self.local, name="erp", instance_id="mssql16.custom")
+        with patch.object(_discovery, "discover_instances", return_value=[current]):
+            result = location.managed("Log", r"D:\SQL", "erp")
+        self.assertTrue(result["result"], result)
+        self.reg.SetValueEx.assert_called_once()
+        self.assertIn("MSSQL16.Custom", self.reg.SetValueEx.call_args.args[0][0])
 
     def test_all_location_types(self):
         for kind, field in (("Data", "DefaultData"), ("Log", "DefaultLog"), ("Backup", "BackupDirectory")):

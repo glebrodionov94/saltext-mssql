@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from contextlib import closing
+from contextlib import contextmanager as _contextmanager
 
 from saltext.mssql.utils._connection import connect
 from saltext.mssql.utils._platform import is_windows
@@ -10,6 +10,7 @@ from saltext.mssql.utils._sql import execute_query
 
 __virtualname__ = "win_mssql_configuration"
 _FLAG = "show advanced options"
+_READ_ERROR = "Cannot read SQL Server configuration"
 
 
 def __virtual__():
@@ -41,8 +42,8 @@ def options(instance_name="MSSQLSERVER"):
         finally:
             conn.close()
         return {"result": True, "options": rows}
-    except Exception as exc:
-        return {"result": False, "error": str(exc)}
+    except Exception:
+        return {"result": False, "error": _READ_ERROR}
 
 
 def _desired(option, value):
@@ -125,15 +126,21 @@ def option_info(name, instance_name="MSSQLSERVER"):
             return _snapshot(conn, name)
         finally:
             conn.close()
-    except Exception as exc:
-        return {"result": False, "error": str(exc)}
+    except Exception:
+        return {"result": False, "error": _READ_ERROR}
 
 
 
 def _read(name, instance, reader):
-    info = reader(name, instance)
-    if not info.get("result") or not info.get("exists"):
-        raise ValueError(info.get("error") or f"Cannot read configuration option {name!r}")
+    # A Salt reader can raise or return a failure containing provider details.
+    try:
+        info = reader(name, instance)
+    except Exception:
+        raise ValueError(_READ_ERROR) from None
+    if not isinstance(info, dict) or info.get("result") is not True:
+        raise ValueError(_READ_ERROR)
+    if not info.get("exists"):
+        raise ValueError(f"Unknown configuration option {name!r}")
     return {**info["option"], "pending_options": info.get("pending_options", {})}
 
 
@@ -146,7 +153,10 @@ def _advanced(instance, reader):
 
 
 def _guard(conn, name, allowed):
-    info = _snapshot(conn, name)
+    try:
+        info = _snapshot(conn, name)
+    except Exception:
+        raise ValueError(_READ_ERROR) from None
     if not info["exists"]:
         raise ValueError(f"Cannot verify configuration option {name!r}")
     conflicts = [key for key, pair in info["pending_options"].items()
@@ -179,9 +189,24 @@ def _configure(conn, name, value, allowed):
     _execute(conn, "RECONFIGURE")
 
 
+@_contextmanager
+def _write_connection(instance):
+    try:
+        conn = connect(instance, __pillar__, 15, "master")
+    except Exception:
+        raise RuntimeError("Cannot open SQL Server configuration connection") from None
+    try:
+        yield conn
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            raise RuntimeError("Cannot close SQL Server configuration connection") from None
+
+
 def _write(instance, option, value):
     name = option["name"]
-    with closing(connect(instance, __pillar__, 15, "master")) as conn:
+    with _write_connection(instance) as conn:
         current = _guard(conn, name, {})
         if any(current[key] != option[key] for key in ("value", "value_in_use")):
             raise RuntimeError(f"Configuration option {name} changed before write")
@@ -193,7 +218,7 @@ def _restore(instance, allowed):
     try:
         # A previous cursor may have failed after committing. Reconnect and
         # distinguish a refused enable from an inactive but staged enable.
-        with closing(connect(instance, __pillar__, 15, "master")) as conn:
+        with _write_connection(instance) as conn:
             row = _guard(conn, _FLAG, allowed)
             pair = (row["value"], row["value_in_use"])
             if pair in ((1, 0), (1, 1)):
@@ -245,7 +270,7 @@ def set_option(name, value, instance_name="MSSQLSERVER", confirm=False):
         state = option
         if changes:
             if enable:
-                with closing(connect(instance_name, __pillar__, 15, "master")) as conn:
+                with _write_connection(instance_name) as conn:
                     flag = _guard(conn, _FLAG, {})
                     if (flag["value"], flag["value_in_use"]) != (0, 0):
                         raise RuntimeError("show advanced options changed before enable")

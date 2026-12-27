@@ -307,5 +307,5 @@ def test_configuration_lifecycle(loaders, monkeypatch):
     assert backend.value == 5
     apply(False, True, {}, [5])
     backend.fail = True
-    assert apply(False, False, {}, [5])["comment"] == "ODBC statement failed"
+    assert apply(False, False, {}, [5])["comment"] == "Cannot read SQL Server configuration"
     assert backend.refused_reads == 1

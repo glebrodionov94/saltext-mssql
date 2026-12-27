@@ -5,6 +5,7 @@ import os
 import re
 from contextlib import contextmanager
 
+from saltext.mssql.utils import _discovery
 from saltext.mssql.utils._platform import require_windows
 
 _ALIASES = r"SOFTWARE\Microsoft\MSSQLServer\Client\ConnectTo"
@@ -50,10 +51,9 @@ def location_key(instance, location_type):
     kind = str(location_type).lower()
     if kind not in _NAMES:
         raise ValueError("location_type must be Data, Log or Backup")
-    ident = instance["instance_id"]
-    if not re.fullmatch(r"MSSQL[0-9]+[.][^\\/\x00]+", ident, re.IGNORECASE):
-        raise ValueError("Invalid SQL Server registry instance ID")
-    return (rf"SOFTWARE\Microsoft\Microsoft SQL Server\{ident}\MSSQLServer", _NAMES[kind], "64")
+    ident = _discovery.validate_instance_id(instance.get("instance_id"))
+    return (rf"SOFTWARE\Microsoft\Microsoft SQL Server\{ident}\MSSQLServer", _NAMES[kind], "64",
+            instance["name"], ident)
 
 
 def directory(path):
@@ -73,7 +73,7 @@ def _key(spec, write=False, create=False):
     require_windows()
     import winreg
 
-    path, _, view = spec
+    path, _, view = spec[:3]
     access = winreg.KEY_QUERY_VALUE | (winreg.KEY_WOW64_64KEY if view == "64" else winreg.KEY_WOW64_32KEY)
     if write:
         access |= winreg.KEY_SET_VALUE
@@ -94,10 +94,22 @@ def _value(key, name):
     return value
 
 
+def _check_registration(spec):
+    if spec[0] == _ALIASES:
+        return
+    name, ident = spec[3:]
+    matches = [row["instance_id"].casefold() for row in _discovery.discover_instances()
+               if row["name"].casefold() == name.casefold()]
+    if matches != [ident.casefold()]:
+        raise ValueError("SQL Server instance registration changed during planning")
+
+
 def read(spec):
     try:
         with _key(spec) as key:
-            return _value(key, spec[1])
+            value = _value(key, spec[1])
+            _check_registration(spec)
+            return value
     except FileNotFoundError:
         if spec[0] == _ALIASES:
             return None
@@ -113,6 +125,7 @@ def replace(spec, old, new):
     with _key(spec, write=True, create=create) as key:
         if _value(key, spec[1]) != old:
             raise RuntimeError("Registry value changed during planning")
+        _check_registration(spec)
         if new is None:
             winreg.DeleteValue(key, spec[1])
         else:

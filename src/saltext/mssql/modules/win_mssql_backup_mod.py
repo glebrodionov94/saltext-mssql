@@ -86,21 +86,64 @@ def _device(destination, instance_name):
         raise _MediaRefusal("Invalid Windows backup path")
     return "DISK", destination
 
+def _check_backup_disk(path):
+    """Require a file on a drive or UNC share, never a Windows device or stream."""
+    disk = path.replace("/", "\\").removeprefix("\\\\?\\")
+    if disk[:4].upper() == "UNC\\":
+        disk = "\\\\" + disk[4:]
+    if re.match(r"^[A-Za-z]:\\", disk):
+        parts = disk[3:].split("\\")
+    elif disk.startswith("\\\\"):
+        parts = disk[2:].split("\\")
+        if len(parts) < 3 or "@" in parts[0]:
+            raise _MediaRefusal("Expected a UNC share and backup file")
+    else:
+        raise _MediaRefusal("Expected a drive-qualified or UNC backup path")
+    for part in parts:
+        if (not part or part.endswith((".", " ")) or re.search(r'[<>:"|?*\x00-\x1f]', part)
+                or re.fullmatch(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:LPT|COM)[0-9¹²³]",
+                                part.split(".")[0].rstrip(), re.I)):
+            raise _MediaRefusal("Unsafe Windows backup path")
+
+
 def backup_database(name, destination, backup_type="full", instance_name="MSSQLSERVER",
                     compression=False, checksum=True, copy_only=False, stats=10, timeout=0):
     """Run a native SQL Server backup to disk or native S3 URL.
 
-    S3 uses only SQL Server's built-in S3 connector. No external uploader is used.
+    Runs immediately, without preview. A successful result identifies the
+    destination, not a verified recovery point. Use a unique file: an existing
+    disk file may receive another set. S3 uses SQL Server's native connector.
+    Specify literal booleans for compression, checksum and copy_only (full only).
+    Use integer stats (0-100) and timeout seconds (0-86400; 0 means no limit).
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt 'sql-lab' win_mssql_backup.backup_database name=Sales destination=C:/Lab/sales-once.bak copy_only=True checksum=True timeout=600
     """
+    database = None
     try:
-        if not isinstance(checksum, bool):
-            raise _MediaRefusal("checksum must be a boolean")
-        device_type, path = _device(destination, instance_name)
+        if not _restore._name(name):
+            raise _MediaRefusal("Invalid database name")
+        database = name
+        for flag, value in (
+            ("checksum", checksum), ("compression", compression), ("copy_only", copy_only)
+        ):
+            if not isinstance(value, bool):
+                raise _MediaRefusal(f"{flag} must be a boolean")
+        if type(stats) is not int or not 0 <= stats <= 100:
+            raise _MediaRefusal("stats must be an integer from 0 to 100")
+        if type(timeout) is not int or not 0 <= timeout <= 86400:
+            raise _MediaRefusal("timeout must be an integer from 0 to 86400")
         backup_type = str(backup_type).lower()
         if backup_type not in {"full", "differential", "log"}:
             raise _MediaRefusal("backup_type must be full, differential, or log")
         if copy_only and backup_type != "full":
             raise _MediaRefusal("copy_only is supported only for full backups")
+        device_type, path = _device(destination, instance_name)
+        if device_type == "DISK":
+            _check_backup_disk(path)
         options = []
         if backup_type == "differential":
             options.append("DIFFERENTIAL")
@@ -111,7 +154,7 @@ def backup_database(name, destination, backup_type="full", instance_name="MSSQLS
         if checksum:
             options.append("CHECKSUM")
         if stats:
-            options.append(f"STATS = {max(1, min(int(stats), 100))}")
+            options.append(f"STATS = {stats}")
         action = "BACKUP LOG" if backup_type == "log" else "BACKUP DATABASE"
         sql = f"{action} {quote_identifier(name)} TO {device_type} = {_sql_literal(path)}"
         if options:
@@ -120,7 +163,7 @@ def backup_database(name, destination, backup_type="full", instance_name="MSSQLS
         return {"result": True, "database": name, "backup_type": backup_type,
                 "destination": destination, "destination_type": device_type, **result}
     except Exception as exc:
-        return _media_failure("backup", exc, database=name)
+        return _media_failure("backup", exc, database=database)
 
 def restore_database(name, source, instance_name="MSSQLSERVER", restore_type="full",
                      replace=False, no_recovery=False, checksum=True, stop_at=None,

@@ -39,6 +39,12 @@ salt 'sql-lab' win_mssql_configuration.options
 salt 'sql-lab' win_mssql_configuration.option_info name='remote access'
 ```
 
+If either read fails, Salt returns `result: false` and a generic error instead
+of the provider's exception text. Check instance connectivity and access to
+`sys.configurations`. A failed read is not an empty catalog or an unknown
+option. If the initial option or advanced flag read fails, `managed` reports
+failure with empty changes and does not call `set_option`, even in test mode.
+
 `option_info` returns the requested `option` and `pending_options`, a mapping of
 other names to configured and active value pairs. A difference does not prove a
 change is awaiting activation. The guard conservatively blocks writes even for

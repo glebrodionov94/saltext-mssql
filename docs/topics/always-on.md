@@ -54,7 +54,25 @@ New endpoints default to all local addresses, Windows Negotiate authentication
 and required AES encryption. The default type is `DatabaseMirroring` with role
 `ALL` and port 5022. For Service Broker, use `endpoint_type: ServiceBroker`
 (default port 4022) and optional `forwarding` and `forwarding_size` in MB.
-Stopping or rebinding an existing endpoint requires `allow_disruption: true`.
+Use the exact catalog name, including case. An explicit null `endpoint_type`
+is invalid. Stopping, disabling or rebinding an existing endpoint requires
+`allow_disruption: true`. To remove a running endpoint, first stop it in a
+separate operation and verify the result, then use `win_mssql_endpoint.absent`
+with the same type and `allow_drop: true`.
+
+Even with these flags, disruptive changes and removal are refused when local
+availability groups, AG database membership or database mirroring depend on
+the mirroring endpoint, or when Service Broker connections are visible for
+a Broker endpoint. Broker management requires access to
+`sys.dm_broker_connections`. These checks cannot identify idle remote clients
+or guarantee that offline databases expose their mirroring metadata. Arrange
+exclusive maintenance and verify remote dependencies independently.
+
+The ALTER and DROP batches recheck the endpoint ID, name, owner, type, state
+and binding before DDL. ALTER readback checks the original ID and unmanaged
+settings; DROP readback checks both name and ID. These autocommit checks do
+not lock out concurrent administrators. If verification fails, inspect the
+catalog before retrying.
 
 ## 3. Define the group and partner on SQL01
 
