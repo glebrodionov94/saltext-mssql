@@ -15,6 +15,7 @@ _________
     _availability
     _configuration
     _connection
+    _database
     _database_mail
     _discovery
     _endpoint

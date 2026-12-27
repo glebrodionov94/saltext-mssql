@@ -295,7 +295,12 @@ def test_real_state_with_recording_boundary(monkeypatch):
             self.current = (5, "stamp", "guid") if statement.startswith("CREATE") else None
 
         def info(self, name, **kwargs):
-            return {"result": True, "exists": self.current is not None, "database": {"name": name}}
+            if self.current is None:
+                return {"result": True, "exists": False}
+            number, created, _ = self.current
+            return {"result": True, "exists": True, "database": {
+                "name": name, "database_id": number, "create_date": created,
+            }}
 
     args = options(lane="database", write_to=r"LAB\MSSQLSERVER@15.0.2000.5")
     target = Recording(args, SimpleNamespace(), None)

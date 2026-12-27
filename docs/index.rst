@@ -35,6 +35,7 @@ is not proof that a particular deployment has passed a live test.
    topics/storage
    topics/discovery
    topics/backup
+   topics/databases
    topics/database-mail
    topics/rs-backup
    topics/release-status

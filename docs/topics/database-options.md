@@ -33,6 +33,8 @@ Lab:
         auto_update_statistics: true
         auto_update_statistics_async: true
         page_verify: CHECKSUM
+        auto_shrink: false
+        auto_close: false
     - confirm: true
 ```
 
@@ -69,6 +71,12 @@ Developer, Evaluation), 4 (Express). Пределы определяются п�
 
 - `compatibility_level` — один из `compatibility_levels`. `page_verify` — только
   `CHECKSUM`, без отключения защиты.
+- `auto_shrink` и `auto_close` принимают только `false` (не строку и не число).
+  Первый отключает автоматическое сжатие файлов базы, второй — закрытие базы
+  после отключения последнего пользователя. В отличие от `AutoShrink` и
+  `AutoClose` в DSC `SqlDatabase`, включить эти режимы нельзя. `info` показывает
+  оба флага в `properties`; проверяйте `is_auto_shrink_on` и `is_auto_close_on`
+  в `sys.databases`.
 - `auto_create_statistics`, `auto_update_statistics`, `auto_update_statistics_async` —
   флаги. Асинхронный режим требует автообновления. Нельзя менять автосоздание
   при включённой инкрементальной статистике.

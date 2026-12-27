@@ -153,49 +153,118 @@ def _server_info(instance_name, pillar, drivers=None):
 _DATABASE_COLUMNS = """
     d.name, d.state_desc AS state, d.recovery_model_desc AS recovery_model,
     d.compatibility_level, d.collation_name, d.user_access_desc AS user_access,
-    d.is_read_only, d.create_date
+    d.is_read_only, d.create_date, d.database_id,
+    CASE WHEN d.owner_sid IS NOT NULL THEN SUSER_SNAME(d.owner_sid) END AS owner
 """
 _FILE_FIELDS = ("logical_name", "file_type", "physical_name", "size_mb", "growth", "is_percent_growth")
 
 
-def _database_details(instance_name, name=None):
-    """Fold one ordered catalog join into one entry per visible database."""
-    sql = f"""
-        SELECT {_DATABASE_COLUMNS}, SUSER_SNAME(d.owner_sid) AS owner, d.database_id,
-               f.file_id, f.name AS logical_name, f.type_desc AS file_type, f.physical_name,
-               f.size / 128 AS size_mb, f.growth, f.is_percent_growth
-        FROM sys.databases AS d
-        LEFT JOIN sys.master_files AS f ON f.database_id = d.database_id
-    """
+_DATABASE_FIELDS = {
+    "name", "state", "recovery_model", "compatibility_level", "collation_name", "user_access",
+    "is_read_only", "create_date", "database_id", "owner",
+}
+
+
+def _database_rows(instance_name, name, files):
+    """Stream a single catalog query, checking for truncated and deferred results."""
+    columns = _DATABASE_COLUMNS + ", COUNT(*) OVER () AS catalog_count"
+    expected = _DATABASE_FIELDS | {"catalog_count"}
+    source = "sys.databases AS d"
     params = ()
     if name is not None:
-        sql += " WHERE d.name = ?"
+        # VIEW ANY DATABASE alone can hide offline databases. A left join
+        # distinguishes a verified miss from an empty provider result.
+        source = "(SELECT 1 AS anchor) AS probe LEFT JOIN sys.databases AS d ON d.name = ?"
         params = (name,)
-    sql += " ORDER BY d.name, f.file_id"
-
-    databases = []
-    previous_id = None
+        columns += """, CASE WHEN HAS_PERMS_BY_NAME(NULL, NULL, 'ALTER ANY DATABASE') = 1
+                         OR HAS_PERMS_BY_NAME('master', 'DATABASE', 'CREATE DATABASE') = 1
+                         THEN 1 ELSE 0 END AS can_confirm_absence"""
+        expected.add("can_confirm_absence")
+    order = "d.name"
+    if files:
+        columns += """, f.file_id, f.name AS logical_name, f.type_desc AS file_type,
+                       f.physical_name, f.size / 128 AS size_mb, f.growth, f.is_percent_growth"""
+        expected.update(("file_id", *_FILE_FIELDS))
+        source += " LEFT JOIN sys.master_files AS f ON f.database_id = d.database_id"
+        order += ", f.file_id"
+    sql = f"SELECT {columns} FROM {source} ORDER BY {order}"
     with closing(connect(instance_name, __pillar__, 5, "master")) as conn:
         with closing(conn.cursor()) as cursor:
             cursor.execute(sql, params)
-            columns = [field[0] for field in cursor.description]
-            for row in _iter_rows(cursor, columns):
-                database_id = row.pop("database_id")
+            fields = [field[0] for field in cursor.description]
+            if set(fields) != expected or len(fields) != len(expected):
+                raise ValueError
+            total = seen = 0
+            for row in _iter_rows(cursor, fields):
+                if row.keys() != expected:
+                    raise ValueError
+                count = row.pop("catalog_count")
+                if not seen:
+                    total = count
+                seen += 1
+                if count != total or seen > total:
+                    raise ValueError
+                if name is not None:
+                    visible = row.pop("can_confirm_absence")
+                    if row["database_id"] is None:
+                        if total != 1 or visible != 1 or any(v is not None for v in row.values()):
+                            raise ValueError
+                        continue
+                    if row["name"] != name:
+                        raise ValueError
+                yield row
+            if seen != total or (name is not None and not seen):
+                raise ValueError
+            if hasattr(cursor, "nextset") and cursor.nextset():
+                raise ValueError
+
+
+def _database_details(instance_name, files, name=None):
+    """Fold ordered file rows without merging conflicting database identities."""
+    databases = []
+    ids, names = set(), set()
+    previous = None
+    with closing(_database_rows(instance_name, name, files)) as rows:
+        for row in rows:
+            database_id = row["database_id"]
+            if (type(database_id) is not int or database_id < 1 or not row["name"]
+                    or not row["create_date"]):
+                raise ValueError
+            if files:
                 file_id = row.pop("file_id")
                 file_data = {key: row.pop(key) for key in _FILE_FIELDS}
-                if database_id != previous_id:
-                    previous_id = database_id
-                    row["files"] = []
-                    databases.append(row)
-                if file_id is not None:
+            if previous != row:
+                if database_id in ids or row["name"] in names or (name is not None and databases):
+                    raise ValueError
+                ids.add(database_id)
+                names.add(row["name"])
+                previous = row
+                databases.append({**row, "files": []} if files else row)
+                last_file = 0
+            elif not files or last_file is None:
+                raise ValueError
+            if files:
+                if file_id is None:
+                    if last_file or any(value is not None for value in file_data.values()):
+                        raise ValueError
+                else:
+                    if type(file_id) is not int or file_id <= last_file:
+                        raise ValueError
                     databases[-1]["files"].append(file_data)
+                last_file = file_id
     return databases
+
+
+def _database_read_error():
+    message = "Database inventory unavailable; check exact database name and catalog permissions"
+    log.warning(message)
+    return {"result": False, "error": message}
 
 
 def database_list(instance_name="MSSQLSERVER", detailed=False):
     """
-    List local databases in name order. Set detailed=True to include owners
-    and files for every visible database in a single SQL statement.
+    List visible databases in name order, including database_id, create_date
+    and owner. Set detailed=True to include visible files in the same query.
 
     CLI Examples:
 
@@ -207,20 +276,18 @@ def database_list(instance_name="MSSQLSERVER", detailed=False):
     try:
         if type(detailed) is not bool:
             raise ValueError("detailed must be a boolean")
-        if detailed:
-            databases = _database_details(instance_name)
-        else:
-            sql = f"SELECT {_DATABASE_COLUMNS} FROM sys.databases AS d ORDER BY d.name"
-            databases = _query(sql, instance_name=instance_name)["rows"]
+        databases = _database_details(instance_name, detailed)
         return {"result": True, "instance_name": instance_name, "databases": databases}
-    except Exception as exc:
-        return _error(exc)
+    except Exception:
+        return _database_read_error()
 
 
 def database_info(name, instance_name="MSSQLSERVER", include_files=True):
     """
     Return properties and file layout for one local database. Pass
     include_files=False to skip the file catalog and omit the files key.
+    Use the exact catalog spelling. Confirming absence requires ALTER ANY
+    DATABASE or CREATE DATABASE in master, including for offline databases.
 
     CLI Examples:
 
@@ -230,24 +297,20 @@ def database_info(name, instance_name="MSSQLSERVER", include_files=True):
         salt-call --local win_mssql.database_info ERP include_files=False
     """
     try:
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError("name must be a non-empty database name")
+        if (not isinstance(name, str) or not name.strip() or "\x00" in name
+                or len(name.encode("utf-16-le")) > 256):
+            raise ValueError("Invalid database name")
         if type(include_files) is not bool:
             raise ValueError("include_files must be a boolean")
-        if include_files:
-            rows = _database_details(instance_name, name)
-        else:
-            sql = f"""SELECT {_DATABASE_COLUMNS}, SUSER_SNAME(d.owner_sid) AS owner
-                      FROM sys.databases AS d WHERE d.name = ?"""
-            rows = _query(sql, (name,), instance_name=instance_name)["rows"]
+        rows = _database_details(instance_name, include_files, name)
         result = {"result": True, "exists": bool(rows), "name": name, "instance_name": instance_name}
         if rows:
             result["database"] = rows[0]
             if include_files:
                 result["files"] = rows[0].pop("files")
         return result
-    except Exception as exc:
-        return _error(exc)
+    except Exception:
+        return _database_read_error()
 
 
 def backup_freshness(database_name=None, instance_name="MSSQLSERVER"):

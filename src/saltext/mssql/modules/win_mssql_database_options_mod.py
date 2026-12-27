@@ -46,7 +46,8 @@ def manage(name, properties, instance_name="MSSQLSERVER", test=True, confirm=Fal
     """Return a no-write plan or verified progress, including on partial failure.
 
     Apply requires test=False and confirm=True. Only existing local user databases
-    are supported. Omitted properties are unmanaged. A non-empty plan requires
+    are supported. Omitted properties are unmanaged. For auto_shrink and
+    auto_close only boolean false is accepted. A non-empty plan requires
     an idle database and VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE on
     SQL Server 2022 and later). Use an exclusive maintenance window: activity
     checks do not reserve the database. Each ALTER commits separately; inspect

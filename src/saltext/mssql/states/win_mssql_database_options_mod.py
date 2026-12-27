@@ -22,7 +22,8 @@ def managed(name, properties, instance_name="MSSQLSERVER", confirm=False):
           win_mssql_database_options.managed:
             - instance_name: MSSQLSERVER
             - properties:
-                maxdop: 2
+                auto_shrink: false
+                auto_close: false
             - confirm: true
     """
     test = __opts__.get("test", False)
