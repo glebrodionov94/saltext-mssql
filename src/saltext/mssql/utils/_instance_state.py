@@ -4,10 +4,19 @@
 def apply(state_name, function, opts, **kwargs):
     result = {"name": state_name, "changes": {}, "result": False, "comment": ""}
     try:
-        test = bool(opts.get("test"))
+        test = opts.get("test", False)
+        if type(test) is not bool:
+            result["comment"] = "test must be a boolean"
+            return result
         response = function(confirm=not test, test=test, **kwargs)
-        result["result"] = response["result"]
-        result["changes"] = response.get("changes", {})
+        status = response["result"]
+        changes = response.get("changes", {})
+        if type(status) is not bool and not (test and status is None):
+            raise ValueError("Invalid operation result")
+        if not isinstance(changes, dict):
+            raise ValueError("Invalid operation changes")
+        result["result"] = None if test and status is True and changes else status
+        result["changes"] = {} if test and status is False else changes
         result["comment"] = response.get("error") or response.get("comment", "")
         if response.get("restart_required"):
             result["restart_required"] = True

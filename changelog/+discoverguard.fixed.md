@@ -1,0 +1,1 @@
+Reject ambiguous or malformed local SQL Server registrations before inventory probes, distinguish interrupted scans from absent instances, and recheck instance identity before changing default directories.

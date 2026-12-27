@@ -4,35 +4,56 @@ import re
 from copy import deepcopy
 from time import monotonic as _clock
 from typing import Any
+from saltext.mssql.utils._connection import _local_server
 from saltext.mssql.utils._platform import require_windows
 
 _REGISTRY_PATH = r"SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL"
+
+
+def validate_instance_id(ident):
+    """Validate the registry component, not a presumed copy of the instance name."""
+    if not isinstance(ident, str) or not re.fullmatch(
+        r"MSSQL(?:10_50|[0-9]+)\.[A-Za-z0-9_$#-]+", ident, re.ASCII | re.IGNORECASE
+    ):
+        raise ValueError("Invalid SQL Server registry instance ID")
+    return ident
+
 
 def discover_instances() -> list[dict[str, Any]]:
     require_windows()
     import winreg
     found = []
+    names, ids = set(), set()
     access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
     try:
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _REGISTRY_PATH, 0, access) as key:
-            index = 0
-            while True:
-                try:
-                    name, instance_id, _ = winreg.EnumValue(key, index)
-                except OSError as exc:
-                    if getattr(exc, "winerror", None) == 259:
-                        break
-                    raise
-                service = "MSSQLSERVER" if name.upper() == "MSSQLSERVER" else "MSSQL" + "$" + name
-                found.append({
-                    "name": name,
-                    "instance_id": instance_id,
-                    "service_name": service,
-                    "server": "localhost" if name.upper() == "MSSQLSERVER" else "localhost\\" + name,
-                })
-                index += 1
+        handle = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _REGISTRY_PATH, 0, access)
     except FileNotFoundError:
         return []
+    with handle as key:
+        index = 0
+        while True:
+            try:
+                name, instance_id, kind = winreg.EnumValue(key, index)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 259:
+                    break
+                raise
+            if kind != winreg.REG_SZ:
+                raise ValueError("Unexpected SQL Server registration type")
+            validate_instance_id(instance_id)
+            server = _local_server(name)
+            if name.casefold() in names or instance_id.casefold() in ids:
+                raise ValueError("Ambiguous SQL Server instance registration")
+            names.add(name.casefold())
+            ids.add(instance_id.casefold())
+            service = "MSSQLSERVER" if name.upper() == "MSSQLSERVER" else "MSSQL" + "$" + name
+            found.append({
+                "name": name,
+                "instance_id": instance_id,
+                "service_name": service,
+                "server": server,
+            })
+            index += 1
     return sorted(found, key=lambda x: (x["name"].upper() != "MSSQLSERVER", x["name"].casefold()))
 
 def installed_odbc_drivers() -> list[str]:

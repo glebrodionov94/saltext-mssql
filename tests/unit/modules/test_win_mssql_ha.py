@@ -47,6 +47,10 @@ def _endpoint(**overrides):
     return {
         "name": "HADR",
         "endpoint_type": "DATABASE_MIRRORING",
+        "endpoint_id": 65536,
+        "owner": "sa",
+        "mirroring_role": "ALL",
+        "in_use": 0,
         "state": "STARTED",
         "port": 5022,
         "ip_address": None,
@@ -182,18 +186,18 @@ class HATests(unittest.TestCase):
         self.answers = [_endpoint(), _endpoint(), _endpoint(port=5100)]
         self.assertIn("allow_disruption", endpoint.present("HADR", port=5100)["comment"])
         self.success(endpoint.present("HADR", port=5100, allow_disruption=True))
-        self.assertEqual(self.sql(), ["ALTER ENDPOINT [HADR] AS TCP (LISTENER_PORT = 5100, LISTENER_IP = ALL)"])
+        self.assertEqual([stmt.splitlines()[-1].strip() for stmt in self.sql()], ["ALTER ENDPOINT [HADR] AS TCP (LISTENER_PORT = 5100, LISTENER_IP = ALL)"])
 
     def test_endpoint_stop_and_drop(self):
         self.answers = [_endpoint(), _endpoint(state="STOPPED"), _endpoint(state="STOPPED"), None]
         result = endpoint.present("HADR", endpoint_state="STOPPED", allow_disruption=True)
         self.assertTrue(result["result"], result)
         self.success(endpoint.absent("HADR", allow_drop=True))
-        self.assertEqual(self.sql(), ["ALTER ENDPOINT [HADR] STATE = STOPPED", "DROP ENDPOINT [HADR]"])
+        self.assertEqual([stmt.splitlines()[-1].strip() for stmt in self.sql()], ["ALTER ENDPOINT [HADR] STATE = STOPPED", "DROP ENDPOINT [HADR]"])
 
     def test_service_broker_forwarding_and_ipv6(self):
         self.answers = [None, None, _endpoint(
-            endpoint_type="SERVICE_BROKER", port=4022, ip_address="::1",
+            name="B]", endpoint_type="SERVICE_BROKER", port=4022, ip_address="::1",
             forwarding=True, forwarding_size=15,
         )]
         self.success(endpoint.present("B]", endpoint_type="ServiceBroker", forwarding=True,

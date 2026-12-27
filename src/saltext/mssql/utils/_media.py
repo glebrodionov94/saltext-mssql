@@ -104,8 +104,11 @@ def preflight(conn, plan):
     """,
         (path, path),
     )
+    flags = ("file_exists", "file_is_a_directory", "parent_directory_exists")
     require(
-        probe["file_exists"] == probe["file_is_a_directory"] == probe["used"] == 0
+        type(probe["used"]) is int
+        and all(type(probe[key]) in (bool, int) for key in flags)
+        and probe["file_exists"] == probe["file_is_a_directory"] == probe["used"] == 0
         and probe["parent_directory_exists"] == 1,
         "Destination unavailable to SQL Server",
     )
@@ -126,8 +129,10 @@ def apply(conn, plan, report):
     with path.open("xb") as reserved:
         report["changed"] = True
         created = os.fstat(reserved.fileno())
+    current = path.lstat()
     require(
-        created.st_ino and os.path.samestat(created, path.lstat()),
+        created.st_ino and os.path.samestat(created, current)
+        and current.st_size == 0 and current.st_nlink == 1,
         "Cannot verify reserved media identity",
     )
     report["phase"] = "backup"
@@ -136,8 +141,8 @@ def apply(conn, plan, report):
     rows = _query(conn, "RESTORE HEADERONLY FROM " + device)
     current = path.lstat()
     require(
-        os.path.samestat(created, current) and current.st_size > 0,
-        "Reserved media changed identity or is empty",
+        os.path.samestat(created, current) and current.st_nlink == 1 and current.st_size > 0,
+        "Reserved media changed identity, is linked or is empty",
     )
     require(len(rows) == 1, "Expected exactly one backup set")
     row = rows[0]
