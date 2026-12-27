@@ -148,5 +148,5 @@ def set_option(name, value, instance_name="MSSQLSERVER", confirm=False):
     return {
         "result": True, "name": name, "value": state["value"],
         "value_in_use": state["value_in_use"], "is_dynamic": state["is_dynamic"],
-        "pending_restart": state["value"] != state["value_in_use"],
+        "pending_restart": not state["is_dynamic"] and state["value"] != state["value_in_use"],
     }
