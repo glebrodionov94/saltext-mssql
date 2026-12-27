@@ -1,0 +1,156 @@
+"""Local-only SQL health observations; no SQL text or object names in events."""
+import re
+
+_CHECK_SQL = {
+    "ag": """SELECT TOP (1) r.role, r.synchronization_health
+             FROM sys.availability_groups g LEFT JOIN sys.dm_hadr_availability_replica_states r
+             ON g.group_id=r.group_id AND r.is_local=1 WHERE g.name=?""",
+    "endpoint": "SELECT TOP (1) state FROM sys.endpoints WHERE name=?",
+    "security": """SELECT TOP (1) CONVERT(int, value_in_use)
+                   FROM sys.configurations WHERE name=?""",
+    "audit": """SELECT TOP (1) a.is_state_enabled, s.status FROM sys.server_audits a
+                LEFT JOIN sys.dm_server_audit_status s ON a.audit_id=s.audit_id WHERE a.name=?""",
+    "replication": """SELECT TOP (1) h.current_delivery_latency, DATEDIFF(second,h.[time],GETDATE())
+                      FROM [{db}].dbo.MSdistribution_agents a OUTER APPLY (
+                        SELECT TOP (1) current_delivery_latency, [time]
+                        FROM [{db}].dbo.MSdistribution_history WHERE agent_id=a.id
+                        ORDER BY [time] DESC, [timestamp] DESC
+                      ) h WHERE a.id=?""",
+}
+CHECKS = frozenset(_CHECK_SQL)
+_SECURITY = ("xp_cmdshell", "clr enabled", "Ad Hoc Distributed Queries",
+             "Ole Automation Procedures", "cross db ownership chaining")
+_ROLES = {0: "resolving", 1: "primary", 2: "secondary"}
+
+
+def defaults(kind):
+    options = {"target": None}
+    if kind == "replication":
+        options.update(distribution_database="distribution", threshold=30000, max_age=300)
+    if kind == "security":
+        options["expected"] = False
+    return options
+
+
+def validate(kind, opts):
+    target = opts["target"]
+    if kind == "replication":
+        db = opts["distribution_database"]
+        age = opts["max_age"]
+        if not isinstance(db, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$-]{0,127}", db):
+            raise ValueError("Invalid local distribution database")
+        if type(target) is not int or not 1 <= target <= 2147483647:
+            raise ValueError("Expected positive distribution agent ID")
+        if type(age) is not int or not 1 <= age <= 86400:
+            raise ValueError("Invalid history age")
+    elif kind == "security":
+        if target not in _SECURITY or type(opts["expected"]) is not bool:
+            raise ValueError("Expected an allowlisted security option and boolean expected")
+    elif not isinstance(target, str) or not target.strip() or len(target) > 128 or "\0" in target:
+        raise ValueError("Expected a resource name")
+
+
+# Check capability and metadata visibility before interpreting absence as unconfigured.
+_PROBE = """SELECT CASE
+    WHEN CONVERT(int, SERVERPROPERTY('ProductMajorVersion')) < 11 THEN 'unsupported'
+    {capability}
+    WHEN COALESCE(HAS_PERMS_BY_NAME(NULL,NULL,'VIEW ANY DEFINITION'),0)=0 THEN 'unavailable'
+    {visibility}
+    ELSE 'ready' END"""
+_DMV = """WHEN COALESCE(HAS_PERMS_BY_NAME(NULL,NULL,CASE WHEN
+    CONVERT(int,SERVERPROPERTY('ProductMajorVersion')) >= 16
+    THEN 'VIEW SERVER PERFORMANCE STATE' ELSE 'VIEW SERVER STATE' END),0)=0
+    THEN 'unavailable'"""
+_EDITION = """WHEN CONVERT(int,SERVERPROPERTY('EngineEdition')) NOT IN (2,3)
+    OR CONVERT(nvarchar(128),SERVERPROPERTY('Edition')) LIKE '%Web%' THEN 'unsupported'"""
+
+
+def read(cursor, kind, opts):
+    capability = visibility = ""
+    args = ()
+    query = _CHECK_SQL[kind]
+    if kind == "ag":
+        capability = _EDITION + """
+          WHEN CONVERT(int,SERVERPROPERTY('ProductMajorVersion')) < 13
+          AND SERVERPROPERTY('EngineEdition')=2 THEN 'unsupported'
+          WHEN SERVERPROPERTY('IsHadrEnabled')=0 THEN 'unconfigured'"""
+        visibility = _DMV
+    elif kind == "audit":
+        visibility = _DMV
+    elif kind == "replication":
+        capability = _EDITION
+        visibility = """WHEN COALESCE(HAS_PERMS_BY_NAME(NULL,NULL,'VIEW ANY DATABASE'),0)=0
+          THEN 'unavailable'
+          WHEN NOT EXISTS (SELECT 1 FROM sys.databases WHERE name=? AND is_distributor=1)
+          THEN 'unconfigured'"""
+        args = (opts["distribution_database"],)
+        query = query.format(db=args[0])  # Strict simple identifier checked before submission.
+    cursor.execute(_PROBE.format(capability=capability, visibility=visibility), *args)
+    status = cursor.fetchone()[0]
+    if status != "ready":
+        return status
+    cursor.execute(query, opts["target"])
+    row = cursor.fetchone()
+    return tuple(row) if row is not None else "unconfigured"
+
+
+def _condition(kind, opts, row):
+    if row is None or row[0] is None:
+        return "unavailable"
+    if isinstance(row, str):
+        return row
+    if kind == "replication":
+        if row[1] is None or not 0 <= row[1] <= opts["max_age"] or row[0] < 0:
+            return "unavailable"
+        if row[0] >= opts["threshold"]:
+            return "lag"
+    elif kind == "ag":
+        if row[1] is None or row[0] not in _ROLES:
+            return "unavailable"
+        if row[0] == 0 or row[1] != 2:
+            return "unhealthy"
+    elif kind == "audit":
+        if not row[0]:
+            return "disabled"
+        if row[1] != 1:
+            return "failed"
+    elif kind == "endpoint" and row[0] != 0:
+        return "not_started"
+    elif kind == "security" and row[0] != opts["expected"]:
+        return "drift"
+    return "healthy"
+
+
+def events(kind, opts, state, row):
+    condition = _condition(kind, opts, row)
+    instance = opts["instance_name"]
+    result = []
+
+    def emit(status, **data):
+        result.append({"tag": f"{opts['tag']}/{instance}/{status}", "status": status,
+                       "instance_name": instance, "resource": opts["tag"], "metric": kind,
+                       **data})
+
+    if kind == "ag" and isinstance(row, tuple) and row[0] in _ROLES:
+        role = _ROLES[row[0]]
+        previous = state.get("role")
+        if previous and previous != role:
+            emit("role_changed", previous_role=previous, role=role)
+        state["role"] = role
+    previous = state.get("condition")
+    state["condition"] = condition
+    if previous == condition:
+        return result
+    if condition in ("unavailable", "unsupported", "unconfigured"):
+        emit(condition)
+    elif condition == "healthy":
+        state.pop("incident", None)
+        if previous and opts["emit_recovery"]:
+            emit("recovery")
+    elif state.get("incident") != condition:
+        state["incident"] = condition
+        data = {}
+        if kind == "replication":
+            data.update(value=row[0], unit="ms", threshold=opts["threshold"])
+        emit("incident", condition=condition, **data)
+    return result

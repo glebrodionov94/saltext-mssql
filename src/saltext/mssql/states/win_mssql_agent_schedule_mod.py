@@ -20,8 +20,24 @@ def present(
     weekdays=None,
     enabled=None,
     allow_shared_update=False,
+    start_date=None,
+    day=None,
+    occurrence=None,
+    subday=None,
+    subday_interval=None,
+    end_time=None,
 ):
-    """Manage a daily or weekly schedule at a local HH:MM:SS time."""
+    """Manage a local calendar schedule. Preview reports drift; repeats do nothing.
+
+    .. code-block:: yaml
+
+        Month end:
+          win_mssql_agent_schedule.present:
+            - frequency: monthly_relative
+            - day: weekday
+            - occurrence: last
+            - start_time: "17:00:00"
+    """
     return _apply(
         name,
         __salt__["win_mssql_agent.manage_schedule"],
@@ -35,6 +51,12 @@ def present(
         weekdays=weekdays,
         enabled=enabled,
         allow_shared_update=allow_shared_update,
+        start_date=start_date,
+        day=day,
+        occurrence=occurrence,
+        subday=subday,
+        subday_interval=subday_interval,
+        end_time=end_time,
     )
 
 

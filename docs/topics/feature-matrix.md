@@ -7,6 +7,10 @@ declaring each row complete.
 
 | Upstream resource family | Planned Salt API | Status |
 |---|---|---|
+| SQL Server Audit | `win_mssql_audit` | [FILE and group specifications](audit.md); disabled resources tested on SQL 2019 |
+| Backup policies | `win_mssql_backup_policy`, `win_mssql_backup_schedule` | [Disabled Agent job and calendar](backup-policy.md); job execution and S3 pending |
+| Fleet | `win_mssql.inventory/status/compliance` runner and returner | [Loader and controlled transport](fleet.md) |
+| Orchestration | Formula, runner gates, reactor | [Render fixtures](examples.md); live fleet pending |
 | SqlAG | `win_mssql_ag.present/absent/joined`, `win_mssql.ag_status` | [Initial implementation](always-on.md) |
 | SqlAGDatabase | `win_mssql_ag_database.present/absent/joined` | [Initial implementation](always-on.md) |
 | SqlAGListener | `win_mssql_ag_listener.present/absent` | [Initial implementation](always-on.md) |
@@ -17,7 +21,7 @@ declaring each row complete.
 | SqlAgentFailsafe | `win_mssql_agent_failsafe.managed` | [Initial implementation](agent.md#fail-safe-operator) |
 | SqlAgentOperator | `win_mssql_agent_operator.present/absent` | Initial implementation |
 | [SQL Agent email subscriptions](agent.md) | `win_mssql_agent_notification.email_present/email_absent` | Initial implementation (extension) |
-| SQL Agent Jobs / Steps / Schedules | `win_mssql_agent_job.*`, `win_mssql_agent_schedule.*` | [Initial implementation](agent-jobs.md) (local jobs, T-SQL, daily and weekly schedules) |
+| SQL Agent Jobs / Steps / Schedules | `win_mssql_agent_job.*`, `win_mssql_agent_schedule.*` | [Initial implementation](agent-jobs.md) (local jobs, T-SQL, bounded history, once, daily, weekly, monthly and sub-day schedules) |
 | SqlAlias | `win_mssql_alias.present/absent` | [Initial implementation](instance-settings.md) |
 | SqlConfiguration | `win_mssql_configuration.managed` | Numeric ODBC reads; temporary advanced flag cleanup and verification. Serialize changes: RECONFIGURE is instance-wide. On failure check the target before retrying; manual_intervention_required refers to flag restoration only. |
 | SqlDatabase | `win_mssql_database.present/absent/managed`, `win_mssql.database_list`, `win_mssql.database_info` | Single-query inventory; engine-aware compatibility checks, creation preview and verified property updates. Collation is creation-only; partial failures do not drop databases. |
@@ -37,7 +41,7 @@ declaring each row complete.
 | SqlProtocolTcpIp | `win_mssql_protocol_tcpip.managed` | Initial implementation |
 | SqlRS | `win_mssql_reporting.managed/catalog_present` | [Initial implementation](distribution-reporting.md) (native web settings and fresh local catalog) |
 | SqlRSSetup | `win_mssql_reporting.installed` | [Initial implementation](distribution-reporting.md) (standalone Developer and Evaluation installation) |
-| SqlReplication | `win_mssql_replication.present/absent` | [Initial implementation](distribution-reporting.md) (dedicated local distribution) |
+| SqlReplication | `win_mssql_replication.present/absent` | [Initial implementation](distribution-reporting.md) (dedicated local distribution and local report; configured topology pending) |
 | SqlRole | `win_mssql_role.present/absent/member_present/member_absent` | Initial implementation |
 | SqlScript | `win_mssql.execute` | Initial implementation |
 | SqlScriptQuery | `win_mssql.query` | Initial implementation |
@@ -69,7 +73,8 @@ not count as implementation.
 | `win_mssql_s3` | S3 backup recency from SQL Server `msdb` history only; no S3 API calls |
 | `win_mssql_agent` | SQL Agent job failure transitions |
 
-Other beacon families remain part of the 1.0.0 scope.
+| `win_mssql_instance`, `win_mssql_database`, `win_mssql_storage`, `win_mssql_performance`, `win_mssql_blocking`, `win_mssql_transaction_log` | [Local operational checks](monitoring.md) |
+| `win_mssql_ag`, `win_mssql_replication`, `win_mssql_endpoint`, `win_mssql_security`, `win_mssql_audit` | [Local health checks](monitoring.md); configured AG and replication not yet qualified |
 
 ## Restore consent
 

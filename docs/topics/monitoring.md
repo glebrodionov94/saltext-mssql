@@ -1,0 +1,110 @@
+# Локальный мониторинг SQL Server
+
+```yaml
+beacons:
+  win_mssql_instance:
+    - instance_name: MSSQLSERVER
+    - interval: 30
+    - timeout: 5
+    - threshold: 500
+    - tag: sessions
+    - emit_recovery: true
+  win_mssql_database:
+    - databases: [master, msdb]
+    - interval: 30
+  win_mssql_storage:
+    - databases: [master]
+    - threshold: 10240
+    - interval: 300
+  win_mssql_performance:
+    - threshold: 10
+    - interval: 30
+  win_mssql_blocking:
+    - threshold: 30000
+    - interval: 15
+  win_mssql_transaction_log:
+    - databases: [master]
+    - threshold: 1024
+    - interval: 60
+```
+
+Для второго экземпляра добавьте отдельный ключ, например `sql02_sessions`,
+с первым элементом `- beacon_module: win_mssql_instance` и `- instance_name: SQL02`.
+Локальное имя экземпляра по умолчанию `MSSQLSERVER`, параметры подключения из
+`win_mssql:instances:<имя>` в Pillar. Не передавайте пароли в конфигурации маяка.
+Для проверок баз обязательны 1–32 уникальных точных имени в `databases` с учётом регистра.
+
+| Суффикс | Метрика и условие по умолчанию | Права помимо подключения к master |
+|---|---|---|
+| instance | user_sessions: пользовательские сеансы, включая мониторинг, ≥500 | DMV |
+| database | not_online: состояние не ONLINE, флаг 1; порог фиксирован | видимость строки sys.databases; для OFFLINE нужны CREATE DATABASE в master или ALTER ANY DATABASE |
+| storage | allocated: суммарный выделенный размер файлов данных и журнала ≥10240 МиБ, не свободное место диска | VIEW ANY DEFINITION |
+| performance | runnable_tasks: сумма готовых к выполнению задач видимых активных планировщиков ≥10 | DMV |
+| blocking | max_blocked_wait: максимальное текущее ожидание с ненулевым blocking_session_id ≥30000 мс | DMV |
+| transaction_log | active_log: активная часть журнала ≥1024 МиБ, sys.dm_db_log_stats (2016 SP2+) | DMV и доступ к базе |
+
+DMV: VIEW SERVER STATE, с SQL Server 2022 — VIEW SERVER PERFORMANCE STATE.
+`threshold` — целое 1–2147483647, срабатывает при равенстве или превышении.
+Salt управляет `interval` (1–86400 с; задавайте отдельным элементом, иначе действует
+частота цикла Salt). `timeout` (1–30 с, обычно 5) отдельно ограничивает вход и запрос.
+Первый вызов запускает чтение в фоне, следующий забирает готовый результат.
+До четырёх потоков и 16 незавершённых заданий на процесс. Ошибка, перегрузка,
+отсутствие строки или прав — `unavailable`, не подтверждение исправности.
+
+Тег `salt/beacon/<minion>/<ключ>/<tag>/<экземпляр>/<status>`; `tag` по умолчанию
+равен суффиксу, допускает 1–64 латинских буквы, цифры, `_`, `-`. Данные: `instance_name`,
+`resource`, `metric`, `unit`, `threshold`, `value` (null при недоступности), `status`.
+Первое нарушение даёт `incident`, повторы подавляются даже через потерю связи;
+подтверждённая норма после сбоя даёт `recovery`, если `emit_recovery: true` (по умолчанию).
+Состояние хранится в памяти отдельно для каждого маяка, экземпляра и ресурса;
+при смене фильтра результаты старого запроса отбрасываются. Нет исправлений,
+текстов SQL и сообщений драйвера в событиях. Ограничьте доступ к шине: имена баз видны.
+
+## Топология и безопасность
+
+```yaml
+beacons:
+  win_mssql_ag:
+    - target: FinanceAG
+    - tag: group01
+    - interval: 30
+  win_mssql_replication:
+    - target: 1
+    - distribution_database: distribution
+    - threshold: 30000
+    - max_age: 300
+    - interval: 30
+  win_mssql_endpoint:
+    - target: TSQL Default TCP
+    - interval: 30
+  win_mssql_security:
+    - target: xp_cmdshell
+    - expected: false
+    - interval: 60
+  win_mssql_audit:
+    - target: ComplianceAudit
+    - interval: 60
+```
+
+Каждый блок проверяет один `target`. Для нескольких ресурсов задайте разные
+ключи Salt с `beacon_module` и разные нейтральные `tag`. Например, `group01`
+вместо имени группы. Не включайте имена узлов, пользователей и секреты в теги.
+Параметры `instance_name`, `timeout`, `interval`, `emit_recovery` те же, что выше.
+Мониторинг обращается только к локальному экземпляру. Общие требования:
+SQL Server 2012+, доступ к master и VIEW ANY DEFINITION для проверки видимости.
+
+| Маяк | Сигнал и дополнительные требования |
+|---|---|
+| ag | Только локальная реплика; `unhealthy` при resolving или synchronization_health не HEALTHY. Отдельно `role_changed` с previous_role и role (primary, secondary, resolving). Требуются DMV и поддержка AG редакцией. |
+| replication | Целый ID агента локального Distributor; `lag`, если current_delivery_latency последней записи ≥ threshold мс. Это задержка доставки от Distributor, не размер очереди. Без истории или при возрасте свыше max_age (1–86400 с) состояние неизвестно. Нужны VIEW ANY DATABASE и SELECT на dbo.MSdistribution_agents и dbo.MSdistribution_history в указанной базе распространения. |
+| endpoint | `not_started`, если состояние конечной точки не STARTED. |
+| security | `drift`, если действующее значение sys.configurations отличается от expected (по умолчанию false). Разрешены xp_cmdshell, clr enabled, Ad Hoc Distributed Queries, Ole Automation Procedures, cross db ownership chaining. |
+| audit | Серверный аудит отключён (`disabled`) либо включён, но нет статуса STARTED (`failed`). Требуется доступ к sys.dm_server_audit_status (VIEW SERVER STATE, с 2022 также VIEW SERVER SECURITY STATE для чтения защищённых данных). |
+
+`resource` содержит безопасную метку `tag`, `metric` — тип проверки, `condition` —
+причину инцидента. Числа `value`, `unit`, `threshold` передаются только при `lag`.
+`unsupported` означает неподдерживаемую версию или редакцию, `unconfigured` —
+отсутствие указанного объекта или отключённый Always On, `unavailable` — отказ
+чтения, недостаток прав либо неполные данные. Эти статусы не означают норму.
+Проверяйте видимость объектов под учётной записью Minion: адресные DENY могут
+скрыть объект даже при наличии общих прав. Смена роли не отменяет инцидент.

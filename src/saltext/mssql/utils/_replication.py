@@ -4,7 +4,7 @@ import ntpath
 import os
 import re
 
-from saltext.mssql.utils._sql import execute_query
+from saltext.mssql.utils._sql import execute_query, quote_identifier
 
 
 def validate(database, working_directory, ensure, allow_drop):
@@ -144,3 +144,103 @@ def plan(current, database, path, ensure):
         steps.append(("changedistpublisher", {"publisher": server, "property": "working_directory",
                                               "value": path}))
     return steps
+
+
+def _agent_sql(db, kind):
+    merge = kind == "merge"
+    history = "MSmerge_sessions" if merge else f"MS{kind}_history"
+    observed = "COALESCE(end_time, start_time)" if merge else "[time]"
+    order = "start_time DESC, session_id" if merge else "[time] DESC, [timestamp]"
+    latency = "current_delivery_latency" if kind == "distribution" else "NULL"
+    return f"""
+        SELECT TOP (101) a.id, a.name, a.publisher_id, a.publisher_db, a.publication,
+               h.runstatus, h.event_time, h.lag_ms,
+               DATEDIFF(second, h.event_time, GETDATE()) AS age_seconds
+        FROM {db}.dbo.MS{kind}_agents AS a
+        OUTER APPLY (
+            SELECT TOP (1) runstatus, {observed} AS event_time, {latency} AS lag_ms
+            FROM {db}.dbo.{history} WHERE agent_id=a.id ORDER BY {order} DESC
+        ) AS h ORDER BY a.id
+    """
+
+
+def report(conn):
+    stamp = _one(conn, "SELECT SYSUTCDATETIME() AS observed_at_utc, "
+                 "IS_SRVROLEMEMBER('sysadmin') AS is_admin")
+    issues = []
+    result = dict(result=True, observed_at_utc=stamp["observed_at_utc"], issues=issues,
+                  distributors=[], databases=[], publishers=[], publications=[],
+                  subscriptions=[], agents=[])
+
+    def read(section, sql, database=None):
+        def issue(reason):
+            issues.append(dict(section=section, database=database, reason=reason))
+
+        try:
+            rows = _rows(conn, sql)
+        except Exception as exc:
+            codes = re.findall(r"\((\d+)\)", str(exc))
+            if section == "components" and "21028" in codes:
+                return [{"installed": 0}]
+            denied = isinstance(exc, PermissionError) or set(codes).intersection(
+                {"229", "230", "262", "297", "300", "916", "15247"}
+            )
+            issue("permission_denied" if denied else "unavailable")
+            return []
+        if len(rows) > 100:
+            issue("truncated")
+        if not rows and section in ("components", "distributor"):
+            issue("unavailable")
+        return rows[:100]
+
+    status = read("distributor", "EXEC sys.sp_get_distributor")
+    if status and status[0]["distribution server"]:
+        result["distributors"].append(status[0]["distribution server"])
+    components = read("components", "SET NOCOUNT ON; DECLARE @i int; "
+                      "EXEC @i=sys.sp_MS_replication_installed; SELECT @i AS installed")
+    databases = read("databases", """
+        SELECT TOP (101) name, is_distributor, is_published, is_merge_published, is_subscribed
+        FROM sys.databases WHERE is_distributor=1 OR is_published=1 OR is_merge_published=1
+        OR is_subscribed=1 ORDER BY database_id
+    """)
+    result["databases"] = databases
+    if stamp["is_admin"] != 1:
+        issues.append(dict(section="visibility", database=None, reason="limited_permissions"))
+    local = [row["name"] for row in databases if row["is_distributor"]]
+    if local:
+        result["publishers"] = read("publishers", """
+            SELECT TOP (101) name, distribution_db FROM msdb.dbo.MSdistpublishers ORDER BY name
+        """)
+    outcomes = {1: "started", 2: "succeeded", 3: "in_progress", 4: "idle", 5: "retry", 6: "failed"}
+    for name in local[:4]:
+        db = quote_identifier(name)
+        for section, sql in (
+            ("publications", f"""
+                SELECT TOP (101) publisher_id, publisher_db, publication_id, publication,
+                       publication_type FROM {db}.dbo.MSpublications
+                ORDER BY publisher_id, publisher_db, publication_id
+            """),
+            ("subscriptions", f"""
+                SELECT DISTINCT TOP (101) publisher_id, publisher_db, publication_id,
+                       subscriber_id, subscriber_db, subscription_type, status, agent_id
+                FROM {db}.dbo.MSsubscriptions ORDER BY 1,2,3,4,5,6,7,8
+            """),
+        ):
+            result[section].extend(dict(row, distribution_db=name) for row in read(section, sql, name))
+        for kind in ("distribution", "logreader", "snapshot", "merge"):
+            for row in read(kind, _agent_sql(db, kind), name):
+                age = row["age_seconds"]
+                result["agents"].append(dict(
+                    row, kind=kind, distribution_db=name,
+                    outcome=outcomes.get(row["runstatus"], "unknown"),
+                    stale=None if age is None or age < 0 else age > 900,
+                ))
+    if len(local) > 4:
+        issues.append(dict(section="distribution_databases", database=None, reason="truncated"))
+    configured = databases or (status and status[0]["installed"]) or result["distributors"]
+    result["status"] = "configured" if configured else "unconfigured"
+    if issues:
+        result["status"] = "partial"
+    elif components[0]["installed"] == 0:
+        result["status"] = "missing_components"
+    return result

@@ -1,6 +1,7 @@
 """Manage local SQL Server Agent notifications, jobs, T-SQL steps and schedules."""
 
 from contextlib import closing
+from datetime import datetime as _datetime
 
 from saltext.mssql.utils import _agent_plans as _plans
 from saltext.mssql.utils._agent_plans import _text
@@ -547,9 +548,20 @@ def manage_schedule(
     allow_shared_update=False,
     confirm=False,
     test=False,
+    start_date=None,
+    day=None,
+    occurrence=None,
+    subday=None,
+    subday_interval=None,
+    end_time=None,
 ):
     """
-    Manage a daily or weekly schedule at a local HH:MM:SS time.
+    Return a schedule plan (test=True) or verified changes (confirm=True).
+
+    Use once with start_date, daily, weekly with weekdays, monthly with day,
+    or monthly_relative with day and occurrence. Times are local HH:MM:SS.
+    Recurring schedules accept subday and subday_interval. Shared updates
+    require allow_shared_update=True.
 
     CLI Example:
 
@@ -570,6 +582,12 @@ def manage_schedule(
         weekdays=weekdays,
         enabled=enabled,
         allow_shared_update=allow_shared_update,
+        start_date=start_date,
+        day=day,
+        occurrence=occurrence,
+        subday=subday,
+        subday_interval=subday_interval,
+        end_time=end_time,
     )
 
 
@@ -618,3 +636,87 @@ def manage_attachment(
         name=name,
         job_name=job_name,
     )
+
+
+def job_history(
+    server_timezone, instance_name="MSSQLSERVER", job_name=None, since=None, until=None,
+    limit=100, before_id=None,
+):
+    """
+    Return newest job summaries and step attempts with an exclusive next_before_id.
+
+    Requires SQL Server 2016+ and the Windows time zone used by Agent. Filter
+    UTC starts with inclusive since and exclusive until (YYYY-MM-DDTHH:MM:SSZ).
+    Pages contain at most 500 entries. No command or message text is returned.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_agent.job_history server_timezone=UTC job_name=Inventory limit=25
+    """
+    try:
+        _text(server_timezone, "server_timezone")
+        _plans._number(limit, "limit", 1, 500)
+        conditions = ["h.run_date > 0"]
+        params = [limit + 1, server_timezone]
+        if job_name is not None:
+            _text(job_name, "job_name")
+            conditions.append("j.name = ?")
+            params.append(job_name)
+        if before_id is not None:
+            _plans._number(before_id, "before_id", 1)
+            conditions.append("h.instance_id < ?")
+            params.append(before_id)
+        for value, operator in ((since, ">="), (until, "<")):
+            if value is not None:
+                _text(value, "UTC timestamp", 20)
+                if len(value) != 20:
+                    raise ValueError("Expected YYYY-MM-DDTHH:MM:SSZ")
+                _datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+                conditions.append(f"u.started {operator} CONVERT(datetime2, ?, 126)")
+                params.append(value[:-1])
+        if since and until and since >= until:
+            raise ValueError("since must precede until")
+    except ValueError:
+        return {"result": False, "error": "Invalid history filter, time zone or page bound"}
+
+    # Agent stores wall-clock starts without an offset. Use historical zone
+    # rules rather than applying the server's current offset to earlier runs.
+    sql = f"""
+        SELECT TOP (?) h.instance_id, j.name AS job_name, h.step_id, h.run_status,
+               h.retries_attempted, h.run_duration,
+               CONVERT(char(19), u.started, 126) + 'Z' AS started_utc
+        FROM dbo.sysjobhistory h JOIN dbo.sysjobs j ON j.job_id = h.job_id
+        CROSS APPLY (VALUES (DATEADD(second,
+            h.run_time / 10000 * 3600 + h.run_time / 100 % 100 * 60 + h.run_time % 100,
+            TRY_CONVERT(datetime2, CONVERT(char(8), h.run_date), 112)))) AS l(started)
+        CROSS APPLY (VALUES (CAST(l.started AT TIME ZONE ? AT TIME ZONE 'UTC'
+                                  AS datetime2))) AS u(started)
+        WHERE {' AND '.join(conditions)}
+        ORDER BY h.instance_id DESC
+    """
+    try:
+        with closing(connect(instance_name, __pillar__, 10, "msdb")) as conn:
+            caps = _capabilities(conn)
+            if caps["major"] < 13 or not caps["agent_xps"]:
+                return {"result": False, "error": "Requires SQL Server 2016+ and Agent XPs"}
+            rows = execute_query(conn, sql, tuple(params))["rows"]
+        outcomes = {0: "failed", 1: "succeeded", 2: "retry", 3: "canceled", 4: "in_progress"}
+        history = []
+        for row in rows[:limit]:
+            duration = row["run_duration"]
+            history.append({
+                "instance_id": row["instance_id"],
+                "job_name": row["job_name"],
+                "step_id": row["step_id"],
+                "kind": "step" if row["step_id"] else "job",
+                "outcome": outcomes.get(row["run_status"], "unknown"),
+                "retries_attempted": row["retries_attempted"],
+                "duration_seconds": duration // 10000 * 3600 + duration // 100 % 100 * 60 + duration % 100,
+                "started_utc": row["started_utc"],
+            })
+        cursor = history[-1]["instance_id"] if len(rows) > limit else None
+        return {"result": True, "history": history, "next_before_id": cursor}
+    except Exception:
+        return {"result": False, "error": "Agent history unavailable; check access and time zone"}

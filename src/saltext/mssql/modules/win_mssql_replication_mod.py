@@ -113,3 +113,22 @@ def manage(
     except Exception as exc:
         return {"result": False, "changes": {"completed": completed} if completed else {},
                 "error": str(exc)}
+
+
+def report(instance_name="MSSQLSERVER"):
+    """
+    Return local replication metadata and latest agent history, never querying peers.
+    Check status and issues for incomplete visibility; result is not agent health.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_replication.report instance_name=MSSQLSERVER
+    """
+    try:
+        with closing(connect(instance_name, __pillar__, 15, "master")) as conn:
+            conn.timeout = 15
+            return _rep.report(conn)
+    except Exception:
+        return {"result": False, "status": "unavailable", "error": "Cannot read local replication"}
