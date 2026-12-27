@@ -36,3 +36,11 @@ _________________
     win_mssql_fci_mod
     win_mssql_identity_mod
     win_mssql_script_mod
+    win_mssql_network_mod
+    win_mssql_routing_mod
+    win_mssql_rs_catalog_mod
+    win_mssql_rs_identity_mod
+    win_mssql_rs_keys_mod
+    win_mssql_rs_ops_mod
+    win_mssql_rs_package_mod
+    win_mssql_rs_web_mod

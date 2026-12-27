@@ -33,6 +33,14 @@ is not proof that a particular deployment has passed a live test.
    topics/instance-settings
    topics/windows-host
    topics/storage
+   topics/rs-web
+   topics/rs-package
+   topics/rs-ops
+   topics/rs-keys
+   topics/rs-identity
+   topics/rs-catalog
+   topics/routing
+   topics/network
    topics/scripts
    topics/identity
    topics/fci
