@@ -1,5 +1,6 @@
 """Exercise health transitions via the public beacon API with a local cursor double."""
 from concurrent.futures import Future
+from datetime import datetime, timedelta
 from importlib import import_module
 from unittest.mock import Mock
 
@@ -9,7 +10,7 @@ from saltext.mssql.utils import _monitoring
 
 CASES = [
     ("ag", "PrivateGroup", (1, 0), (1, 2), "unhealthy"),
-    ("replication", 55, (30000, 300), (29999, 300), "lag"),
+    ("replication", 55, (30000, 300, 3), (29999, 300, 3), "lag"),
     ("endpoint", "PrivateEndpoint", (2,), (0,), "not_started"),
     ("security", "xp_cmdshell", (1,), (0,), "drift"),
     ("audit", "PrivateAudit", (1, 2), (1, 1), "failed"),
@@ -74,6 +75,11 @@ def _poller(monkeypatch, kind, target, recover=True):
 
     def poll(row=None, *, probe="ready"):
         cursor.reset_mock()
+        if kind == "replication" and isinstance(row, tuple) and len(row) == 3:
+            latency, age, status = row
+            now = datetime(2026, 1, 1)
+            observed = now - timedelta(seconds=age) if age is not None else None
+            row = (latency, observed, status, now)
         cursor.fetchone.side_effect = [(probe,), row]
         try:
             pending.set_result(_monitoring._sample(kind, opts, {}))
@@ -146,16 +152,16 @@ def test_local_ag_role_does_not_clear_incident(monkeypatch):
 
 def test_replication_lag_needs_fresh_evidence_to_recover(monkeypatch):
     poll = _poller(monkeypatch, "replication", 55)
-    assert poll((32000, 1)) == [
+    assert poll((32000, 1, 3)) == [
         _event("replication", "incident", condition="lag", value=32000, unit="ms", threshold=30000)
     ]
-    assert poll((0, 301)) == [_event("replication", "unavailable")]
-    assert poll((0, -1)) == []
-    assert poll((None, None)) == []
-    assert poll((-1, 5)) == []
-    assert poll((30000, 300)) == []
-    assert poll((0, 300)) == [_event("replication", "recovery")]
-    assert poll((0, 1)) == []
+    assert poll((0, 301, 3)) == [_event("replication", "unavailable")]
+    assert poll((0, -1, 3)) == []
+    assert poll((None, None, None)) == []
+    assert poll((-1, 5, 3)) == []
+    assert poll((30000, 300, 3)) == []
+    assert poll((0, 300, 3)) == [_event("replication", "recovery")]
+    assert poll((0, 1, 3)) == []
 
 
 @pytest.mark.parametrize("unexpected", ["healthy", "secret"])
@@ -165,3 +171,18 @@ def test_unknown_probe_result_cannot_recover_or_enter_payload(monkeypatch, unexp
     assert poll(probe=unexpected) == [_event("endpoint", "unavailable")]
     assert poll((2,)) == []
     assert poll((0,)) == [_event("endpoint", "recovery")]
+
+
+@pytest.mark.parametrize("uncertain", [(0, 1, 1), (0, 1, None), (0, 1, 7), (0, 1)])
+def test_replication_failure_survives_permission_loss_and_restart(monkeypatch, uncertain):
+    poll = _poller(monkeypatch, "replication", 55)
+    failure = [_event("replication", "incident", condition="failed")]
+    unavailable = [_event("replication", "unavailable")]
+    assert poll((0, 1, 6)) == failure
+    assert poll(probe="unavailable") == unavailable
+    assert poll(PermissionError("secret")) == []
+    assert poll((0, 1, 6)) == []
+    assert poll(uncertain) == unavailable
+    assert poll((0, 1, 6)) == []
+    assert poll((0, 1, 4)) == [_event("replication", "recovery")]
+    assert poll((0, 1, 4)) == []

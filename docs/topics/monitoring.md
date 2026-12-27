@@ -96,7 +96,7 @@ SQL Server 2012+, доступ к master и VIEW ANY DEFINITION для пров�
 | Маяк | Сигнал и дополнительные требования |
 |---|---|
 | ag | Только локальная реплика; `unhealthy` при resolving (даже без данных о синхронизации) или известном synchronization_health не HEALTHY. Отдельно `role_changed` с previous_role и role (primary, secondary, resolving). Требуются DMV и поддержка AG редакцией. |
-| replication | Целый ID агента локального Distributor; `lag`, если current_delivery_latency последней записи ≥ threshold мс. Это задержка доставки от Distributor, не размер очереди. Без истории или при возрасте свыше max_age (1–86400 с) состояние неизвестно. Нужны VIEW ANY DATABASE и SELECT на dbo.MSdistribution_agents и dbo.MSdistribution_history в указанной базе распространения. |
+| replication | Целый ID агента локального Distributor; Проверяются состояние агента и задержка доставки от Distributor до подписчика, а не размер очереди. Нужны VIEW ANY DATABASE и SELECT на dbo.MSdistribution_agents и dbo.MSdistribution_history в указанной базе распространения. |
 | endpoint | `not_started`, если состояние конечной точки не STARTED. С SQL Server 2022 нужен VIEW SERVER SECURITY STATE. |
 | security | `drift`, если действующее значение sys.configurations отличается от expected (по умолчанию false). С SQL Server 2022 нужен VIEW SERVER PERFORMANCE STATE. Разрешены xp_cmdshell, clr enabled, Ad Hoc Distributed Queries, Ole Automation Procedures, cross db ownership chaining. |
 | audit | Серверный аудит отключён (`disabled`) либо включён и получен статус, отличный от STARTED (`failed`). Если аудит включён, но строка sys.dm_server_audit_status недоступна, результат — `unavailable`. Нужен VIEW SERVER STATE, с SQL Server 2022 — VIEW SERVER SECURITY STATE. |
@@ -118,7 +118,20 @@ SQL Server 2012+, доступ к master и VIEW ANY DEFINITION для пров�
 Для `replication` видимая база не в состоянии ONLINE или неизвестный признак
 `is_distributor` дают `unavailable`. Если строка базы не видна, результат может
 быть `unconfigured`: даже VIEW ANY DATABASE не гарантирует видимость OFFLINE.
-Маяк проверяет задержку, а не установку компонентов и не исход задания.
+
+Маяк берёт `runstatus` и `current_delivery_latency` из одной последней строки
+[MSdistribution_history](https://learn.microsoft.com/en-us/sql/relational-databases/system-tables/msdistribution-history-transact-sql).
+Если истории нет, запись датирована будущим или старше `max_age` (1–86400 с),
+маяк сообщает `unavailable` и не закрывает инцидент. Для свежей записи:
+
+- `5` (повторная попытка) и `6` (ошибка) дают `retry` и `failed` соответственно,
+  даже если задержка мала или отсутствует.
+- `2` (успех), `3` (в работе) и `4` (простой) допускают оценку задержки с момента
+  предыдущей записи. При значении ≥ `threshold` мс возникает `lag`. Только
+  неотрицательное значение ниже порога подтверждает восстановление.
+- `1` (запуск), неизвестный статус или непригодная для оценки задержка при
+  статусах `2`–`4` дают `unavailable`.
+
 Для различения `missing_components`, `unconfigured`, неполной видимости и
 ошибок агентов используйте `win_mssql_replication.report` и проверяйте
 `status`, `issues` и `agents[].outcome`.

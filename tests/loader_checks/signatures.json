@@ -83,6 +83,7 @@
     "win_mssql_network.plan": "(settings, instance_name='MSSQLSERVER')",
     "win_mssql_permission.info": "(principal, scope, instance_name='MSSQLSERVER', database=None, schema_name=None, object_name=None, object_type=None, endpoint=None)",
     "win_mssql_permission.manage": "(principal, scope, permissions=None, instance_name='MSSQLSERVER', database=None, schema_name=None, object_name=None, object_type=None, endpoint=None, exclude=None, exact=False, allow_revoke=False, allow_cascade=False, confirm=False, test=False)",
+    "win_mssql_readiness.ag_database": "(group, database, expected_role, instance_name='MSSQLSERVER', timeout=0, poll_interval=5)",
     "win_mssql_replication.info": "(instance_name='MSSQLSERVER', database='distribution')",
     "win_mssql_replication.manage": "(instance_name='MSSQLSERVER', database='distribution', working_directory=None, admin_link_profile=None, ensure='present', allow_drop=False, confirm=False, test=False)",
     "win_mssql_replication.report": "(instance_name='MSSQLSERVER')",

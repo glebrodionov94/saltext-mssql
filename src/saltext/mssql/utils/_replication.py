@@ -1,9 +1,11 @@
 """Read local distribution metadata and plan ordered, dependency-checked changes."""
 
+import datetime
 import ntpath
 import os
 import re
 
+from saltext.mssql.utils._odbc import ODBCError
 from saltext.mssql.utils._sql import execute_query, quote_identifier
 
 
@@ -151,11 +153,14 @@ def _agent_sql(db, kind):
     history = "MSmerge_sessions" if merge else f"MS{kind}_history"
     observed = "COALESCE(end_time, start_time)" if merge else "[time]"
     order = "start_time DESC, session_id" if merge else "[time] DESC, [timestamp]"
-    latency = "current_delivery_latency" if kind == "distribution" else "NULL"
+    latency = {
+        "distribution": "current_delivery_latency",
+        "logreader": "delivery_latency",
+    }.get(kind, "NULL")
     return f"""
         SELECT TOP (101) a.id, a.name, a.publisher_id, a.publisher_db, a.publication,
                h.runstatus, h.event_time, h.lag_ms,
-               DATEDIFF(second, h.event_time, GETDATE()) AS age_seconds
+               GETDATE() AS sampled_at
         FROM {db}.dbo.MS{kind}_agents AS a
         OUTER APPLY (
             SELECT TOP (1) runstatus, {observed} AS event_time, {latency} AS lag_ms
@@ -179,18 +184,18 @@ def report(conn):
         try:
             rows = _rows(conn, sql)
         except Exception as exc:
-            codes = re.findall(r"\((\d+)\)", str(exc))
-            if section == "components" and "21028" in codes:
+            category = exc.classification if isinstance(exc, ODBCError) else None
+            if section == "components" and category == "replication_not_installed":
                 return [{"installed": 0}]
-            denied = isinstance(exc, PermissionError) or set(codes).intersection(
-                {"229", "230", "262", "297", "300", "916", "15247"}
-            )
+            denied = isinstance(exc, PermissionError) or category == "permission_denied"
             issue("permission_denied" if denied else "unavailable")
             return []
         if len(rows) > 100:
             issue("truncated")
-        if not rows and section in ("components", "distributor"):
-            issue("unavailable")
+        if section in ("components", "distributor"):
+            if len(rows) != 1 or rows[0].get("installed") not in (0, 1):
+                issue("unavailable")
+                return []
         return rows[:100]
 
     status = read("distributor", "EXEC sys.sp_get_distributor")
@@ -199,9 +204,10 @@ def report(conn):
     components = read("components", "SET NOCOUNT ON; DECLARE @i int; "
                       "EXEC @i=sys.sp_MS_replication_installed; SELECT @i AS installed")
     databases = read("databases", """
-        SELECT TOP (101) name, is_distributor, is_published, is_merge_published, is_subscribed
+        SELECT TOP (101) name, is_distributor, is_published, is_merge_published,
+               CAST(NULL AS bit) AS is_subscribed
         FROM sys.databases WHERE is_distributor=1 OR is_published=1 OR is_merge_published=1
-        OR is_subscribed=1 ORDER BY database_id
+        ORDER BY database_id
     """)
     result["databases"] = databases
     if stamp["is_admin"] != 1:
@@ -229,7 +235,13 @@ def report(conn):
             result[section].extend(dict(row, distribution_db=name) for row in read(section, sql, name))
         for kind in ("distribution", "logreader", "snapshot", "merge"):
             for row in read(kind, _agent_sql(db, kind), name):
-                age = row["age_seconds"]
+                # DATEDIFF(second) counts boundaries and can overflow on old history.
+                sampled = row.pop("sampled_at", None)
+                age = row.get("age_seconds")
+                if sampled and row.get("event_time"):
+                    age = (datetime.datetime.fromisoformat(sampled)
+                           - datetime.datetime.fromisoformat(row["event_time"])).total_seconds()
+                row["age_seconds"] = age
                 result["agents"].append(dict(
                     row, kind=kind, distribution_db=name,
                     outcome=outcomes.get(row["runstatus"], "unknown"),

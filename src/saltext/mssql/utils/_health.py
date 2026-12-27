@@ -10,9 +10,10 @@ _CHECK_SQL = {
                    FROM sys.configurations WHERE name=?""",
     "audit": """SELECT TOP (1) a.is_state_enabled, s.status FROM sys.server_audits a
                 LEFT JOIN sys.dm_server_audit_status s ON a.audit_id=s.audit_id WHERE a.name=?""",
-    "replication": """SELECT TOP (1) h.current_delivery_latency, DATEDIFF(second,h.[time],GETDATE())
+    "replication": """SELECT TOP (1) h.current_delivery_latency,
+                             h.[time], h.runstatus, GETDATE() AS sampled_at
                       FROM [{db}].dbo.MSdistribution_agents a OUTER APPLY (
-                        SELECT TOP (1) current_delivery_latency, [time]
+                        SELECT TOP (1) current_delivery_latency, [time], runstatus
                         FROM [{db}].dbo.MSdistribution_history WHERE agent_id=a.id
                         ORDER BY [time] DESC, [timestamp] DESC
                       ) h WHERE a.id=?""",
@@ -102,20 +103,41 @@ def read(cursor, kind, opts):
         return status if status in ("unconfigured", "unsupported") else "unavailable"
     cursor.execute(query, opts["target"])
     row = cursor.fetchone()
+    if kind == "replication" and row is not None:
+        # DATEDIFF counts boundaries, which can hide stale or future history.
+        if len(row) != 4:
+            return "unavailable"
+        latency, observed, status, sampled = row
+        age = None if observed is None or sampled is None else (sampled - observed).total_seconds()
+        return latency, age, status
     return tuple(row) if row is not None else "unconfigured"
 
 
-def _condition(kind, opts, row):
-    if row is None or row[0] is None:
+def _replication_condition(opts, row):
+    if row is None or len(row) != 3:
         return "unavailable"
+    latency, age, status = row
+    if age is None or not 0 <= age <= opts["max_age"]:
+        return "unavailable"
+    # A retry or failure can carry the previous latency or no latency at all.
+    if status == 5:
+        return "retry"
+    if status == 6:
+        return "failed"
+    # Only Succeed, In progress and Idle provide usable latency evidence.
+    if status not in (2, 3, 4) or latency is None or latency < 0:
+        return "unavailable"
+    return "lag" if latency >= opts["threshold"] else "healthy"
+
+
+def _condition(kind, opts, row):
     if isinstance(row, str):
         return row
     if kind == "replication":
-        if row[1] is None or not 0 <= row[1] <= opts["max_age"] or row[0] < 0:
-            return "unavailable"
-        if row[0] >= opts["threshold"]:
-            return "lag"
-    elif kind == "ag":
+        return _replication_condition(opts, row)
+    if row is None or row[0] is None:
+        return "unavailable"
+    if kind == "ag":
         if row[0] == 0:  # RESOLVING is itself a confirmed unhealthy role.
             return "unhealthy"
         if row[1] is None or row[0] not in _ROLES:
@@ -165,7 +187,7 @@ def events(kind, opts, state, row):
     elif state.get("incident") != condition:
         state["incident"] = condition
         data = {}
-        if kind == "replication":
+        if condition == "lag":
             data.update(value=row[0], unit="ms", threshold=opts["threshold"])
         emit("incident", condition=condition, **data)
     return result

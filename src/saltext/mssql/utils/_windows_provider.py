@@ -67,16 +67,21 @@ function Get-KeyAccess([string]$hash, [string]$account) {
         Stop-Request 'eku'
     }
     $usage = @($cert.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.15' })
-    if ($usage.Count -and (([int]$usage[0].KeyUsages -band 160) -ne 160)) {
+    if ($usage.Count -gt 1 -or
+        ($usage.Count -eq 1 -and ([int]$usage[0].KeyUsages -band 160) -ne 160)) {
         Stop-Request 'keyspec'
     }
-    $names = @($cert.DnsNameList | ForEach-Object { $_.Unicode })
-    if (!$names.Count) { $names = @($cert.GetNameInfo('DnsName',$false)) }
+    $san = @($cert.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.17' })
+    if ($san.Count -gt 1) { Stop-Request 'dns' }
+    # PowerShell's linguistic -in comparison can ignore embedded NULs.
+    $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in $cert.DnsNameList) { [void]$names.Add($entry.Unicode) }
+    if (!$names.Count) { [void]$names.Add($cert.GetNameInfo('DnsName',$false)) }
     $local = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
     $fqdn = ($local.HostName + '.' + $local.DomainName).TrimEnd('.')
-    if ($local.HostName -notin $names -and $fqdn -notin $names) { Stop-Request 'dns' }
+    if (!$names.Contains($local.HostName) -and !$names.Contains($fqdn)) { Stop-Request 'dns' }
     foreach ($dns in $p.dns_names) {
-        if ($dns -notin $names) { Stop-Request 'dns' }
+        if (!$names.Contains($dns)) { Stop-Request 'dns' }
     }
     $key = $cert.PrivateKey
     if ($key -isnot [System.Security.Cryptography.RSACryptoServiceProvider] -or

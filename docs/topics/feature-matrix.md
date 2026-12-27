@@ -13,7 +13,7 @@ declaring each row complete. See the [pinned coverage ledger](../coverage/README
 | Fleet | `win_mssql.inventory/status/compliance` runner and returner | [Loader and controlled transport](fleet.md) |
 | Orchestration | Formula, runner gates, reactor | [Render fixtures](examples.md); live fleet pending |
 | SqlAG | `win_mssql_ag.present/absent/joined`, `win_mssql.ag_status` | [Initial implementation](always-on.md) |
-| SqlAGDatabase | `win_mssql_ag_database.present/absent/joined` | [Initial implementation](always-on.md) |
+| SqlAGDatabase | `win_mssql_ag_database.present/absent/joined`, `win_mssql_readiness.ag_database` | [AG membership](always-on.md); [local readiness](ag-readiness.md), two-node acceptance pending |
 | SqlAGListener | `win_mssql_ag_listener.present/absent` | [Initial implementation](always-on.md) |
 | SqlAGReplica | `win_mssql_ag_replica.present/absent` | [Initial implementation](always-on.md) |
 | SqlAlwaysOnService | `win_mssql_always_on.managed`, `win_mssql.always_on` | [Initial implementation](always-on.md) |
@@ -61,11 +61,11 @@ declaring each row complete. See the [pinned coverage ledger](../coverage/README
 | SqlProtocolTcpIp | `win_mssql_protocol_tcpip.managed` | Initial implementation |
 | SqlRS | `win_mssql_reporting.managed/catalog_present` | [Initial implementation](distribution-reporting.md) (native web settings and fresh local catalog) |
 | SqlRSSetup | `win_mssql_reporting.installed` | [Initial implementation](distribution-reporting.md) (standalone Developer and Evaluation installation) |
-| SqlReplication | `win_mssql_replication.present/absent` | [Initial implementation](distribution-reporting.md) (dedicated local distribution and local report; configured topology pending) |
+| SqlReplication | `win_mssql_replication.present/absent`, `win_mssql_replication.report` | [Initial implementation](distribution-reporting.md) (dedicated local distribution and local report; configured topology pending) |
 | SqlRole | `win_mssql_role.present/absent/member_present/member_absent` | [Explicit drift and membership](principals.md); SQL 2019 lab |
 | SqlScript | `win_mssql.execute` | [Restricted reads, confirmed writes and statement timeouts](query.md) |
 | SqlScriptQuery | `win_mssql.query` | [Restricted reads, confirmed writes and statement timeouts](query.md) |
-| SqlSecureConnection | `win_mssql_secure_connection.managed/absent` | [Initial implementation](windows-host.md) |
+| SqlSecureConnection | `win_mssql_secure_connection.managed/absent` | [Host settings](windows-host.md); [certificate guards](host-tls.md), binding and restart pending |
 | SqlServiceAccount | `win_mssql_service_account.managed` | [Initial implementation](windows-host.md) |
 | ODBC profiles | `win_mssql` | [Local TLS and Pillar contract](security.md); synthetic SDB backend |
 | Identity and rights | win_mssql.prerequisites | [Read-only scoped permission checks](security.md) |
