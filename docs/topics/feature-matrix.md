@@ -47,7 +47,7 @@ declaring each row complete.
 | Windows service status/control | `win_mssql_windows.service_status/service_control`, `win_mssql_service.running/stopped` | Initial implementation |
 | SqlTraceFlag | `win_mssql_trace_flag.managed` | [Initial implementation](instance-settings.md) |
 | SqlWindowsFirewall | `win_mssql_firewall.present/absent` | [Initial implementation](windows-host.md) |
-| Backup / Restore helpers | `win_mssql_backup.backup_database/restore_database/verify_backup/credential_*` | Initial implementation |
+| Backup / Restore helpers | `win_mssql_backup.backup_database/restore_database/verify_backup/credential_*` | Initial implementation; [restore consent](#restore-consent) unit-tested |
 | Native S3 connector | `win_mssql_backup.capabilities/create_s3_credential/backup_database/restore_database` | Initial capability-gated implementation |
 
 ## Completion rule
@@ -68,3 +68,28 @@ not count as implementation.
 | `win_mssql_agent` | SQL Agent job failure transitions |
 
 Other beacon families remain part of the 1.0.0 scope.
+
+## Restore consent
+
+Migration: every `win_mssql_backup.restore_database` call now requires
+`confirm: true`. This runs immediately; do not use it as a preview. Use an
+unused target and a backup with non-conflicting file paths. Example Salt
+`module.run` arguments for a one-time restore, not a recurring highstate:
+
+```yaml
+restore_lab_once:
+  module.run:
+    - win_mssql_backup.restore_database:
+      - name: LabCopy
+      - source: 'C:/Backups/LabCopy.bak'
+      - confirm: true
+      - replace: false
+      - no_recovery: false
+      - checksum: true
+```
+
+Use unquoted booleans. Omitting `replace` also leaves overwrite off.
+Only a full restore with both `confirm: true` and `replace: true` emits
+`WITH REPLACE`, which can overwrite existing data. Differential and log
+restores reject replacement. These guards are unit-tested with captured SQL,
+not proof of a successful recovery.

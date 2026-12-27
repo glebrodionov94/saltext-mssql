@@ -117,9 +117,14 @@ def backup_database(name, destination, backup_type="full", instance_name="MSSQLS
 
 def restore_database(name, source, instance_name="MSSQLSERVER", restore_type="full",
                      replace=False, no_recovery=False, checksum=True, stop_at=None,
-                     stats=10, timeout=0):
-    """Restore a full, differential, or transaction-log backup from disk or native S3."""
+                     stats=10, timeout=0, *, confirm=False):
+    """Restore only with explicit consent. Only full restores allow replacement."""
     try:
+        if confirm is not True:
+            raise ValueError("Restoring a database requires confirm=True")
+        for flag, value in (("replace", replace), ("no_recovery", no_recovery), ("checksum", checksum)):
+            if not isinstance(value, bool):
+                raise ValueError(f"{flag} must be a boolean")
         device_type, path = _device(source, instance_name)
         restore_type = str(restore_type).lower()
         if restore_type not in {"full", "differential", "log"}:
