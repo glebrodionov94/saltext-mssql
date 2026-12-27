@@ -1,0 +1,1 @@
+Check staged SSRS and PBIRS upgrade or repair media offline with `win_mssql_rs_package.preflight`, matching an approved SHA-256, cached Windows signature trust and exact inventory and product version pins without running setup.

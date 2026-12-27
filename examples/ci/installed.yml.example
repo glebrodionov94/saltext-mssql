@@ -1,4 +1,4 @@
-name: Installed Salt loaders
+name: Installed Salt loaders and documentation
 
 on:
   pull_request:
@@ -12,39 +12,76 @@ concurrency:
   group: installed-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  PYTHONUTF8: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
 jobs:
   installed:
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
-      - name: Upgrade pip
-        run: python -m pip install --upgrade pip
+      - name: Install build and metadata tools
+        run: python -m pip install --upgrade pip build wheel setuptools setuptools-scm packaging PyYAML
 
-      - name: Build and verify one wheel without a master or SQL Server
+      - name: Build once and verify both private installs without SQL Server
         shell: pwsh
         run: |
-          $dist = Join-Path $env:RUNNER_TEMP 'wheelhouse'
-          python -m pip wheel --no-deps --wheel-dir $dist .
+          $dist = Join-Path $env:RUNNER_TEMP 'dist'
+          python -m build --no-isolation --sdist --wheel --outdir $dist
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $wheel = @(Get-ChildItem -LiteralPath $dist -Filter '*.whl' -File)
           if ($wheel.Count -ne 1) { throw 'Expected one wheel' }
 
-          # Resolve the same [tests] extra as CI, then remove the seed install.
-          # Only check_loaders.py's private installation may expose the extension.
+          # Resolve runtime and test dependencies, then remove the seed install.
           python -m pip install "$($wheel[0].FullName)[tests]"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pip check
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -m pip uninstall -y saltext.mssql
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/check_packages.py $dist --strict-platform --work-dir $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tools/check_loaders.py $wheel[0].FullName --work-dir $env:RUNNER_TEMP
           exit $LASTEXITCODE
+
+  docs:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install documentation and offline test dependencies
+        run: python -m pip install ".[docs,tests]" packaging PyYAML
+      - name: Verify the Towncrier draft
+        run: python tools/check_changelog.py
+      - name: Check packaging policy and reference navigation
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+        run: python -m pytest -q tests/package_checks
+      - name: Bind documented commands without executing them
+        run: python tools/check_examples.py
+      - name: Build strict HTML
+        run: python -m sphinx -W --keep-going -b html docs build/html

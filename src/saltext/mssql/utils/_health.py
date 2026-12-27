@@ -53,6 +53,7 @@ def validate(kind, opts):
 
 # Check capability and metadata visibility before interpreting absence as unconfigured.
 _PROBE = """SELECT CASE
+    WHEN SERVERPROPERTY('ProductMajorVersion') IS NULL THEN 'unavailable'
     WHEN CONVERT(int, SERVERPROPERTY('ProductMajorVersion')) < 11 THEN 'unsupported'
     {capability}
     WHEN COALESCE(HAS_PERMS_BY_NAME(NULL,NULL,'VIEW ANY DEFINITION'),0)=0 THEN 'unavailable'
@@ -69,7 +70,9 @@ _MODERN = """WHEN CONVERT(int,SERVERPROPERTY('ProductMajorVersion')) >= 16
     AND COALESCE(HAS_PERMS_BY_NAME(NULL,NULL,'{permission}'),0)=0 THEN 'unavailable'"""
 _LEGACY_DMV = """WHEN CONVERT(int,SERVERPROPERTY('ProductMajorVersion')) < 16
     AND COALESCE(HAS_PERMS_BY_NAME(NULL,NULL,'VIEW SERVER STATE'),0)=0 THEN 'unavailable'"""
-_EDITION = """WHEN CONVERT(int,SERVERPROPERTY('EngineEdition')) NOT IN (2,3)
+_EDITION = """WHEN SERVERPROPERTY('EngineEdition') IS NULL
+    OR SERVERPROPERTY('Edition') IS NULL THEN 'unavailable'
+    WHEN CONVERT(int,SERVERPROPERTY('EngineEdition')) NOT IN (2,3)
     OR CONVERT(nvarchar(128),SERVERPROPERTY('Edition')) LIKE '%Web%' THEN 'unsupported'"""
 
 
@@ -81,7 +84,9 @@ def read(cursor, kind, opts):
         capability = _EDITION + """
           WHEN CONVERT(int,SERVERPROPERTY('ProductMajorVersion')) < 13
           AND SERVERPROPERTY('EngineEdition')=2 THEN 'unsupported'
-          WHEN SERVERPROPERTY('IsHadrEnabled')=0 THEN 'unconfigured'"""
+          WHEN SERVERPROPERTY('IsHadrEnabled') IS NULL THEN 'unavailable'
+          WHEN CONVERT(int,SERVERPROPERTY('IsHadrEnabled'))=0 THEN 'unconfigured'
+          WHEN CONVERT(int,SERVERPROPERTY('IsHadrEnabled'))<>1 THEN 'unavailable'"""
     if kind in _STATE_RIGHTS:
         visibility = _MODERN.format(permission=_STATE_RIGHTS[kind])
         if kind in ("ag", "audit"):
@@ -98,7 +103,10 @@ def read(cursor, kind, opts):
         args = (opts["distribution_database"],) * 2
         query = query.format(db=args[0])  # Strict simple identifier checked before submission.
     cursor.execute(_PROBE.format(capability=capability, visibility=visibility), *args)
-    status = cursor.fetchone()[0]
+    probe = cursor.fetchone()
+    if probe is None or len(probe) != 1:
+        return "unavailable"
+    status = probe[0]
     if status != "ready":
         return status if status in ("unconfigured", "unsupported") else "unavailable"
     cursor.execute(query, opts["target"])
@@ -130,32 +138,42 @@ def _replication_condition(opts, row):
     return "lag" if latency >= opts["threshold"] else "healthy"
 
 
+def _ag_role(row):
+    if isinstance(row, tuple) and len(row) == 2 and type(row[0]) is int:
+        return _ROLES.get(row[0])
+    return None
+
+
 def _condition(kind, opts, row):
     if isinstance(row, str):
-        return row
+        return row if row in ("unconfigured", "unsupported") else "unavailable"
     if kind == "replication":
         return _replication_condition(opts, row)
-    if row is None or row[0] is None:
+    if not isinstance(row, tuple):
         return "unavailable"
     if kind == "ag":
-        if row[0] == 0:  # RESOLVING is itself a confirmed unhealthy role.
+        role = _ag_role(row)
+        if role == "resolving":  # Confirmed even without synchronization data.
             return "unhealthy"
-        if row[1] is None or row[0] not in _ROLES:
+        if role is None or type(row[1]) is not int or row[1] not in (0, 1, 2):
             return "unavailable"
-        if row[1] != 2:
-            return "unhealthy"
-    elif kind == "audit":
+        return "healthy" if row[1] == 2 else "unhealthy"
+    if kind == "audit":
+        # is_state_enabled is SQL bit; runtime status is an integer enum.
+        if len(row) != 2 or type(row[0]) not in (bool, int) or row[0] not in (0, 1):
+            return "unavailable"
         if not row[0]:
             return "disabled"
-        if row[1] is None:  # LEFT JOIN did not supply the runtime status.
+        if type(row[1]) is not int or row[1] not in (0, 1, 2, 3, 4):
             return "unavailable"
-        if row[1] != 1:
-            return "failed"
-    elif kind == "endpoint" and row[0] != 0:
-        return "not_started"
-    elif kind == "security" and row[0] != opts["expected"]:
-        return "drift"
-    return "healthy"
+        return "healthy" if row[1] == 1 else "failed"
+    if len(row) != 1 or row[0] is None:
+        return "unavailable"
+    if kind == "endpoint":
+        if type(row[0]) is not int or row[0] not in (0, 1, 2):
+            return "unavailable"
+        return "healthy" if row[0] == 0 else "not_started"
+    return "healthy" if row[0] == opts["expected"] else "drift"
 
 
 def events(kind, opts, state, row):
@@ -168,8 +186,8 @@ def events(kind, opts, state, row):
                        "instance_name": instance, "resource": opts["tag"], "metric": kind,
                        **data})
 
-    if kind == "ag" and isinstance(row, tuple) and row[0] in _ROLES:
-        role = _ROLES[row[0]]
+    role = _ag_role(row) if kind == "ag" else None
+    if role is not None:
         previous = state.get("role")
         if previous and previous != role:
             emit("role_changed", previous_role=previous, role=role)
