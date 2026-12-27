@@ -20,17 +20,19 @@ _CAPABILITIES = """
 _READ = {
     "operator": """
         SELECT name, email_address, CAST(enabled AS bit) AS enabled
-        FROM dbo.sysoperators WHERE name = ?
+        FROM dbo.sysoperators WITH (HOLDLOCK) WHERE name = ?
     """,
     "alert": """
         SELECT name, ISNULL(message_id, 0) AS message_id, ISNULL(severity, 0) AS severity,
                CAST(enabled AS bit) AS enabled
-        FROM dbo.sysalerts WHERE name = ?
+        FROM dbo.sysalerts WITH (HOLDLOCK) WHERE name = ?
     """,
     "notification": """
         SELECT a.name AS alert_name, o.name AS operator_name, n.notification_method
-        FROM dbo.sysalerts AS a CROSS JOIN dbo.sysoperators AS o
-        LEFT JOIN dbo.sysnotifications AS n ON n.alert_id = a.id AND n.operator_id = o.id
+        FROM dbo.sysalerts AS a WITH (HOLDLOCK)
+        CROSS JOIN dbo.sysoperators AS o WITH (HOLDLOCK)
+        LEFT JOIN dbo.sysnotifications AS n WITH (HOLDLOCK)
+          ON n.alert_id = a.id AND n.operator_id = o.id
         WHERE a.name = ? AND o.name = ?
     """,
 }
@@ -156,6 +158,9 @@ def _run(kind, keys, instance_name, ensure="info", *, confirm=False, test=False,
             raise ValueError("Changing SQL Server Agent requires confirm=True")
         with closing(connect(instance_name, __pillar__, 10, "msdb")) as conn:
             caps = _capabilities(conn)
+            if not test and ensure != "info":
+                # Preserve the resolved names and notification bits through verification.
+                conn.autocommit = False
             current = _read(conn, kind, keys)
             exists = _exists(kind, current)
             if ensure == "info":
@@ -176,9 +181,14 @@ def _run(kind, keys, instance_name, ensure="info", *, confirm=False, test=False,
                 if kind == "notification" and current is None:
                     comment += " once both the alert and operator exist"
                 return {"result": None, "changes": changes, "comment": comment}
-            _execute(conn, proc, {**keys, **(desired or {})})
-            if _diff(kind, _read(conn, kind, keys), desired):
-                raise RuntimeError(f"SQL Agent {kind} verification failed after {action}")
+            try:
+                _execute(conn, proc, {**keys, **(desired or {})})
+                if _diff(kind, _read(conn, kind, keys), desired):
+                    raise RuntimeError(f"SQL Agent {kind} verification failed after {action}")
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
             return {"result": True, "changes": changes, "comment": f"Applied {kind} {action}"}
     except Exception as exc:  # Salt execution modules return structured failures.
         return {"result": False, "changes": {}, "error": str(exc)}
@@ -314,8 +324,17 @@ def _apply_plan(conn, plan, planner, ensure, options):
     try:
         for proc, params in plan.calls:
             _execute(conn, proc, params)
+        if planner is _plans.job and plan.current is None and ensure == "present":
+            # The create-only default becomes unmanaged on a later invocation,
+            # but must still be verified before committing this transaction.
+            options = {**options, "enabled": plan.changes["enabled"]["new"]}
         after = planner(conn, ensure, **options)
-        if after.changes or after.pending:
+        # A missing link alone cannot prove detach retained both endpoints.
+        if (
+            after.changes
+            or after.pending
+            or plan.attachment_schedule_id != after.attachment_schedule_id
+        ):
             raise RuntimeError("SQL Agent post-write verification failed")
         if transactional:
             conn.commit()

@@ -39,7 +39,7 @@ def _command(database, destination, backup_type, copy_only, recovery, instance):
                              destination, re.ASCII) or url.port == 0):
             raise ValueError("Require a credential-free SQL-native S3 prefix")
         caps = __salt__["win_mssql_backup.capabilities"](instance)
-        if not caps.get("result") or caps.get("s3_backup_supported") is not True:
+        if caps.get("result") is not True or caps.get("s3_backup_supported") is not True:
             raise ValueError("Native S3 unsupported")
         device = "URL"
         parts = url.path[1:].split("/")
@@ -64,6 +64,39 @@ def _command(database, destination, backup_type, copy_only, recovery, instance):
 
 
 _STEP = "saltext.mssql: native backup v1"
+_STEP_FIELDS = dict(database_name="master", on_success_action=1, on_fail_action=2, retry_attempts=0)
+
+
+def _database_command(conn, database, destination, backup_type, copy_only, instance):
+    _plans._text(database, "database")
+    db = _plans._one(conn, """
+        SELECT recovery_model_desc AS recovery FROM sys.databases
+        WHERE name = ? AND state = 0 AND database_id > 4 AND source_database_id IS NULL
+    """, database)
+    if not db:
+        raise ValueError("Expected an online user database")
+    return _command(database, destination, backup_type, copy_only, db["recovery"], instance)
+
+
+def _check_command(conn, step, instance):
+    """Only schedule a step that round-trips through the v1 backup generator."""
+    if any(step[key] != value for key, value in _STEP_FIELDS.items()):
+        raise ValueError("Modified backup step")
+    command = step["command"]
+    # Extract candidates only. The exact comparison below also checks quoting,
+    # the whole declaration, device, suffix, options and absence of extra SQL.
+    declaration, _, backup = command.partition("\n")
+    prefix = declaration.partition("'")[2].partition("-'")[0]
+    operation, _, target = backup.partition(" [")
+    database, _, options = target.rpartition("] TO ")
+    kind = "log" if operation == "BACKUP LOG" else "full"
+    if options.endswith(", DIFFERENTIAL;"):
+        kind = "differential"
+    expected = _database_command(
+        conn, database.replace("]]", "]"), prefix, kind, options.endswith(", COPY_ONLY;"), instance
+    )
+    if command != expected:
+        raise ValueError("Modified backup command")
 
 
 def _owned(conn, name):
@@ -73,19 +106,41 @@ def _owned(conn, name):
     job = "Salt backup: " + name
     marker = "saltext.mssql.backup/v1:" + name
     current = _plans._job(conn, job)
+    step = None
     if current:
-        if current["description"] != marker or current["start_step_id"] != 1:
+        if (current["name"] != job or current["description"] != marker
+                or current["start_step_id"] != 1):
             raise ValueError("Foreign or modified job")
+        # sp_add_job defaults to the current login. A description alone is not
+        # authority to change a job running under a different security context.
+        caller = _plans._one(conn, """
+            SELECT SUSER_SID() AS owner_sid, j.delete_level,
+                   CASE WHEN EXISTS (SELECT 1 FROM dbo.sysalerts a WITH (HOLDLOCK)
+                                     WHERE a.job_id = j.job_id)
+                        THEN 1 ELSE 0 END AS alert_trigger
+            FROM dbo.sysjobs j WITH (HOLDLOCK)
+            WHERE j.name = ? AND j.owner_sid = SUSER_SID()
+        """, job)
+        if not caller or not caller["owner_sid"] or caller["owner_sid"] != current["owner_sid"]:
+            raise ValueError("Foreign job owner")
+        if caller.get("delete_level", 0) != 0 or caller.get("alert_trigger", 0) != 0:
+            raise ValueError("Self-deleting or alert-linked backup job")
         # _one rejects extra steps. Never adopt another step or execution identity.
         step = _plans._one(conn, """
-            SELECT s.step_name, s.subsystem, s.database_user_name, s.output_file_name
+            SELECT s.step_id, s.step_name, s.subsystem, s.database_user_name,
+                   s.output_file_name, s.flags, s.proxy_id, s.command, s.database_name,
+                   s.on_success_action, s.on_fail_action, s.retry_attempts
             FROM dbo.sysjobsteps s WITH (HOLDLOCK)
             JOIN dbo.sysjobs j ON j.job_id = s.job_id WHERE j.name = ?
         """, job)
-        if step and (step["step_name"] != _STEP or step["subsystem"] != "TSQL"
-                     or step.get("database_user_name") or step.get("output_file_name")):
+        if (
+            not step or step["step_id"] != 1 or step["step_name"] != _STEP
+            or step["subsystem"] != "TSQL" or step.get("database_user_name")
+            or step.get("output_file_name") or step.get("flags", 0) != 0
+            or step.get("proxy_id") not in (None, 0)
+        ):
             raise ValueError("Foreign step")
-    return job, marker, current
+    return job, marker, current, step
 
 
 def _merge(plan, key, part):
@@ -101,8 +156,22 @@ def _link(conn, job):
     """, job)
 
 
+def _check_link(link, schedule, current, *, detaching=False):
+    if not link:
+        return
+    if (
+        not schedule or link["schedule_id"] != schedule["schedule_id"]
+        or schedule.get("name", schedule.get("schedule_name")) != current["name"] + " calendar"
+        or schedule["owner_sid"] != current["owner_sid"]
+    ):
+        raise ValueError("Foreign trigger")
+    _plans._number(schedule["job_count"], "job_count", 1)
+    if schedule["job_count"] != 1 and not detaching:
+        raise ValueError("Shared backup calendar")
+
+
 def _policy(conn, ensure, name, database, destination, backup_type, copy_only, enabled, instance_name):
-    job, marker, current = _owned(conn, name)
+    job, marker, current, _ = _owned(conn, name)
     plan = _plans.Plan(None)
     if ensure == "absent":
         if current and _link(conn, job):
@@ -112,32 +181,32 @@ def _policy(conn, ensure, name, database, destination, backup_type, copy_only, e
     link = _link(conn, job) if current else None
     if link:
         schedule = _plans._schedule(conn, job + " calendar")
-        if (not schedule or link["schedule_id"] != schedule["schedule_id"]
-                or schedule["owner_sid"] != current["owner_sid"]):
-            raise ValueError("Foreign trigger")
-    _plans._text(database, "database")
-    db = _plans._one(conn, """
-        SELECT recovery_model_desc AS recovery FROM sys.databases
-        WHERE name = ? AND state = 0 AND database_id > 4 AND source_database_id IS NULL
-    """, database)
-    if not db or not isinstance(enabled, bool):
-        raise ValueError("Expected an online user database and boolean enabled")
-    command = _command(database, destination, backup_type, copy_only, db["recovery"], instance_name)
+        _check_link(link, schedule, current)
+    if not isinstance(enabled, bool):
+        raise ValueError("Expected boolean enabled")
+    command = _database_command(conn, database, destination, backup_type, copy_only, instance_name)
     _merge(plan, "job", _plans.job(conn, ensure, job, enabled=enabled, description=marker))
     _merge(plan, "step", _plans.step(conn, ensure, job, _STEP, command=command,
-                                    database_name="master", on_success_action=1,
-                                    on_fail_action=2, retry_attempts=0))
+                                    **_STEP_FIELDS))
     return plan
 
 
-def _calendar(conn, ensure, name, fields):
-    job, _, current = _owned(conn, name)
+def _calendar(conn, ensure, name, fields, instance_name, before_detach=None):
+    if ensure == "present" and not isinstance(fields["enabled"], bool):
+        raise ValueError("Expected boolean enabled")
+    job, _, current, step = _owned(conn, name)
+    if current and ensure == "present":
+        _check_command(conn, step, instance_name)
     target = job + " calendar"
     row = _plans._schedule(conn, target)
+    if before_detach is not None:
+        remaining = before_detach["job_count"] - 1
+        expected = dict(before_detach, job_count=remaining) if remaining else None
+        if not current or row != expected:
+            raise RuntimeError("Calendar removal verification failed")
     link = _link(conn, job) if current else None
-    plan = _plans.Plan(None)
-    if link and (not row or link["schedule_id"] != row["schedule_id"]):
-        raise ValueError("Unexpected job attachment")
+    plan = _plans.Plan(row)
+    _check_link(link, row, current, detaching=ensure == "absent")
     if ensure == "absent":
         if link:
             _merge(plan, "attachment", _plans.attachment(conn, ensure, target, job))
@@ -145,7 +214,7 @@ def _calendar(conn, ensure, name, fields):
                 plan.changes["schedule"] = {"exists": {"old": True, "new": False}}
                 plan.call("dbo.sp_delete_schedule", schedule_id=row["schedule_id"], force_delete=0)
         return plan
-    if row and (not link or row["owner_sid"] != current["owner_sid"]):
+    if row and not link:
         raise ValueError("Foreign schedule")
     _merge(plan, "schedule", _plans.schedule(conn, ensure, target, **fields))
     _merge(plan, "attachment", _plans.attachment(conn, ensure, target, job))
@@ -186,6 +255,9 @@ def _run(planner, instance, ensure, confirm, test, **options):
                         "comment": plan.pending or "Would change backup configuration"}
             if plan.pending:
                 return {"result": False, "error": plan.pending}
+            # Verify private deletion or shared preservation, not just detachment.
+            if planner is _calendar and ensure == "absent":
+                options["before_detach"] = plan.current
             _agent._apply_plan(conn, plan, planner, ensure, options)
             return {"result": True, "changes": plan.changes, "comment": "Backup configuration verified"}
     except Exception:
@@ -226,4 +298,5 @@ def manage_schedule(name, frequency=None, start_time=None, enabled=True, every=N
     fields = dict(frequency=frequency, start_time=start_time, enabled=enabled, every=every,
                   weekdays=weekdays, start_date=start_date, day=day, occurrence=occurrence,
                   subday=subday, subday_interval=subday_interval, end_time=end_time)
-    return _run(_calendar, instance_name, ensure, confirm, test, name=name, fields=fields)
+    return _run(_calendar, instance_name, ensure, confirm, test, name=name, fields=fields,
+                instance_name=instance_name)

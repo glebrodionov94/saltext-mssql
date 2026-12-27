@@ -15,6 +15,7 @@ class Plan:
     changes: dict = field(default_factory=dict)
     calls: list = field(default_factory=list, repr=False)
     pending: str = ""
+    attachment_schedule_id: int | None = None
 
     def call(self, proc, **arguments):
         self.calls.append((proc, arguments))
@@ -262,7 +263,13 @@ def _schedule(conn, name):
     row = _one(
         conn,
         """
-        SELECT s.schedule_id, s.name, s.owner_sid, s.originating_server_id,
+        SELECT s.schedule_id, s.name, s.originating_server_id,
+               CASE WHEN EXISTS (
+                   SELECT 1 FROM dbo.sysjobschedules x WITH (HOLDLOCK)
+                   LEFT JOIN dbo.sysjobs j WITH (HOLDLOCK) ON j.job_id = x.job_id
+                   WHERE x.schedule_id = s.schedule_id
+                     AND (j.owner_sid IS NULL OR j.owner_sid <> s.owner_sid)
+               ) THEN NULL ELSE s.owner_sid END AS owner_sid,
                CAST(s.enabled AS bit) AS enabled, s.freq_type, s.freq_interval,
                s.freq_subday_type, s.freq_subday_interval, s.freq_relative_interval,
                s.freq_recurrence_factor, s.active_start_time, s.active_end_time,
@@ -305,7 +312,10 @@ def schedule(
         raise ValueError("Only present accepts schedule properties")
     row = _schedule(conn, name)
     if row:
-        row.pop("owner_sid")
+        # A NULL effective owner also covers a conflicting or invisible linked job.
+        owner = row.pop("owner_sid")
+        if ensure != "info" and not owner:
+            raise ValueError("The SQL Agent schedule and all linked jobs must have the same owner")
         unit = row["freq_subday_type"]
         if ensure != "info" and (
             row["freq_type"] not in (1, 4, 8, 16, 32) or unit not in (1, 2, 4, 8)
@@ -353,7 +363,12 @@ def attachment(conn, ensure, name, job_name):
             job_name,
             target["schedule_id"],
         )
+    if parent and target and (ensure == "present" or (ensure == "absent" and current)):
+        if not parent["owner_sid"] or parent["owner_sid"] != target["owner_sid"]:
+            raise ValueError("The SQL Agent job and schedule must have the same owner")
     plan = _plan(current, ensure, {})
+    if parent and target:
+        plan.attachment_schedule_id = target["schedule_id"]
     if not plan.changes:
         return plan
     if ensure == "absent":
@@ -366,8 +381,6 @@ def attachment(conn, ensure, name, job_name):
     else:
         if not parent or not target:
             plan.pending = "Both the job and schedule must exist first"
-        elif parent["owner_sid"] != target["owner_sid"]:
-            raise ValueError("The SQL Agent job and schedule must have the same owner")
         plan.call("dbo.sp_attach_schedule", job_name=job_name, schedule_name=name)
     return plan
 

@@ -93,10 +93,30 @@ def test_catalog_refusal_is_not_empty_inventory(connect, inventory, args, scope)
     _statement(connect, scope)
 
 
+def _role_preflight(monkeypatch, exists):
+    def query(sql, params, instance_name, database):
+        assert (instance_name, database) == ("REPORTS", "master")
+        if "AS visible" in sql:
+            return {"rows": [{"visible": 1}]}
+        if "role_members" in sql:
+            assert params == (302,)
+            return {"rows": []}
+        assert "sys.server_principals" in sql
+        owner = params == ("ops]lead",)
+        if not owner and not exists:
+            return {"rows": []}
+        return {"rows": [{"principal_id": 301 if owner else 302, "type": "S" if owner else "R",
+                          "name": params[0], "is_fixed_role": False, "sid": "aabb",
+                          "create_date": "2025-01-01T00:00:00"}]}
+
+    monkeypatch.setattr(security, "_query", query)
+
+
 @pytest.mark.parametrize(
     "owner,suffix", [(None, ""), ("ops]lead", " AUTHORIZATION [ops]]lead]")]
 )
-def test_create_server_role_confirmed(connect, owner, suffix):
+def test_create_server_role_confirmed(connect, owner, suffix, monkeypatch):
+    _role_preflight(monkeypatch, exists=False)
     result = security.create_server_role(
         "team]1", owner=owner, instance_name="REPORTS", confirm=True
     )
@@ -105,7 +125,8 @@ def test_create_server_role_confirmed(connect, owner, suffix):
     assert _statement(connect, "master", 15) == "CREATE SERVER ROLE [team]]1]" + suffix
 
 
-def test_drop_server_role_confirmed(connect):
+def test_drop_server_role_confirmed(connect, monkeypatch):
+    _role_preflight(monkeypatch, exists=True)
     result = security.drop_server_role("team]1", instance_name="REPORTS", confirm=True)
 
     assert result == {"result": True, "role": "team]1", "rowcount": -1}
@@ -133,7 +154,8 @@ def test_server_role_requires_literal_consent(connect, operation, options):
         (security.drop_server_role, "DROP SERVER ROLE [team]", "role still has members"),
     ],
 )
-def test_server_role_refusal_does_not_retry_or_cleanup(connect, operation, statement, reason):
+def test_server_role_refusal_does_not_retry_or_cleanup(connect, operation, statement, reason, monkeypatch):
+    _role_preflight(monkeypatch, exists=operation is security.drop_server_role)
     connect.return_value.cursor.return_value.execute.side_effect = RuntimeError(reason)
 
     result = operation("team", instance_name="REPORTS", confirm=True)

@@ -22,6 +22,13 @@ class Server:
             "minimum": 0, "maximum": 100, "is_dynamic": True, "is_advanced": name == TARGET,
         }}
 
+    def query(self, conn, sql, params):
+        return {"rows": [self.info(name, None)["option"] for name in self.values
+                         if name == params[0] or self.values[name] != self.active[name]]}
+
+    def nextset(self):
+        return False
+
     def cursor(self):
         return self
 
@@ -66,6 +73,7 @@ def test_numeric_projection(server, monkeypatch, args):
 @pytest.fixture
 def db(server, monkeypatch):
     monkeypatch.setattr(cfg, "option_info", server.info)
+    monkeypatch.setattr(cfg, "execute_query", server.query)
     return server
 
 
@@ -78,6 +86,11 @@ def test_restore_after_failure(db, step):
     db.fail = {step}
     result = apply()
     assert not result["result"] and f"failure {step}" in result["error"]
+    if step == 4:
+        # Restoring via RECONFIGURE would also retry the failed target activation.
+        assert db.active[TARGET] == 5 and len(db.calls) == 4
+        assert result["manual_intervention_required"] and TARGET in result["cleanup_error"]
+        return
     assert db.values[FLAG] == db.active[FLAG] == 0
     assert not result["manual_intervention_required"]
 
@@ -126,4 +139,3 @@ def test_success_and_repeat(db):
 def test_target_not_applied(db):
     db.ignore = {3}
     assert not apply()["result"] and db.active[FLAG] == 0
-

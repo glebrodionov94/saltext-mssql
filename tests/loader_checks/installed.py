@@ -241,6 +241,9 @@ class OfflineODBC:
     def close(self):
         pass
 
+    def nextset(self):
+        return False
+
     def execute(self, statement, params=()):
         if "FROM sys.configurations" in statement:
             assert params == ("fixture-option",)
@@ -268,7 +271,8 @@ class OfflineODBC:
     ]
 
     def __iter__(self):
-        yield ("fixture-option", self.value, self.value, 0, 100, True, False)
+        configured = self.writes[-1] if self.writes else self.value
+        yield ("fixture-option", configured, self.value, 0, 100, True, False)
 
 
 def test_configuration_lifecycle(loaders, monkeypatch):

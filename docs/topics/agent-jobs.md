@@ -74,9 +74,16 @@ with failure) or 3 (continue to the next step). The default SQL Agent success
 action ends the job, so specify 3 on intermediate steps that must continue.
 Unless supplied, the start date and end time are retained. The end date is not managed. Updating a
 schedule attached to multiple jobs requires `allow_shared_update: true`.
+This flag permits a shared change, not an ownership mismatch. The schedule and
+all linked jobs must have the same owner. Both preview and apply reject an
+unknown or conflicting owner, including on an existing attachment. Check the
+owner SIDs in `msdb.dbo.sysjobs` and `msdb.dbo.sysschedules` before retrying.
+Salt does not transfer ownership. Inspection remains available during drift.
 
 For removal use `win_mssql_agent_schedule.detached` followed by
-`win_mssql_agent_schedule.absent`. Detaching keeps the schedule. Deletion fails
+`win_mssql_agent_schedule.absent`. Detaching an existing link requires matching
+owners and verifies that the original schedule ID still exists. An already
+missing link needs no write, even if a parent has been removed. Deletion fails
 while any job is attached. Use `win_mssql_agent_job.step_absent` for one step.
 SQL Agent may renumber subsequent steps and update references. Deleting a job
 with `win_mssql_agent_job.absent` removes its steps and retains schedules and
@@ -86,7 +93,11 @@ Execution functions under `win_mssql_agent` are `manage_job`, `manage_step`,
 `manage_schedule` and `manage_attachment`. Use `ensure=present` or `ensure=absent`
 with `test=True` to preview or `confirm=True` to apply. Each state verifies its
 writes within its own SQL transaction. A later state failure does not roll back
-earlier states. Multiserver jobs and non-T-SQL steps are outside this implementation.
+earlier states. Creation verifies the default disabled flag before commit; a
+later run without `enabled` preserves the existing value. Operator, alert and
+email subscription changes also hold catalog locks from lookup through
+verification. Registry-backed fail-safe settings are not transactional.
+Multiserver jobs and non-T-SQL steps are outside this implementation.
 
 ## Calendar modes and history
 

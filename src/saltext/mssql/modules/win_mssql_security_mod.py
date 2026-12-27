@@ -21,7 +21,11 @@ def __virtual__():
 def _query(sql, params=(), instance_name="MSSQLSERVER", database="master"):
     conn = connect(instance_name, __pillar__, 5, database)
     try:
-        return execute_query(conn, sql, params)
+        result = execute_query(conn, sql, params)
+        columns = result["columns"]
+        if not columns or len(set(columns)) != len(columns):
+            raise _security.Refusal("Missing or ambiguous principal catalog columns")
+        return result
     finally:
         conn.close()
 
@@ -85,13 +89,53 @@ def _login_password(name, password_profile):
         raise _security.Refusal("Creating a SQL login requires a protected Pillar password") from None
 
 
+def _direct_plan(instance_name, name, kind, expected, database=None, **options):
+    """Never turn a confirmed one-shot request into a different operation."""
+    def query(sql, params=(), db="master"):
+        return _query(sql, params, instance_name, db)["rows"]
+
+    try:
+        todo = _security.plan(query, name, kind, database, options, {})
+    except _security.Refusal:
+        raise
+    except Exception:
+        raise _security.Refusal("Unable to verify principal metadata") from None
+    if not todo and expected in ("enabled", "updated"):
+        return None
+    if len(todo) != 1 or todo[0][0] != expected:
+        raise _security.Refusal("Principal state does not permit the requested operation")
+    return todo[0][2]
+
+
+def _direct_change(instance_name, name, kind, expected, database=None, **options):
+    sql = _direct_plan(instance_name, name, kind, expected, database, **options)
+    if sql is None:
+        return {"result": True, "rowcount": 0}
+    result = _run(sql, instance_name, confirm=True, database=database or "master")
+    if database is not None:
+        result.pop("rowcount", None)
+    return result
+
+
+def _membership(instance_name, role, kind, member, add, database=None):
+    if type(add) is not bool:
+        raise ValueError("add must be a boolean")
+    _security.ident(member)
+    key = "add" if add else "drop"
+    options = {"members": [member]} if add else {"remove_members": [member], "allow_remove": True}
+    result = _direct_change(instance_name, role, kind, f"{key}:{member}", database,
+                            membership_only=True, **options)
+    return {"role": role, "member": member, "added": add, **result}
+
+
 def create_login(name, login_type="windows", password_profile=None, instance_name="MSSQLSERVER",
                  default_database="master", check_policy=True, check_expiration=False, confirm=False):
     """Create a Windows or SQL login. SQL passwords are read only from Pillar."""
     if confirm is not True:
         return {"result": False, "error": "Creating a login requires confirm=True"}
     try:
-        login_id = quote_identifier(name)
+        login_id = _security.ident(name)
+        _security.ident(default_database)
         login_type = str(login_type).lower()
         if login_type == "windows":
             sql = f"CREATE LOGIN {login_id} FROM WINDOWS WITH DEFAULT_DATABASE = {quote_identifier(default_database)}"
@@ -111,6 +155,8 @@ def create_login(name, login_type="windows", password_profile=None, instance_nam
             )
         else:
             raise ValueError("login_type must be 'windows' or 'sql'")
+        _direct_plan(instance_name, name, "login", "created", login_type=login_type,
+                     default_database=default_database)
         result = _run(sql, instance_name, confirm=True)
         return {"result": True, "name": name, "login_type": login_type, **result}
     except Exception:
@@ -125,9 +171,8 @@ def set_login_enabled(name, enabled=True, instance_name="MSSQLSERVER", confirm=F
     try:
         if type(enabled) is not bool:
             raise ValueError("enabled must be a boolean")
-        action = "ENABLE" if enabled else "DISABLE"
-        result = _run(f"ALTER LOGIN {quote_identifier(name)} {action}", instance_name, confirm=True)
-        return {"result": True, "name": name, "enabled": bool(enabled), **result}
+        result = _direct_change(instance_name, name, "login", "enabled", enabled=enabled)
+        return {"name": name, "enabled": enabled, **result}
     except Exception as exc:
         return {"result": False, "error": str(exc)}
 
@@ -137,8 +182,8 @@ def drop_login(name, instance_name="MSSQLSERVER", confirm=False):
     if confirm is not True:
         return {"result": False, "error": "Dropping a login requires confirm=True"}
     try:
-        result = _run(f"DROP LOGIN {quote_identifier(name)}", instance_name, confirm=True)
-        return {"result": True, "name": name, **result}
+        result = _direct_change(instance_name, name, "login", "removed", absent=True, allow_drop=True)
+        return {"name": name, **result}
     except Exception as exc:
         return {"result": False, "error": str(exc)}
 
@@ -180,23 +225,9 @@ def create_database_user(name, database, login_name=None, default_schema=None,
     if confirm is not True:
         return {"result": False, "error": "Creating a database user requires confirm=True"}
     try:
-        sql = f"CREATE USER {quote_identifier(name)}"
-        if login_name:
-            sql += f" FOR LOGIN {quote_identifier(login_name)}"
-        else:
-            sql += " WITHOUT LOGIN"
-        if default_schema:
-            sql += f" WITH DEFAULT_SCHEMA = {quote_identifier(default_schema)}"
-        conn = connect(instance_name, __pillar__, 15, database)
-        try:
-            cursor = conn.cursor()
-            try:
-                cursor.execute(sql)
-                return {"result": True, "database": database, "name": name}
-            finally:
-                cursor.close()
-        finally:
-            conn.close()
+        result = _direct_change(instance_name, name, "user", "created", database,
+                                login_name=login_name, default_schema=default_schema)
+        return {"database": database, "name": name, **result}
     except Exception as exc:
         return {"result": False, "error": str(exc)}
 
@@ -206,16 +237,9 @@ def drop_database_user(name, database, instance_name="MSSQLSERVER", confirm=Fals
     if confirm is not True:
         return {"result": False, "error": "Dropping a database user requires confirm=True"}
     try:
-        conn = connect(instance_name, __pillar__, 15, database)
-        try:
-            cursor = conn.cursor()
-            try:
-                cursor.execute(f"DROP USER {quote_identifier(name)}")
-                return {"result": True, "database": database, "name": name}
-            finally:
-                cursor.close()
-        finally:
-            conn.close()
+        result = _direct_change(instance_name, name, "user", "removed", database,
+                                absent=True, allow_drop=True)
+        return {"database": database, "name": name, **result}
     except Exception as exc:
         return {"result": False, "error": str(exc)}
 
@@ -240,20 +264,8 @@ def set_database_role_member(role, member, database, add=True, instance_name="MS
     if confirm is not True:
         return {"result": False, "error": "Changing role membership requires confirm=True"}
     try:
-        if type(add) is not bool:
-            raise ValueError("add must be a boolean")
-        action = "ADD" if add else "DROP"
-        sql = f"ALTER ROLE {quote_identifier(role)} {action} MEMBER {quote_identifier(member)}"
-        conn = connect(instance_name, __pillar__, 15, database)
-        try:
-            cursor = conn.cursor()
-            try:
-                cursor.execute(sql)
-                return {"result": True, "database": database, "role": role, "member": member, "added": bool(add)}
-            finally:
-                cursor.close()
-        finally:
-            conn.close()
+        result = _membership(instance_name, role, "database_role", member, add, database)
+        return {"database": database, **result}
     except Exception as exc:
         return {"result": False, "error": str(exc)}
 
@@ -290,12 +302,7 @@ def set_server_role_member(role, member, add=True, instance_name="MSSQLSERVER", 
     if confirm is not True:
         return {"result": False, "error": "Changing server-role membership requires confirm=True"}
     try:
-        if type(add) is not bool:
-            raise ValueError("add must be a boolean")
-        action = "ADD" if add else "DROP"
-        sql = f"ALTER SERVER ROLE {quote_identifier(role)} {action} MEMBER {quote_identifier(member)}"
-        result = _run(sql, instance_name, confirm=True)
-        return {"result": True, "role": role, "member": member, "added": bool(add), **result}
+        return _membership(instance_name, role, "server_role", member, add)
     except Exception as exc:
         return {"result": False, "error": str(exc)}
 
@@ -318,19 +325,9 @@ def create_database_role(name, database, owner=None, instance_name="MSSQLSERVER"
     if confirm is not True:
         return {"result": False, "error": "Creating a database role requires confirm=True"}
     try:
-        sql = f"CREATE ROLE {quote_identifier(name)}"
-        if owner:
-            sql += f" AUTHORIZATION {quote_identifier(owner)}"
-        conn = connect(instance_name, __pillar__, 15, database)
-        try:
-            cursor = conn.cursor()
-            try:
-                cursor.execute(sql)
-                return {"result": True, "database": database, "role": name}
-            finally:
-                cursor.close()
-        finally:
-            conn.close()
+        result = _direct_change(instance_name, name, "database_role", "created", database,
+                                owner=owner)
+        return {"database": database, "role": name, **result}
     except Exception as exc:
         return {"result": False, "error": str(exc)}
 
@@ -340,16 +337,9 @@ def drop_database_role(name, database, instance_name="MSSQLSERVER", confirm=Fals
     if confirm is not True:
         return {"result": False, "error": "Dropping a database role requires confirm=True"}
     try:
-        conn = connect(instance_name, __pillar__, 15, database)
-        try:
-            cursor = conn.cursor()
-            try:
-                cursor.execute(f"DROP ROLE {quote_identifier(name)}")
-                return {"result": True, "database": database, "role": name}
-            finally:
-                cursor.close()
-        finally:
-            conn.close()
+        result = _direct_change(instance_name, name, "database_role", "removed", database,
+                                absent=True, allow_drop=True)
+        return {"database": database, "role": name, **result}
     except Exception as exc:
         return {"result": False, "error": str(exc)}
 
@@ -359,17 +349,10 @@ def map_database_user(name, login_name, database, instance_name="MSSQLSERVER", c
     if confirm is not True:
         return {"result": False, "error": "Remapping a database user requires confirm=True"}
     try:
-        sql = f"ALTER USER {quote_identifier(name)} WITH LOGIN = {quote_identifier(login_name)}"
-        conn = connect(instance_name, __pillar__, 15, database)
-        try:
-            cursor = conn.cursor()
-            try:
-                cursor.execute(sql)
-                return {"result": True, "database": database, "user": name, "login": login_name}
-            finally:
-                cursor.close()
-        finally:
-            conn.close()
+        _security.ident(login_name)
+        result = _direct_change(instance_name, name, "user", "updated", database,
+                                login_name=login_name, allow_remap=True)
+        return {"database": database, "user": name, "login": login_name, **result}
     except Exception as exc:
         return {"result": False, "error": str(exc)}
 
@@ -379,11 +362,9 @@ def create_server_role(name, owner=None, instance_name="MSSQLSERVER", confirm=Fa
     if confirm is not True:
         return {"result": False, "error": "Creating a server role requires confirm=True"}
     try:
-        sql = f"CREATE SERVER ROLE {quote_identifier(name)}"
-        if owner:
-            sql += f" AUTHORIZATION {quote_identifier(owner)}"
-        result = _run(sql, instance_name, confirm=True)
-        return {"result": True, "role": name, **result}
+        result = _direct_change(instance_name, name, "server_role", "created",
+                                owner=owner)
+        return {"role": name, **result}
     except Exception as exc:
         return {"result": False, "error": str(exc)}
 
@@ -393,8 +374,9 @@ def drop_server_role(name, instance_name="MSSQLSERVER", confirm=False):
     if confirm is not True:
         return {"result": False, "error": "Dropping a server role requires confirm=True"}
     try:
-        result = _run(f"DROP SERVER ROLE {quote_identifier(name)}", instance_name, confirm=True)
-        return {"result": True, "role": name, **result}
+        result = _direct_change(instance_name, name, "server_role", "removed",
+                                absent=True, allow_drop=True)
+        return {"role": name, **result}
     except Exception as exc:
         return {"result": False, "error": str(exc)}
 
@@ -421,11 +403,16 @@ def manage_principal(name, kind, database=None, options=None, instance_name="MSS
         if type(test) is not bool or (not test and confirm is not True):
             raise _security.Refusal("Writes require test=False and confirm=True")
         options = {} if options is None else options
-        todo = _security.plan(query, name, kind, database, options)
+        identities = {}
+        todo = _security.plan(query, name, kind, database, options, identities)
         if todo and todo[0][2] is None and todo[0][1]["login_type"] == "sql":
             _login_password(name, options.get("password_profile"))
         if test:
             return {"result": True, "changes": {key: diff for key, diff, _ in todo}}
+        # Check again after planning (including password preflight). Each
+        # subsequent write follows the previous step's full readback.
+        if todo and _security.plan(query, name, kind, database, options, identities) != todo:
+            raise _security.Refusal("Principal plan changed before execution")
         for index, (key, diff, sql) in enumerate(todo):
             if sql is None:
                 result = create_login(**diff, password_profile=options.get("password_profile"),
@@ -441,7 +428,14 @@ def manage_principal(name, kind, database=None, options=None, instance_name="MSS
                 verify = {"login_type": diff["login_type"], "default_database": diff["default_database"]}
                 if diff["login_type"] == "sql":
                     verify.update(check_policy=diff["check_policy"], check_expiration=diff["check_expiration"])
-            remaining = _security.plan(query, name, kind, database, verify)
+            if key == "removed":
+                identities.pop((database, name))
+            elif kind == "user" and key == "updated" and "login" in diff:
+                # ALTER USER WITH LOGIN changes only the SID of the pinned identity.
+                target = identities[None, diff["login"]["new"]]
+                identities[database, name] = identities[database, name]._replace(sid=target.sid)
+            remaining = _security.plan(query, name, kind, database, verify, identities,
+                                       created=key == "created")
             if remaining != todo[index + 1:]:
                 raise _security.Refusal(f"Readback mismatch after {key}; inspect principal before retry")
             changes[key] = diff

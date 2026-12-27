@@ -17,15 +17,21 @@ _HOST = """
            CONVERT(int, SERVERPROPERTY('ProductMajorVersion')) AS major_version,
            CONVERT(nvarchar(128), SERVERPROPERTY('Edition')) AS edition,
            CONVERT(int, SERVERPROPERTY('IsClustered')) AS is_clustered,
+           cpu_count, scheduler_count, affinity_type_desc,
+           max_workers_count, stack_size_in_bytes,
+           (SELECT COUNT(*) FROM sys.dm_os_nodes
+            WHERE online_scheduler_count > 0 AND node_state_desc NOT LIKE N'%DAC%')
+               AS online_node_count,
            physical_memory_kb / 1024 AS physical_memory_mb
     FROM sys.dm_os_sys_info
 """
 _NODES = """
-    SELECT parent_node_id AS node_id, COUNT(*) AS schedulers
-    FROM sys.dm_os_schedulers
-    WHERE status = N'VISIBLE ONLINE'
-    GROUP BY parent_node_id
-    ORDER BY parent_node_id
+    SELECT s.parent_node_id AS node_id, COUNT(*) AS schedulers, n.online_scheduler_count
+    FROM sys.dm_os_schedulers AS s
+    LEFT JOIN sys.dm_os_nodes AS n ON n.node_id = s.parent_node_id
+    WHERE s.status = N'VISIBLE ONLINE' AND s.is_online = 1
+    GROUP BY s.parent_node_id, n.online_scheduler_count
+    ORDER BY s.parent_node_id
 """
 _OPTIONS = """
     SELECT name, CONVERT(bigint, value) AS value, CONVERT(bigint, value_in_use) AS value_in_use,
@@ -58,6 +64,7 @@ def _snapshot(instance_name):
             or hosts[0]["instance_name"].casefold() != instance_name.casefold()
         ):
             raise _sizing.Refusal("Cannot verify local SQL Server identity")
+        _sizing.check_target(hosts[0])
         nodes = execute_query(conn, _NODES)["rows"]
         options = execute_query(conn, _OPTIONS)["rows"]
         return hosts[0], nodes, options
@@ -76,9 +83,12 @@ def plan(
     """Return sizing inputs, evidence, current values, recommendations and proposed changes.
 
     This is always a read-only preview. Omit MAXDOP and maximum memory for
-    dynamic sizing. An omitted minimum stays configured. Use integer MB or
-    integer percent per bound, never both. Failure returns result=False,
-    empty changes and a sanitized error, not a partial recommendation.
+    dynamic sizing using online NUMA schedulers and a single-instance memory
+    estimate after worker stacks. An omitted minimum stays configured. Use
+    integer MB or integer percent of physical memory per bound, never both.
+    Check sources and warnings for explicit overrides. Unsupported targets
+    identified by the host query return reason=unsupported. Failure returns
+    result=False, empty changes and a sanitized error, not a partial plan.
 
     CLI Example:
 
@@ -101,6 +111,8 @@ def plan(
             "instance_name": host["instance_name"],
             **_sizing.plan(host, nodes, options, policy),
         }
+    except _sizing.Unsupported as exc:
+        return {"result": False, "reason": "unsupported", "changes": {}, "error": str(exc)}
     except _sizing.Refusal as exc:
         return {"result": False, "changes": {}, "error": str(exc)}
     except Exception:

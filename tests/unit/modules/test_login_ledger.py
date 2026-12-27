@@ -117,7 +117,17 @@ def test_set_login_enabled_rejects_non_boolean(connect, enabled):
 
 
 @pytest.mark.parametrize("enabled, action", [(True, "ENABLE"), (False, "DISABLE")])
-def test_set_login_enabled_confirmed_alter(connect, enabled, action):
+def test_set_login_enabled_confirmed_alter(connect, enabled, action, monkeypatch):
+    def query(sql, params, instance_name, database):
+        assert (instance_name, database) == ("LAB", "master")
+        if "AS visible" in sql:
+            return {"rows": [{"visible": 1}]}
+        assert params == ("app]login",) and "sys.server_principals" in sql
+        return {"rows": [{"principal_id": 301, "type": "S", "name": params[0],
+                          "sid": "aabb", "create_date": "2025-01-01T00:00:00",
+                          "is_disabled": enabled}]}
+
+    monkeypatch.setattr(security, "_query", query)
     cursor = connect.return_value.cursor.return_value
     cursor.rowcount = -1
     cursor.nextset.return_value = None

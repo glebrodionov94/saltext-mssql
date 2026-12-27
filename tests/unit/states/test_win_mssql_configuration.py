@@ -5,7 +5,10 @@ import saltext.mssql.states.win_mssql_configuration_mod as state
 def test_managed_is_idempotent(monkeypatch):
     monkeypatch.setattr(state, "__salt__", {
         "win_mssql_configuration.option_info": lambda name, instance: {
-            "result": True, "exists": True, "option": {"value": 8}
+            "result": True, "exists": True, "option": {
+                "name": name, "value": 8, "value_in_use": 8, "minimum": 0,
+                "maximum": 1024, "is_dynamic": True, "is_advanced": True,
+            }
         }
     }, raising=False)
     monkeypatch.setattr(state, "__opts__", {}, raising=False)
