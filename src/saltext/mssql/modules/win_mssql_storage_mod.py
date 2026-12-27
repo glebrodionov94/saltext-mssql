@@ -62,6 +62,16 @@ def manage(name, files=None, filegroups=None, default_filegroup=None, allow_remo
             if test:
                 return {"result": True, "changes": {key: diff for key, diff, _ in todo}}
             for index, (step, diff, sql) in enumerate(todo):
+                if step == "default_filegroup":
+                    fresh = _storage.snapshot(conn, name)
+                    _storage.check_identity(before, fresh, step)
+                    remaining = _storage.plan(conn, fresh, *args)
+                    before = fresh
+                    if remaining == todo[index + 1:]:
+                        # Another session already selected the requested default.
+                        continue
+                    if remaining != todo[index:]:
+                        raise _storage.Refusal("Storage plan changed before default filegroup switch")
                 cursor = conn.cursor()
                 try:
                     guard, params = _storage.write_guard(before, step)

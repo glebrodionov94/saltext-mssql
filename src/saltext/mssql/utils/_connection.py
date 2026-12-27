@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import uuid
 from collections.abc import Mapping
 from typing import Any
 
@@ -147,6 +148,7 @@ def connect(
     database: str = "master",
     *,
     drivers=None,
+    restricted_reader=False,
 ):
     """Connect only to a SQL Server instance on this Minion."""
     require_windows()
@@ -172,7 +174,8 @@ def connect(
         "Encrypt=yes",
         f"TrustServerCertificate={'yes' if trust else 'no'}",
         f"Connection Timeout={timeout}",
-        "APP=saltext-mssql",
+        # WITH NO REVERT sessions cannot safely return to the ordinary ODBC pool.
+        f"APP=saltext-mssql-reader-{uuid.uuid4().hex}" if restricted_reader else "APP=saltext-mssql",
         *auth,
     ]
     return _odbc.open_connection(pyodbc, ";".join(parts) + ";", timeout)

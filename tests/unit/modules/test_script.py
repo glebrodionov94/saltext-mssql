@@ -149,6 +149,23 @@ def test_no_replay_or_leaks(api, caplog, outcome):
         assert result["changes"] == {"set_executed": True}
 
 
+@pytest.mark.parametrize("count", [0, 2, None])
+@pytest.mark.parametrize("preview", [True, False])
+def test_update_requires_one_existing_key_before_plan_or_write(api, count, preview):
+    module, sql = api
+    probe = READ.replace("WHERE", "WHERE label = ? AND")
+    update = "  uPdAtE TOP (1) dbo.Markers SET label = ? WHERE id = ?;"
+    sql.query.side_effect = [row(0), row(count)]
+    result = module.apply("Reports", probe, update, ["ok", 7], ["ok", 7],
+                          test=preview, confirm=True)
+    sql.execute.assert_not_called()
+    assert result["result"] is False and result["error_type"] == "ReadError"
+    assert sql.query.call_args_list == [
+        call(statement=probe, parameters=("ok", 7), **TARGET),
+        call(statement=READ, parameters=(7,), **TARGET),
+    ]
+
+
 def test_bound_update_has_a_one_row_limit(api, caplog):
     module, sql = api
     data = ["sentinel'; DROP TABLE Reports; --", 7]
@@ -160,9 +177,14 @@ def test_bound_update_has_a_one_row_limit(api, caplog):
                     update.replace("label", "id")]:
         assert module.apply(**args, set_sql=invalid)["result"] is False
     assert not sql.mock_calls
-    sql.query.side_effect = [row(0), row(1)]
+    sql.query.side_effect = [row(0), row(1), row(0), row(1), row(1), row(1)]
+    preview = module.apply(**{**args, "test": True}, set_sql=update)
+    assert preview == {"result": True, "changes": {"compliant": {"old": False, "new": True}}}
+    sql.execute.assert_not_called()
     result = module.apply(**args, set_sql=update)
-    assert result["result"] is True
+    assert result == preview
+    assert module.apply(**args, set_sql=update) == {"result": True, "changes": {}}
+    assert sql.query.call_count == 6
     sql.execute.assert_called_once_with(statement=update, parameters=tuple(data), confirm=True,
                                        **TARGET)
     assert "sentinel" not in str(result) + caplog.text
@@ -273,6 +295,7 @@ def test_real_query_and_execute_with_recording_odbc(api, monkeypatch):
         sessions.append(session)
     connect = Mock(side_effect=sessions)
     monkeypatch.setattr(core, "_sql_connect", connect)
+    monkeypatch.setattr(core, "_reader_connect", connect)
     args = dict(OPTIONS, test_sql=READ.upper(), set_sql=WRITE.upper())
     report = module.apply(**args, test=False, confirm=True)
     assert report["result"] is True
