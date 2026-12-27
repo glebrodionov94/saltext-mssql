@@ -184,3 +184,34 @@ without executing SQL changes, starting an installer or writing WMI settings.
 - [SQL Server distribution procedures](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-adddistributor-transact-sql)
 - [Publisher registration](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-adddistpublisher-transact-sql)
 - [Report server WMI database binding](https://learn.microsoft.com/en-us/sql/reporting-services/wmi-provider-library-reference/configurationsetting-method-setdatabaseconnection)
+
+## Local replication observations
+
+```bash
+salt-call --local win_mssql_replication.report instance_name=MSSQLSERVER
+```
+
+This opens one local master connection. Remote Distributor names are labels,
+not connection targets. The report uses `sp_get_distributor`, `sys.databases`,
+`msdb.dbo.MSdistpublishers` and local distribution database `MSpublications`,
+`MSsubscriptions` and agent history tables. The existing internal component
+probe (`sp_MS_replication_installed`, including error 21028) is version dependent.
+No peer-only or pull-job history is fetched. Subscription rows collapse articles
+with the same identities, type, status and agent. IDs are local to the reported
+distribution database; merge sessions are not a merge subscription inventory.
+
+Expect `partial` for non-sysadmins (metadata filtering), denied or failed reads
+and truncation. Inspect `issues`. Reads require procedure execution, database
+visibility and SELECT on the listed catalogs, agent and history tables. Do not
+grant broad access to replication tables just for reporting: they contain secrets.
+`unconfigured` differs from `missing_components`. `result` describes collection,
+not agent health. Existing dedicated-local management restrictions still apply.
+
+`observed_at_utc` is SQL UTC at collection start. `event_time` is server local
+history time (merge: session end or start). `outcome` maps the last recorded
+runstatus; `stale` means older than 900 seconds, not failure (consider schedules).
+Null means unknown. Distribution `lag_ms` is current delivery latency from the
+distribution database to subscriber since the preceding history entry, not queue
+depth or end-to-end delay. Each query has a 15-second timeout; at most 100 rows
+per section per database and agent kind, four distribution databases, one latest
+record per agent. Reads are not a transactionally consistent snapshot.

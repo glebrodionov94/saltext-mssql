@@ -195,3 +195,71 @@ class ReplicationTests(unittest.TestCase):
         self.entry["password"] = "sdb://missing"
         self.assertIn("protected", state.present("ERP", _PATH, admin_link_profile="erp")["comment"])
         self.cursor.execute.assert_not_called()
+
+
+class ReportTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(api, "__pillar__", {}, create=True))
+        self.connect = self.enterContext(patch.object(api, "connect"))
+        self.rows = self.enterContext(patch.object(rep, "_rows"))
+        self.status = [{"installed": 0, "distribution server": None}]
+
+    def test_empty(self):
+        self.rows.side_effect = [[{"observed_at_utc": "now", "is_admin": 1}], self.status,
+                                 [{"installed": 1}], []]
+        report = api.report()
+        self.assertEqual(report["status"], "unconfigured")
+        self.assertEqual(report["observed_at_utc"], "now")
+        self.connect.assert_called_once_with("MSSQLSERVER", {}, 15, "master")
+
+    def test_local_history(self):
+        self.rows.side_effect = [
+            [{"observed_at_utc": "now", "is_admin": 1}],
+            [{"installed": 1, "distribution server": _SERVER}], [{"installed": 1}],
+            [{"name": "a]b", "is_distributor": 1}], [{"name": "peer"}],
+            [{"publication": "orders"}], [{"subscriber_db": "copy"}],
+            [{"runstatus": 2, "age_seconds": 10, "lag_ms": 43},
+             {"runstatus": 3, "age_seconds": 901, "lag_ms": None},
+             {"runstatus": 6, "age_seconds": 20, "lag_ms": None},
+             {"runstatus": None, "age_seconds": None, "lag_ms": None}], [], [], [],
+        ]
+        data = api.report()
+        self.assertEqual(data["status"], "configured")
+        self.assertEqual(data["publishers"][0]["name"], "peer")
+        self.assertEqual(data["subscriptions"][0]["subscriber_db"], "copy")
+        self.assertEqual(data["publications"][0]["publication"], "orders")
+        self.assertEqual([a["outcome"] for a in data["agents"]],
+                         ["succeeded", "in_progress", "failed", "unknown"])
+        self.assertEqual([a["stale"] for a in data["agents"]], [False, True, False, None])
+        self.assertEqual(data["agents"][0]["lag_ms"], 43)
+        sql = " ".join(c.args[1] for c in self.rows.call_args_list)
+        self.assertIn("[a]]b].dbo.MSdistribution_history", sql)
+        self.assertNotIn("peer", sql)
+        self.assertNotIn("password", sql.lower())
+        self.connect.assert_called_once()
+
+    def test_partial(self):
+        self.rows.side_effect = [[{"observed_at_utc": "now", "is_admin": 0}],
+                                 PermissionError(_SECRET), [{"installed": 1}],
+                                 [_DB], PermissionError(_SECRET), [{"publication": "visible"}],
+                                 [], [], [], [], []]
+        data = api.report()
+        self.assertEqual(data["status"], "partial")
+        self.assertIn("permission_denied", [i["reason"] for i in data["issues"]])
+        self.assertNotIn(_SECRET, str(data))
+        self.assertTrue(data["publications"])
+
+    def test_missing(self):
+        self.rows.side_effect = [[{"observed_at_utc": "now", "is_admin": 1}], self.status,
+                                 RuntimeError("(21028)"), []]
+        self.assertEqual(api.report()["status"], "missing_components")
+
+    def test_remote_and_limit(self):
+        self.rows.side_effect = [[{"observed_at_utc": "now", "is_admin": 1}],
+                                 [{"installed": 1, "distribution server": "peer"}],
+                                 [{"installed": 1}], [{"is_distributor": 0}] * 101]
+        data = api.report()
+        self.assertEqual(data["distributors"], ["peer"])
+        self.assertEqual(len(data["databases"]), 100)
+        self.assertEqual(data["issues"][0]["reason"], "truncated")
+        self.connect.assert_called_once()

@@ -1,0 +1,42 @@
+{% set lab = pillar.get('sql_lab', {}) %}
+{% set hosts = [lab.validation] if stage == 'restore' else [lab.primary, lab.secondary] %}
+{% set gate = namespace(ok=(stage == 'compliance' or lab.get('allow_' ~ stage) is sameas true)
+    and lab.primary != lab.secondary and lab.validation not in [lab.primary, lab.secondary]
+    and lab.version is string and lab.version | length > 0) %}
+{% if gate.ok %}
+{% set report = salt['saltutil.runner']('win_mssql.compliance', kwarg={
+    'tgt': hosts, 'expr_form': 'list', 'timeout': 30, 'required_version': lab.version}) %}
+{% for host in hosts %}
+{% set row = report.get(host, {}) if report is mapping else {} %}
+{% if not host or row.get('outcome') != 'success' or row.get('compliant') is not sameas true
+      or lab.instance not in (row.get('instances', []) | map(attribute='name') | list) %}
+{% set gate.ok = false %}
+{% endif %}
+{% endfor %}
+{% endif %}
+{% if not gate.ok %}
+lab_blocked:
+  test.fail_without_changes:
+    - name: Missing authorization, target, healthy probe or required SQL build
+{% elif stage == 'compliance' %}
+lab_compliant:
+  test.succeed_without_changes:
+    - name: All requested hosts passed inventory checks
+{% else %}
+{% set steps = [('primary', lab.primary), ('secondary', lab.secondary)] if stage == 'ag'
+    else [(stage, hosts[0])] %}
+{% for step, host in steps %}
+lab_{{ step }}:
+  salt.state:
+    - tgt: {{ [host] | tojson }}
+    - tgt_type: list
+    - expect_minions: true
+    - allow_fail: 0
+    - timeout: 1500
+    - sls: sql_lab.{{ step }}
+{% if not loop.first %}
+    - require:
+      - salt: lab_primary
+{% endif %}
+{% endfor %}
+{% endif %}

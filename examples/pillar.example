@@ -1,0 +1,22 @@
+sql_lab:
+  allow_formula: false
+  allow_ag: false
+  allow_backup: false
+  allow_restore: false
+  databases:
+    sql01:
+      MSSQLSERVER: Sales
+      DEV: Sandbox
+  primary: sql01
+  secondary: sql02
+  validation: sql-check
+  instance: MSSQLSERVER
+  group: SalesAG
+  partner: SQL02
+  primary_url: TCP://sql01.example.org:5022
+  secondary_url: TCP://sql02.example.org:5022
+  database: Sales
+  destination: 'D:\Backup\Sales-run001.bak'
+  source: 'D:\Incoming\Sales-run001.bak'
+  restore_as: SalesCheck001
+  version: '16.0.1000.6'

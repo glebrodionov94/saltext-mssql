@@ -334,3 +334,78 @@ class AgentJobTests(unittest.TestCase):
         self.assertIn("sp_MSsetalertinfo", failsafe.managed("DBA")["comment"])
         self.assertIn("must exist", failsafe.managed("DBA")["comment"])
         self.cursor.execute.assert_not_called()
+
+    def test_history(self):
+        rows = [dict(instance_id=i, step_id=1, job_name="J", run_status=status,
+                     retries_attempted=1, run_duration=250102, started_utc="2026-01-01T00:00:00Z",
+                     message="secret", command="secret") for i, status in [(9, 0), (8, 2), (7, 1)]]
+        with patch.object(agent, "execute_query", side_effect=[
+            {"rows": [{"major": 16, "engine": 3, "agent_xps": 1}]}, {"rows": rows}
+        ]) as query:
+            page = agent.job_history("UTC", job_name="J", limit=2, before_id=10,
+                                     since="2025-01-01T00:00:00Z")
+        self.assertEqual(page["next_before_id"], 8)
+        self.assertEqual([x["outcome"] for x in page["history"]], ["failed", "retry"])
+        self.assertEqual(page["history"][0]["duration_seconds"], 90062)
+        self.assertNotIn("secret", str(page))
+        _, sql, params = query.call_args.args
+        self.assertIn("ORDER BY h.instance_id DESC", sql)
+        self.assertEqual(sql.count("?"), len(params))
+        self.assertIn("J", params)
+        self.assertIn(10, params)
+        self.rows = [None]
+        self.assertEqual(agent.job_history("UTC")["history"], [])
+
+    def test_history_guard(self):
+        for opts in (dict(limit=True), dict(limit=501), dict(before_id=0), dict(until="bad")):
+            self.assertFalse(agent.job_history("UTC", **opts)["result"])
+        self.connect.assert_not_called()
+        self.connect.side_effect = RuntimeError("secret")
+        result = agent.job_history("UTC")
+        self.assertFalse(result["result"])
+        self.assertNotIn("secret", str(result))
+
+    def test_calendar_schedules(self):
+        for opts, expected in [
+            (dict(frequency="once", start_date="2030-01-02"),
+             dict(freq_type=1, active_start_date=20300102, freq_interval=0)),
+            (dict(frequency="monthly", day=31, every=2),
+             dict(freq_type=16, freq_interval=31, freq_recurrence_factor=2)),
+            (dict(frequency="monthly_relative", day="weekday", occurrence="last"),
+             dict(freq_type=32, freq_interval=9, freq_relative_interval=16,
+                  freq_recurrence_factor=1)),
+        ]:
+            self.rows = [None, _schedule(**expected), _schedule(**expected)]
+            opts.update(start_time="01:30:00")
+            self.assertTrue(schedule.present("N", **opts)["result"])
+            self.assertEqual(schedule.present("N", **opts)["changes"], {})
+        self.assertEqual(self.cursor.execute.call_count, 3)
+
+    def test_shared_intraday_preview_and_repeat(self):
+        opts = dict(frequency="daily", start_time="01:30:00", subday="minutes",
+                    subday_interval=15, end_time="18:00:00")
+        old = _schedule(job_count=2, freq_subday_interval=0, active_end_time=235959)
+        new = dict(old, freq_subday_type=4, freq_subday_interval=15, active_end_time=180000)
+        self.rows = [old, old, old, new, new]
+        self.opts["test"] = True
+        self.assertFalse(schedule.present("N", **opts)["result"])
+        opts.update(allow_shared_update=True)
+        preview = schedule.present("N", **opts)
+        self.assertIsNone(preview["result"])
+        self.assertEqual(set(preview["changes"]),
+                         {"freq_subday_type", "freq_subday_interval", "active_end_time"})
+        self.cursor.execute.assert_not_called()
+        self.opts["test"] = False
+        self.assertEqual(schedule.present("N", **opts)["changes"], preview["changes"])
+        self.assertEqual(schedule.present("N", **opts)["changes"], {})
+        self.assertEqual(self.cursor.execute.call_count, 1)
+
+    def test_invalid_calendar(self):
+        for fields in [dict(frequency="monthly", day=32), dict(subday_interval=1),
+                       dict(frequency="once", start_date="2027-02-29"),
+                       dict(subday="seconds", subday_interval=9), dict(end_time="00:00:00"),
+                       dict(frequency="startup"), dict(frequency="idle")]:
+            opts = dict(frequency="daily", start_time="01:30:00")
+            opts.update(fields)
+            self.assertFalse(schedule.present("N", **opts)["result"])
+        self.cursor.execute.assert_not_called()

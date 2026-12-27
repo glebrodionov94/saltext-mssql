@@ -186,13 +186,64 @@ def step(
 _DAYS = {"sun": 1, "mon": 2, "tue": 4, "wed": 8, "thu": 16, "fri": 32, "sat": 64}
 
 
-def _frequency(frequency, start_time, every, weekdays):
-    _number(every, "every", 1)
-    if not isinstance(start_time, str) or len(start_time) != 8:
-        raise ValueError("start_time must be a quoted HH:MM:SS string")
-    clock = datetime.strptime(start_time, "%H:%M:%S")
-    fields = {"active_start_time": int(clock.strftime("%H%M%S")), "freq_subday_type": 1}
-    if frequency == "daily" and weekdays is None:
+_RELATIVE_DAYS = {name: index for index, name in enumerate(_DAYS, 1)}
+_RELATIVE_DAYS.update(day=8, weekday=9, weekend=10)
+_OCCURRENCES = {"first": 1, "second": 2, "third": 4, "fourth": 8, "last": 16}
+_SUBDAY = {"seconds": (2, 10, 86399), "minutes": (4, 1, 1439), "hours": (8, 1, 23)}
+
+
+def _clock(value):
+    if not isinstance(value, str) or len(value) != 8:
+        raise ValueError("Use quoted HH:MM:SS times")
+    return int(datetime.strptime(value, "%H:%M:%S").strftime("%H%M%S"))
+
+
+def _frequency(frequency, start_time, every, weekdays, start_date, day, occurrence,
+               subday, subday_interval, end_time):
+    fields = {"active_start_time": _clock(start_time), "freq_subday_type": 1}
+    if frequency != "weekly" and weekdays is not None:
+        raise ValueError("weekdays requires weekly")
+    if frequency not in ("monthly", "monthly_relative") and day is not None:
+        raise ValueError("day requires a monthly schedule")
+    if frequency != "monthly_relative" and occurrence is not None:
+        raise ValueError("occurrence requires monthly_relative")
+    if start_date is not None or frequency == "once":
+        if not isinstance(start_date, str) or len(start_date) != 10:
+            raise ValueError("Use a quoted YYYY-MM-DD start_date")
+        date = datetime.strptime(start_date, "%Y-%m-%d")
+        if date.year < 1990:
+            raise ValueError("start_date must be 1990 or later")
+        fields["active_start_date"] = int(date.strftime("%Y%m%d"))
+    if frequency == "once":
+        if any(x is not None for x in (every, subday, subday_interval, end_time)):
+            raise ValueError("One-time schedules cannot repeat or have end_time")
+        fields.update(freq_type=1, freq_interval=0, freq_recurrence_factor=0)
+        return fields
+    every = 1 if every is None else every
+    _number(every, "every", 1, 999)
+    if subday is not None:
+        if not isinstance(subday, str) or subday not in _SUBDAY:
+            raise ValueError("Unsupported subday; use seconds, minutes or hours")
+        unit, low, high = _SUBDAY[subday]
+        _number(subday_interval, "subday_interval", low, high)
+        fields.update(freq_subday_type=unit, freq_subday_interval=subday_interval)
+    elif subday_interval is not None:
+        raise ValueError("subday_interval requires subday")
+    if end_time is not None:
+        fields["active_end_time"] = _clock(end_time)
+        if fields["active_end_time"] <= fields["active_start_time"]:
+            raise ValueError("end_time must follow start_time")
+    if frequency == "monthly":
+        _number(day, "day", 1, 31)
+        fields.update(freq_type=16, freq_interval=day, freq_recurrence_factor=every)
+    elif frequency == "monthly_relative":
+        if not isinstance(day, str) or day not in _RELATIVE_DAYS:
+            raise ValueError("Use sun through sat, day, weekday or weekend")
+        if not isinstance(occurrence, str) or occurrence not in _OCCURRENCES:
+            raise ValueError("Use first, second, third, fourth or last")
+        fields.update(freq_type=32, freq_interval=_RELATIVE_DAYS[day],
+                      freq_relative_interval=_OCCURRENCES[occurrence], freq_recurrence_factor=every)
+    elif frequency == "daily":
         fields.update(freq_type=4, freq_interval=every, freq_recurrence_factor=0)
     elif frequency == "weekly" and isinstance(weekdays, (list, tuple)) and weekdays:
         mask = 0
@@ -202,7 +253,7 @@ def _frequency(frequency, start_time, every, weekdays):
             mask |= _DAYS[day.lower()]
         fields.update(freq_type=8, freq_interval=mask, freq_recurrence_factor=every)
     else:
-        raise ValueError("Use daily without weekdays or weekly with a nonempty weekday list")
+        raise ValueError("Unsupported frequency or missing weekly weekdays")
     return fields
 
 
@@ -213,7 +264,9 @@ def _schedule(conn, name):
         """
         SELECT s.schedule_id, s.name, s.owner_sid, s.originating_server_id,
                CAST(s.enabled AS bit) AS enabled, s.freq_type, s.freq_interval,
-               s.freq_subday_type, s.freq_recurrence_factor, s.active_start_time,
+               s.freq_subday_type, s.freq_subday_interval, s.freq_relative_interval,
+               s.freq_recurrence_factor, s.active_start_time, s.active_end_time,
+               s.active_start_date, s.active_end_date,
                (SELECT COUNT(*) FROM dbo.sysjobschedules x WITH (HOLDLOCK)
                 WHERE x.schedule_id = s.schedule_id) AS job_count
         FROM dbo.sysschedules s WITH (HOLDLOCK) WHERE s.name = ?
@@ -235,18 +288,39 @@ def schedule(
     weekdays=None,
     enabled=None,
     allow_shared_update=False,
+    start_date=None,
+    day=None,
+    occurrence=None,
+    subday=None,
+    subday_interval=None,
+    end_time=None,
 ):
-    """Manage named daily and weekly schedules without implicitly changing other jobs."""
+    """Manage named calendar schedules without implicitly changing other jobs."""
     fields = _properties(ensure, enabled=enabled)
+    options = (frequency, start_time, every, weekdays, start_date, day, occurrence,
+               subday, subday_interval, end_time)
     if ensure == "present":
-        fields.update(_frequency(frequency, start_time, 1 if every is None else every, weekdays))
-    elif any(x is not None for x in (frequency, start_time, every, weekdays)):
+        fields.update(_frequency(*options))
+    elif any(x is not None for x in options):
         raise ValueError("Only present accepts schedule properties")
     row = _schedule(conn, name)
     if row:
         row.pop("owner_sid")
-        if ensure != "info" and (row["freq_type"] not in (4, 8) or row["freq_subday_type"] != 1):
-            raise ValueError("Only daily or weekly schedules running once per day are managed")
+        unit = row["freq_subday_type"]
+        if ensure != "info" and (
+            row["freq_type"] not in (1, 4, 8, 16, 32) or unit not in (1, 2, 4, 8)
+            or (unit != 1 and not row.get("freq_subday_interval"))
+        ):
+            raise ValueError("Unsupported Agent schedule type or subday interval")
+        if ensure == "present":
+            if unit != 1 and subday is None:
+                fields["freq_subday_interval"] = 0
+            if row["freq_type"] == 32 and frequency != "monthly_relative":
+                fields["freq_relative_interval"] = 0
+            if subday and fields["active_start_time"] >= fields.get(
+                "active_end_time", row.get("active_end_time", 235959)
+            ):
+                raise ValueError("Specify end_time after start_time")
     plan = _plan(row, ensure, fields)
     if not plan.changes:
         return plan
