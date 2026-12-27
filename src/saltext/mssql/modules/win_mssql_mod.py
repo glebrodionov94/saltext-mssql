@@ -114,17 +114,44 @@ def ping(instance_name="MSSQLSERVER", timeout=5):
                 result["sqlstate"] = exc.args[0]
         return result
 
-def server_info(instance_name="MSSQLSERVER"):
-    """
-    Return local SQL Server version, edition, build, collation, and HA capability.
+def server_info(instance_name="MSSQLSERVER", detailed=False):
+    """Return local SQL Server version, edition, build, collation, and HA capability.
+
+    Set ``detailed=True`` to extend ``server`` with CU, host, PID, startup time,
+    uptime in seconds, authentication mode, feature flags and paths, and add a
+    top-level ``services`` list with names, PIDs and status. Unavailable properties
+    (including the backup path on some builds) are null. The default instance has
+    a null SQL instance name; the top-level name retains the requested selector.
+
+    Details require VIEW SERVER STATE on SQL Server 2019, or both VIEW SERVER
+    PERFORMANCE STATE and VIEW SERVER SECURITY STATE on SQL Server 2022 and later.
+    A failed read returns ``result=False`` without partial inventory.
 
     CLI Example:
 
     .. code-block:: bash
 
-        salt-call --local win_mssql.server_info
+        salt-call --local win_mssql.server_info instance_name=MSSQLSERVER detailed=True
     """
-    return _server_info(instance_name, __pillar__)
+    if type(detailed) is not bool:
+        return {"result": False, "error": "detailed must be a boolean"}
+    if not detailed:
+        return _server_info(instance_name, __pillar__)
+
+    from saltext.mssql.utils import _server_details
+
+    try:
+        with closing(connect(instance_name, __pillar__, 5, "master")) as conn:
+            conn.timeout = 5
+            (server,) = execute_query(conn, _server_details.SERVER)["rows"]
+            services = execute_query(conn, _server_details.SERVICES)["rows"]
+        if set(server) != _server_details.SERVER_FIELDS or not services or any(
+            set(row) != _server_details.SERVICE_FIELDS for row in services
+        ):
+            raise ValueError("Incomplete server inventory")
+    except Exception:
+        return {"result": False, "error": "SQL Server details unavailable; check access and DMV permissions"}
+    return {"result": True, "instance_name": instance_name, "server": server, "services": services}
 
 
 def _server_info(instance_name, pillar, drivers=None):

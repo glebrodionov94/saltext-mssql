@@ -251,3 +251,136 @@ def set_option(name, value, instance_name="MSSQLSERVER", confirm=False):
             manual_intervention_required=manual,
         )
     return result
+
+
+def pending(instance_name="MSSQLSERVER"):
+    """List configured and active values that differ in one sys.configurations read.
+
+    Return option names mapped to value and value_in_use under pending_restart
+    (static options) or pending_dynamic (inspect before reconfiguring). Known
+    effective memory defaults are omitted. The unknown group contains options
+    with unavailable values or an undetermined activation mode. Requires read
+    access to sys.configurations in master. Failed, empty or malformed reads
+    return result=False. No settings or services are changed.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt 'sql-lab' win_mssql_configuration.pending instance_name=MSSQLSERVER
+    """
+    failure = {"result": False, "error": _config.READ_ERROR}
+    snapshot = options(instance_name)
+    if snapshot.get("result") is not True or not snapshot.get("options"):
+        return failure
+
+    result = {"result": True, "pending_restart": {}, "pending_dynamic": {}, "unknown": {}}
+    seen = set()
+    required = {"name", "value", "value_in_use", "is_dynamic"}
+    for row in snapshot["options"]:
+        if not isinstance(row, dict) or not required.issubset(row):
+            return failure
+        name = row["name"]
+        if not isinstance(name, str) or not name.strip() or name.casefold() in seen:
+            return failure
+        seen.add(name.casefold())
+        values = {key: row[key] for key in ("value", "value_in_use")}
+        if any(v is not None and type(v) is not int for v in values.values()):
+            return failure
+        dynamic = row["is_dynamic"]
+        if None in values.values():
+            group = "unknown"
+        elif not _config.pending_change(row):
+            continue
+        elif type(dynamic) not in (int, bool) or dynamic not in (0, 1):
+            group = "unknown"
+        else:
+            group = "pending_dynamic" if dynamic else "pending_restart"
+        result[group][name] = values
+    return result
+
+
+def diff(options, instance_name="MSSQLSERVER"):
+    """Compare a nonempty mapping of option names to integers without making changes.
+
+    Requires read access to sys.configurations. Names are case-insensitive;
+    signed decimal strings are accepted. Invalid requests and unavailable
+    metadata return result=False, not a compliance verdict.
+
+    On success, compliant means both configured and active values match,
+    allowing SQL Server's effective memory defaults for a configured zero.
+    Differences use catalog names. Counts for configured and active measure
+    mismatches. Pending counts reflect existing differences between configured
+    and active values; pending_restart counts only non-dynamic ones. All counts
+    cover only the requested options.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt 'sql-lab' win_mssql_configuration.diff options='{"max degree of parallelism": 4}'
+    """
+    import re
+    from collections.abc import Mapping
+
+    if not isinstance(options, Mapping) or not options:
+        return {"result": False, "error": "Expected a nonempty mapping of configuration options"}
+    requested = {}
+    for name, value in options.items():
+        if not isinstance(name, str) or not name.strip() or name.casefold() in requested:
+            return {"result": False, "error": "Expected unique nonblank configuration names"}
+        if type(value) is not int and not (
+            isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value)
+        ):
+            return {"result": False, "error": "SQL Server configuration requires an integer"}
+        requested[name.casefold()] = value
+
+    # The public argument shadows the module's bulk reader.
+    snapshot = globals()["options"](instance_name)
+    failure = {"result": False, "error": _config.READ_ERROR}
+    if not snapshot.get("options"):
+        return failure
+    catalog = {}
+    for row in snapshot["options"]:
+        if not isinstance(row, dict) or not isinstance(row.get("name"), str):
+            return failure
+        key = row["name"].casefold()
+        if key not in requested:
+            continue
+        if key in catalog or any(
+            type(row.get(field)) is not int for field in ("value", "value_in_use", "minimum", "maximum")
+        ):
+            return failure
+        flag = row.get("is_dynamic")
+        if type(flag) not in (int, bool) or flag not in (0, 1) or row["minimum"] > row["maximum"]:
+            return failure
+        catalog[key] = row
+    if requested.keys() != catalog.keys():
+        return {"result": False, "error": "Unknown or inaccessible SQL Server configuration option"}
+
+    differences = {}
+    counts = {"checked": len(requested), "different": 0, "configured": 0, "active": 0,
+              "pending": 0, "pending_restart": 0}
+    for key, row in catalog.items():
+        try:
+            desired = _config.validate_value(row, requested[key])
+        except ValueError:
+            return {"result": False, "error": f"Invalid configuration value for {row['name']}"}
+        pending = _config.pending_change(row)
+        restart = pending and not row["is_dynamic"]
+        configured_matches = row["value"] == desired
+        active_matches = row["value_in_use"] == desired or (configured_matches and not pending)
+        if configured_matches and active_matches:
+            continue
+        differences[row["name"]] = {
+            "desired": desired, "configured": row["value"], "active": row["value_in_use"],
+            "configured_matches": configured_matches, "active_matches": active_matches,
+            "pending": pending, "pending_restart": restart,
+        }
+        counts["different"] += 1
+        counts["configured"] += not configured_matches
+        counts["active"] += not active_matches
+        counts["pending"] += pending
+        counts["pending_restart"] += restart
+    return {"result": True, "compliant": not differences, "counts": counts,
+            "differences": differences}

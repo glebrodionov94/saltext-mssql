@@ -50,3 +50,8 @@ _________________
     win_mssql_role_mod
     win_mssql_database_user_mod
     win_mssql_database_role_mod
+    win_mssql_log_mod
+    win_mssql_session_mod
+    win_mssql_memory_mod
+    win_mssql_maxdop_mod
+    win_mssql_tempdb_mod

@@ -1,8 +1,13 @@
-"""Inspect and manage local SQL Server network configuration without connecting to SQL Server."""
+"""Inspect SQL TCP listeners and manage local SQL Server network configuration."""
 
+from contextlib import closing as _closing
+
+from saltext.mssql.utils import _connection
 from saltext.mssql.utils import _network
 from saltext.mssql.utils import _network_scope
+from saltext.mssql.utils import _odbc
 from saltext.mssql.utils import _platform
+from saltext.mssql.utils import _sql
 
 __virtualname__ = "win_mssql_network"
 
@@ -158,3 +163,39 @@ def set_protocol_settings(settings, instance_id, instance_name="MSSQLSERVER", co
     if result["applied"] is None:
         result["error"] = "Unverified protocol write; inspect inventory and rollback before restart"
     return result
+
+
+_LISTENER_COLUMNS = (
+    "listener_id", "ip_address", "port", "type", "type_desc", "state", "state_desc", "start_time"
+)
+_LISTENER_SQL = (
+    "SELECT " + ", ".join(_LISTENER_COLUMNS) + " FROM sys.dm_tcp_listener_states ORDER BY listener_id"
+)
+
+
+def listeners(instance_name="MSSQLSERVER"):
+    """Return result, instance_name and TCP listeners reported by the local SQL instance.
+
+    Each row includes the listener ID, IP address, port, type and state codes
+    and descriptions, and ISO start time when available. This snapshot does
+    not test reachability or determine whether configuration needs a restart.
+    Requires VIEW SERVER STATE on SQL Server 2019 or VIEW SERVER SECURITY STATE
+    on SQL Server 2022 and later. Failures return result false and a safe error.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_network.listeners instance_name=MSSQLSERVER
+    """
+    try:
+        with _closing(_connection.connect(instance_name, __pillar__)) as session:
+            with _closing(session.cursor()) as cursor:
+                cursor.execute(_LISTENER_SQL)
+                rows = list(_sql.iter_rows(cursor, _LISTENER_COLUMNS))
+    except Exception as exc:
+        error = "Cannot read local SQL Server TCP listeners"
+        if isinstance(exc, _odbc.ODBCError) and exc.classification == "permission_denied":
+            error = "Permission denied reading sys.dm_tcp_listener_states"
+        return {"result": False, "error": error}
+    return {"result": True, "instance_name": instance_name, "listeners": rows}
