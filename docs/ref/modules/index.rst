@@ -26,3 +26,8 @@ _________________
     win_mssql_security_mod
     win_mssql_storage_mod
     win_mssql_windows_mod
+    win_mssql_database_state_mod
+    win_mssql_facts_mod
+    win_mssql_media_mod
+    win_mssql_sizing_mod
+    win_mssql_snapshot_mod

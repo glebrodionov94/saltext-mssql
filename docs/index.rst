@@ -33,6 +33,11 @@ is not proof that a particular deployment has passed a live test.
    topics/instance-settings
    topics/windows-host
    topics/storage
+   topics/snapshots
+   topics/sizing
+   topics/media
+   topics/facts
+   topics/database-state
 
 .. toctree::
    :maxdepth: 1
