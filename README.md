@@ -44,33 +44,39 @@ rejects unresolved SDB references in connection profiles.
 For an isolated onedir trial, use Salt's Python, not the system `py` launcher.
 In a fresh PowerShell session set `$wheel` to the verified local `saltext.mssql`
 wheel, `$target` to a new private directory and `$conf` to an absolute, isolated
-Salt configuration directory (local file and Pillar roots, private cache and logs).
+Salt configuration directory. Use a private `minion` file with a unique ID,
+local file and Pillar roots, isolated cache, logs, PKI and extension modules.
+Verify the resolved paths first. `--local` does not isolate the SQL target.
 Set `$odbcWheel` to a verified `pyodbc` wheel matching Salt's Python and
 architecture. Run outside the checkout; this installs neither a system ODBC
 driver nor packages into the Minion service.
 
 ```powershell
 $python = 'C:\Program Files\Salt Project\Salt\Scripts\python.exe'
-if (!$target -or (Test-Path -LiteralPath $target)) { throw 'Choose a new target' }
-if (!(Test-Path -LiteralPath $conf -PathType Container)) { throw 'Check the private config' }
+if ($target -notmatch '^[A-Za-z]:[\\/]' -or (Test-Path -LiteralPath $target)) { throw 'Choose a new target' }
+if ($conf -notmatch '^[A-Za-z]:[\\/]' -or !(Test-Path -LiteralPath (Join-Path $conf 'minion') -PathType Leaf)) { throw 'Check the private config' }
 & $python -m pip install --no-index --no-deps --target $target $wheel $odbcWheel
 if ($LASTEXITCODE) { throw 'Wheel installation failed' }
 $env:PYTHONPATH = $target
 salt-call --local -c $conf sys.list_functions win_mssql
-salt-call --local -c $conf win_mssql.discover
+salt-call --local -c $conf sys.state_doc win_mssql_database.present
 ```
 
-Stop if discovery fails, the expected local instance is missing or the driver
-is unavailable. `inventory` probes **all** discovered instances. Only run it
-if authorized for all of them. Substitute your exact local instance name below.
+Check both loaders against the [verified wheel](docs/topics/loader-checks.md).
+Stop on a missing function, unexpected package location or failed command.
+Run the following reads one at a time. After discovery, check `result`, the
+local instance ID and the installed driver before connecting. Replace
+`MSSQLSERVER` throughout with the approved local instance name.
 
 ```powershell
-salt-call --local -c $conf win_mssql.inventory max_workers=1
+salt-call --local -c $conf win_mssql.discover
+salt-call --local -c $conf win_mssql.server_info instance_name=MSSQLSERVER
 salt-call --local -c $conf win_mssql.prerequisites instance_name=MSSQLSERVER
 ```
 
-Check the instance's `probe_status`, `server_info`, build and edition, not
-just the outer `result`. Repeat the preflight through the intended Minion
+Check `server` for identity, build and edition. Inspect each relevant
+`requirements` entry: a successful probe is not permission to write. Stop
+on missing or unknown rights. Repeat the preflight through the intended Minion
 before deployment: an interactive login is not the service identity. See
 [installation prerequisites](docs/topics/installation.md) and
 [architecture](docs/topics/architecture.md).
@@ -94,12 +100,13 @@ For a single database, `win_mssql.database_info` retains its separate
 lookup and the `files` key. For a full inventory, replace loops over
 `database_info` with the detailed list above.
 
-To inspect server versions on a multi-instance host, run
+Only if authorized to probe **all** discovered local instances, run
 `salt-call --local -c $conf win_mssql.inventory max_workers=4`. Discovery runs once per
 invocation. Up to four local probes run concurrently with independent
 connections and five-second login and statement timeouts. Results stay in
 discovery order and include per-instance errors. Set `max_workers=1` for
-sequential polling.
+sequential polling, not instance selection. Check each `probe_status` and
+`server_info`; the outer `result` alone does not establish connectivity.
 
 For file growth, limits and default filegroup, use `win_mssql_storage.info`
 on the selected database. Do not copy inventory sizes into a recurring
@@ -124,12 +131,22 @@ lab_database:
     - compatibility_level: 150
 ```
 
+Render first. Check that the only state targets the approved instance and
+unused database name. `present` can alter an existing database.
+
+```powershell
+salt-call --local -c $conf --retcode-passthrough state.show_sls lab_db
+```
+
+Then preview without applying:
+
 ```powershell
 salt-call --local -c $conf --retcode-passthrough state.apply lab_db test=True
 ```
 
-Expect `result: null` and a creation plan; independently confirm the database
-is still absent. Stop on failure or unexpected state. Follow the
+Require `result: null` and `changes.created` naming the fixture. A no-op or
+an update is unexpected here. Independently confirm the database is still
+absent. Preview does not reserve the name. Follow the
 [operations runbook](docs/topics/operations.md) before any apply or cleanup.
 
 ## Recovery planning

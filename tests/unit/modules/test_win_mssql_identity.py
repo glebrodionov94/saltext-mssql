@@ -134,7 +134,8 @@ def language(monkeypatch, **options):
 
 
 def editable(**overrides):
-    return login(**{"requested": "Deutsch", "can_alter": 1, **overrides})
+    return login(**{"requested": "Deutsch", "can_alter": 1,
+                    "create_date": "2025-01-02 03:04:05.000", **overrides})
 
 
 def test_language_preview_apply_repeat(monkeypatch, catalog):
@@ -198,5 +199,61 @@ def test_language_unverified_write_fails_without_replay(monkeypatch, catalog, fa
             default_language="Deutsch", principal_id=400)
     result = language(monkeypatch, test=False, confirm=True)
     assert not result["result"] and "credential-sentinel" not in str(result)
+    writer.execute.assert_called_once()
+    writer.close.assert_called_once()
+
+
+@pytest.mark.parametrize("created", [None, "", "2025-01-02 03:04:06.000"])
+def test_language_creation_pin(monkeypatch, catalog, created):
+    # A recreated login can reuse both the principal ID and the supplied SID.
+    catalog.rows = [editable()]
+    writer = catalog.cursor.return_value
+    writer.nextset.return_value = False
+    writer.execute.side_effect = lambda *_: catalog.rows[0].update(
+        default_language="Deutsch", create_date=created)
+    result = language(monkeypatch, test=False, confirm=True)
+    assert result["result"] is False and "changes" not in result
+    writer.execute.assert_called_once()
+    sql, params = writer.execute.call_args.args
+    assert "p.create_date" in sql and editable()["create_date"] in params
+    assert len(catalog.reads) == 2
+    assert all("p.create_date" in query for query, _ in catalog.reads)
+
+
+@pytest.mark.parametrize("created", [None, "", 1])
+def test_language_requires_creation_before_ddl(monkeypatch, catalog, created):
+    catalog.rows = [editable(create_date=created)]
+    catalog.cursor.return_value.nextset.return_value = False
+    assert language(monkeypatch, test=False, confirm=True)["result"] is False
+    catalog.cursor.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["name", "language"])
+def test_language_encoding_failure_is_sanitized(monkeypatch, catalog, field, caplog):
+    result = language(monkeypatch, test=False, confirm=True, **{field: "sentinel\ud800"})
+    assert result["result"] is False and "sentinel" not in str(result) + caplog.text
+    catalog.open.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["execute", "nextset", "missing", "sid", "driver"])
+def test_language_uncertain_write_requires_inspection(monkeypatch, catalog, failure, caplog):
+    catalog.rows = [editable()]
+    writer = catalog.cursor.return_value
+    writer.nextset.return_value = False
+    error = RuntimeError("credential-sentinel")
+    if failure in ("execute", "nextset"):
+        getattr(writer, failure).side_effect = error
+    elif failure == "missing":
+        writer.execute.side_effect = lambda *_: catalog.rows.clear()
+    elif failure == "sid":
+        writer.execute.side_effect = lambda *_: catalog.rows[0].update(
+            default_language="Deutsch", sid="0x" + "11" * 16)
+    else:
+        reads = Mock(side_effect=[{"rows": catalog.rows}, error])
+        monkeypatch.setattr(_sql, "execute_query", reads)
+    result = language(monkeypatch, test=False, confirm=True)
+    assert result["result"] is False and "changes" not in result
+    assert "credential-sentinel" not in str(result) + caplog.text
+    assert "inspect before retrying" in result["error"]
     writer.execute.assert_called_once()
     writer.close.assert_called_once()

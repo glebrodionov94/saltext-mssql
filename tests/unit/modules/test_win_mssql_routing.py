@@ -57,7 +57,7 @@ def test_standalone_stops_at_capabilities(api, caps):
 @pytest.fixture
 def catalog():
     def row(source, priority=None, target=None):
-        return dict(group_id="group-1", name="SalesAG", local_role="PRIMARY",
+        return dict(catalog_rows=5, group_id="group-1", name="SalesAG", local_role="PRIMARY",
                     local_id="r1", basic_features=False, is_distributed=False,
                     is_contained=0, cluster_type=0, dtc_support=False, db_failover=True,
                     replica_id=f"r{source}", replica_server_name=f"SQL0{source}",
@@ -89,9 +89,15 @@ def test_inventory_groups_tied_priorities_and_preserves_fallback(api, caps, cata
     assert "sys.availability_read_only_routing_lists" in sql and "g.is_contained" not in sql
 
 
-def test_local_absence_is_distinct_from_failed_read(api, caps):
+def absent(catalog, major=15):
+    row = dict.fromkeys(catalog[0])
+    row.update(catalog_rows=0, is_contained=0 if major < 16 else None)
+    return [row]
+
+
+def test_local_absence_is_distinct_from_failed_read(api, caps, catalog):
     caps.update(major=16)
-    calls = record(api, [caps], [{"performance_state": 1}], [])
+    calls = record(api, [caps], [{"performance_state": 1}], absent(catalog, 16))
     result = api.info("SalesAG")
     assert result == {"result": True, "exists": False, "status": "absent"}
     assert "g.is_contained" in calls[-1][0]
@@ -243,7 +249,7 @@ def test_validate_routes_after_merging_all_requested_options(api, caps, catalog)
 def test_nonprimary_absent_disabled_and_failed_inventory_are_not_noops(api, caps, catalog):
     for row in catalog:
         row["local_role"] = "SECONDARY"
-    record(api, [caps], catalog, [caps], catalog, [caps], [], [{**caps, "hadr": 0}],
+    record(api, [caps], catalog, [caps], catalog, [caps], absent(catalog), [{**caps, "hadr": 0}],
            RuntimeError("secret-42"))
     assert api.info("SalesAG")["local_role"] == "SECONDARY"
     for _ in range(4):
