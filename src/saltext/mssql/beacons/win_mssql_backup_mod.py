@@ -1,10 +1,7 @@
 """Beacon for stale or missing native SQL Server backups."""
 from __future__ import annotations
-import logging
-from datetime import datetime, timezone
 from saltext.mssql.utils._platform import is_windows
 
-log = logging.getLogger(__name__)
 __virtualname__ = "win_mssql_backup"
 
 def __virtual__():
@@ -31,62 +28,55 @@ def validate(config):
         return False, "Backup age thresholds must be integer seconds"
     return True, "Valid win_mssql_backup configuration"
 
-def _as_utc(value):
-    if not value:
-        return None
-    if isinstance(value, datetime):
-        parsed = value
-    else:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=datetime.now().astimezone().tzinfo)
-    return parsed.astimezone(timezone.utc)
+def _transition(events, instance, database, kind, status, recover, **details):
+    key = f"win_mssql_backup:{(instance, database, kind)!r}"
+    previous = __context__.get(key)
+    __context__[key] = status
+    if previous == status or (status == "healthy" and (previous is None or not recover)):
+        return
+    events.append({
+        "tag": f"{instance}/{database or '*'}/{kind.lower()}/{status}",
+        "instance_name": instance, "database_name": database, "backup_type": kind,
+        "status": status, "previous_status": previous, **details,
+    })
+
 
 def beacon(config):
-    """Emit transitions when Full or Log backup age exceeds configured limits."""
+    """Emit independent Full and Log incidents, preserving them across failed reads."""
     options = {}
     for item in config:
         if isinstance(item, dict):
             options.update(item)
     instance = options.get("instance_name", "MSSQLSERVER")
     database = options.get("database_name")
-    full_limit = int(options.get("full_max_age", 86400))
-    log_limit = int(options.get("log_max_age", 1800))
-    emit_recovery = bool(options.get("emit_recovery", True))
+    recover = options.get("emit_recovery", True)
+    events = []
     try:
-        result = __salt__["win_mssql.backup_history"](
-            database_name=database, instance_name=instance, limit=500
-        )
-        if not result.get("result"):
-            raise RuntimeError(result.get("error", "Unable to read SQL Server backup history"))
-        now = datetime.now(timezone.utc)
-        events = []
-        backups = result.get("backups", [])
-        for backup_type, limit in (("Full", full_limit), ("Log", log_limit)):
-            matches = [row for row in backups if row.get("backup_type") == backup_type]
-            latest = max(matches, key=lambda row: row.get("backup_finish_date") or "", default=None)
-            finished = _as_utc(latest.get("backup_finish_date")) if latest else None
-            age = int((now - finished).total_seconds()) if finished else None
-            status = "missing" if finished is None else ("stale" if age > limit else "healthy")
-            key = f"win_mssql_backup:{instance}:{database or '*'}:{backup_type}"
-            previous = __context__.get(key)
-            __context__[key] = status
-            if previous == status or (previous is None and status == "healthy"):
-                continue
-            if status == "healthy" and not emit_recovery:
-                continue
-            events.append({
-                "tag": f"{instance}/{database or '*'}/{backup_type.lower()}/{status}",
-                "instance_name": instance,
-                "database_name": database,
-                "backup_type": backup_type,
-                "status": status,
-                "previous_status": previous,
-                "age_seconds": age,
-                "max_age_seconds": limit,
-                "last_backup": latest.get("backup_finish_date") if latest else None,
-            })
+        result = __salt__["win_mssql.backup_freshness"](database_name=database, instance_name=instance)
+        rows = result.get("databases")
+        if not result.get("result") or not isinstance(rows, list):
+            raise ValueError("History unavailable")
+    except Exception:
+        _transition(events, instance, database, "History", "unavailable", recover)
         return events
-    except Exception as exc:
-        log.warning("Unable to evaluate SQL Server backup beacon: %s", exc)
-        return []
+    _transition(events, instance, database, "History", "healthy", recover)
+    if database and not rows:
+        _transition(events, instance, database, "Database", "unavailable", recover)
+    for row in rows:
+        name = row["database_name"]
+        model = row["recovery_model"]
+        online = row["state"] == "ONLINE" and model in ("FULL", "BULK_LOGGED", "SIMPLE")
+        _transition(events, instance, name, "Database", "healthy" if online else "unavailable", recover)
+        if not online:
+            continue
+        for kind, default in (("Full", 86400), ("Log", 1800)):
+            if kind == "Log" and model == "SIMPLE":
+                _transition(events, instance, name, kind, "healthy", recover, reason="not_applicable")
+                continue
+            prefix = kind.lower()
+            limit = int(options.get(prefix + "_max_age", default))
+            age = row[prefix + "_age"]
+            status = "missing" if age is None else ("stale" if age > limit else "healthy")
+            _transition(events, instance, name, kind, status, recover, age_seconds=age,
+                        max_age_seconds=limit, last_backup=row[prefix + "_finish"])
+    return events

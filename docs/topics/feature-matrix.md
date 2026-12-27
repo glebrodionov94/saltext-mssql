@@ -63,7 +63,7 @@ not count as implementation.
 | Beacon | Current coverage |
 |---|---|
 | `win_mssql_connection` | Local connectivity transitions |
-| `win_mssql_backup` | Full and log backup age transitions |
+| `win_mssql_backup` | [Per-database backup transitions](#backup-freshness-beacon) |
 | `win_mssql_s3` | S3 backup recency from SQL Server `msdb` history only; no S3 API calls |
 | `win_mssql_agent` | SQL Agent job failure transitions |
 
@@ -111,3 +111,25 @@ salt 'sql-lab' win_mssql_backup.rotate_s3_credential profile=lab name=s3://store
 
 This issues ALTER CREDENTIAL, never drop/create. SQL exposes only metadata;
 readback cannot prove key validity. Do not retry an uncertain write blindly.
+
+## Backup freshness beacon
+
+`win_mssql.backup_freshness` returns one row per visible user database
+(SQL Server 2017+). The beacon no longer uses a global history window.
+System databases (IDs 1–4) and snapshots are excluded. Grant visibility of
+recovery metadata and msdb history. Only completed, non-damaged, non-copy-only
+full and log sets for the current name and database GUID count. Renaming a
+database starts a new monitoring scope. Local SQL clock ages are in seconds;
+only ages strictly above `full_max_age` (86400) or `log_max_age` (1800) are
+stale. SIMPLE skips log checks; switching to SIMPLE clears an existing log
+incident with reason `not_applicable`. FULL and BULK_LOGGED require both.
+
+Tag suffixes are `INSTANCE/DATABASE/full|log/missing|stale|healthy`,
+`INSTANCE/DATABASE/database/unavailable|healthy` for offline, unknown or
+explicitly requested but invisible databases, and
+`INSTANCE/SCOPE/history/unavailable|healthy` for query failures (`*` for
+all databases, otherwise the configured `database_name`). Use the exact
+catalog spelling when filtering. Unavailability suspends age checks without
+clearing them. Only transitions emit; initial healthy states are silent.
+Set `emit_recovery: false` to suppress healthy transitions. A healthy age
+does not verify the backup media or prove restore readiness.
