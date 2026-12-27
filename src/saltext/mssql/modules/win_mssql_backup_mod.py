@@ -5,7 +5,7 @@ import ntpath
 import re
 from typing import Any
 from saltext.mssql.utils._connection import connect
-from saltext.mssql.utils import _connection
+from saltext.mssql.utils import _connection, _restore
 from saltext.mssql.utils._discovery import s3_capability as _s3_capability
 from saltext.mssql.utils._platform import is_windows
 from saltext.mssql.utils._sql import execute_query, quote_identifier
@@ -51,20 +51,39 @@ def capabilities(instance_name="MSSQLSERVER"):
             "s3_status": "unavailable", "s3_backup_supported": False}
 
 
+class _MediaRefusal(ValueError):
+    """Only locally defined validation messages are safe to disclose."""
+
+
+def _media_failure(operation, exc, **fields):
+    # ODBC exceptions can contain the entire statement, including media URLs.
+    error = str(exc) if isinstance(exc, _MediaRefusal) else f"Native {operation} failed"
+    log.warning("Native %s failed: %s", operation, error)
+    return {"result": False, "error": error, **fields}
+
+
 def _device(destination, instance_name):
     if not isinstance(destination, str) or not destination.strip():
-        raise ValueError("destination must be a non-empty path or s3:// URL")
+        raise _MediaRefusal("destination must be a non-empty path or s3:// URL")
     if destination.lower().startswith("s3://"):
-        capability = capabilities(instance_name)
-        if not capability.get("result"):
-            raise RuntimeError(capability.get("error", "Unable to detect S3 capability"))
-        if not capability.get("s3_backup_supported"):
-            raise RuntimeError(capability.get("reason") or "Native S3 backup is unsupported")
         if len(destination) > 259:
-            raise ValueError("SQL Server S3 backup URL cannot exceed 259 characters")
+            raise _MediaRefusal("SQL Server S3 backup URL cannot exceed 259 characters")
+        try:
+            _restore._url("s3://" + destination[5:])
+        except _restore.Refusal:
+            raise _MediaRefusal("Invalid native S3 URL") from None
+        capability = capabilities(instance_name)
+        if capability.get("result") is not True:
+            raise _MediaRefusal("Unable to detect S3 capability")
+        if capability.get("s3_backup_supported") is not True:
+            raise _MediaRefusal("Native S3 backup is unsupported")
         return "URL", destination
     if not ntpath.isabs(destination):
-        raise ValueError("Disk backup destination must be an absolute Windows path")
+        raise _MediaRefusal("Disk backup destination must be an absolute Windows path")
+    # ntpath also treats protocol-relative URLs as absolute UNC paths.
+    disk = destination.removeprefix("\\\\?\\")
+    if re.search(r"[?\x00-\x1f]", disk) or re.match(r"//(?:[^/]*@|.*#)", disk):
+        raise _MediaRefusal("Invalid Windows backup path")
     return "DISK", destination
 
 def backup_database(name, destination, backup_type="full", instance_name="MSSQLSERVER",
@@ -74,12 +93,14 @@ def backup_database(name, destination, backup_type="full", instance_name="MSSQLS
     S3 uses only SQL Server's built-in S3 connector. No external uploader is used.
     """
     try:
+        if not isinstance(checksum, bool):
+            raise _MediaRefusal("checksum must be a boolean")
         device_type, path = _device(destination, instance_name)
         backup_type = str(backup_type).lower()
         if backup_type not in {"full", "differential", "log"}:
-            raise ValueError("backup_type must be full, differential, or log")
+            raise _MediaRefusal("backup_type must be full, differential, or log")
         if copy_only and backup_type != "full":
-            raise ValueError("copy_only is supported only for full backups")
+            raise _MediaRefusal("copy_only is supported only for full backups")
         options = []
         if backup_type == "differential":
             options.append("DIFFERENTIAL")
@@ -99,8 +120,7 @@ def backup_database(name, destination, backup_type="full", instance_name="MSSQLS
         return {"result": True, "database": name, "backup_type": backup_type,
                 "destination": destination, "destination_type": device_type, **result}
     except Exception as exc:
-        log.warning("Native backup failed for database %s: %s", name, exc)
-        return {"result": False, "error": str(exc), "database": name, "destination": destination}
+        return _media_failure("backup", exc, database=name)
 
 def restore_database(name, source, instance_name="MSSQLSERVER", restore_type="full",
                      replace=False, no_recovery=False, checksum=True, stop_at=None,
@@ -108,18 +128,18 @@ def restore_database(name, source, instance_name="MSSQLSERVER", restore_type="fu
     """Restore only with explicit consent. Only full restores allow replacement."""
     try:
         if confirm is not True:
-            raise ValueError("Restoring a database requires confirm=True")
+            raise _MediaRefusal("Restoring a database requires confirm=True")
         for flag, value in (("replace", replace), ("no_recovery", no_recovery), ("checksum", checksum)):
             if not isinstance(value, bool):
-                raise ValueError(f"{flag} must be a boolean")
+                raise _MediaRefusal(f"{flag} must be a boolean")
         device_type, path = _device(source, instance_name)
         restore_type = str(restore_type).lower()
         if restore_type not in {"full", "differential", "log"}:
-            raise ValueError("restore_type must be full, differential, or log")
+            raise _MediaRefusal("restore_type must be full, differential, or log")
         if stop_at is not None and restore_type != "log":
-            raise ValueError("stop_at is valid only for transaction-log restores")
+            raise _MediaRefusal("stop_at is valid only for transaction-log restores")
         if replace and restore_type != "full":
-            raise ValueError("replace is valid only for full restores")
+            raise _MediaRefusal("replace is valid only for full restores")
         options = []
         if replace:
             options.append("REPLACE")
@@ -138,12 +158,13 @@ def restore_database(name, source, instance_name="MSSQLSERVER", restore_type="fu
         result = _run(sql, instance_name, timeout)
         return {"result": True, "database": name, "source": source, **result}
     except Exception as exc:
-        log.warning("Native restore failed for database %s: %s", name, exc)
-        return {"result": False, "error": str(exc), "database": name, "source": source}
+        return _media_failure("restore", exc, database=name)
 
 def verify_backup(source, instance_name="MSSQLSERVER", checksum=True, timeout=0):
     """Run RESTORE VERIFYONLY using SQL Server's native backup engine."""
     try:
+        if not isinstance(checksum, bool):
+            raise _MediaRefusal("checksum must be a boolean")
         device_type, path = _device(source, instance_name)
         sql = f"RESTORE VERIFYONLY FROM {device_type} = {_sql_literal(path)}"
         if checksum:
@@ -151,8 +172,7 @@ def verify_backup(source, instance_name="MSSQLSERVER", checksum=True, timeout=0)
         result = _run(sql, instance_name, timeout)
         return {"result": True, "verified": True, "source": source, **result}
     except Exception as exc:
-        log.warning("Native backup verification failed for %s: %s", source, exc)
-        return {"result": False, "verified": False, "error": str(exc), "source": source}
+        return _media_failure("backup verification", exc, verified=False)
 
 def credential_info(name, instance_name="MSSQLSERVER"):
     """Inspect SQL Server credential metadata without exposing its secret."""

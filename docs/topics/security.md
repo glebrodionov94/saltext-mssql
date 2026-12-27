@@ -64,6 +64,24 @@ certificate and account permissions locally. After a statement or commit error,
 verify the actual outcome before retrying. Do not enable ODBC tracing or share
 Pillar, renderer or secret-provider diagnostics to troubleshoot a job.
 
+Keep compiler logs private. Salt 3008.2 can log **rendered Pillar values** at
+DEBUG and include the template, SDB URI and provider exception in a render
+error even at CRITICAL. Do not enable debug or trace logging on the compiler.
+Require providers to omit secrets from exceptions. The extension cannot
+redact diagnostics emitted before it receives Pillar. When Pillar contains
+`_errors`, `win_mssql.ping` reports `Pillar compilation failed` without
+attempting Windows authentication or opening ODBC.
+
+`tests/unit/test_sdb_integration.py` compiles a private `top.sls` and the
+profile above with `file_client: local`, `fixture: {driver: env}` and the URI
+`sdb://fixture/SALTEXT_MSSQL_FIXTURE_PASSWORD`. The environment variable is
+synthetic and process-local. One strict lookup supplies repeated probes;
+missing, empty and unresolved results and an SDB error stop before ODBC.
+The recording driver echoes the connection string in an exception. The test
+checks execution results and logs, a Salt connectivity beacon event packed
+and unpacked in memory, and the loaded returner JSONL file. This does not
+exercise a live SQL connection, Vault or delivery to a master.
+
 `tests/unit/test_connection_security.py` exercises Salt Jinja, YAML and
 `sdb.get` with a synthetic backend and recording ODBC driver. It checks one
 lookup per render across repeated probes, rejection of unusable results,
@@ -71,6 +89,15 @@ execution returns, database previews, logs, connectivity events and the JSONL
 summary. Separate fixtures inject PowerShell failures in host TLS and report
 server inventory. These checks do not qualify a live Vault deployment, a Salt
 event bus, or third-party logging and returners.
+
+## Native backup media
+
+Use a local absolute Windows path, a reviewed UNC path or a supported native
+S3 URL. Configure S3 credentials separately. Never put tokens, passwords or
+signed query strings in paths, URLs or Salt arguments. Successful calls can
+include the validated media location; failures omit it and suppress provider
+exception text. Use literal booleans for `checksum` (default `true`).
+`verify_backup` runs `RESTORE VERIFYONLY` and is not a recovery test.
 
 ## Destructive operations
 

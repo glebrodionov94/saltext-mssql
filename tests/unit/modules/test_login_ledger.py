@@ -1,0 +1,132 @@
+"""Login execution contracts against an in-memory catalog and a recording DDL cursor."""
+
+import sqlite3
+from unittest.mock import Mock
+
+import pytest
+
+from saltext.mssql.modules import win_mssql_security_mod as security
+
+
+@pytest.fixture
+def connect(monkeypatch):
+    stub = Mock()
+    monkeypatch.setattr(security, "__pillar__", {}, raising=False)
+    monkeypatch.setattr(security, "connect", stub)
+    return stub
+
+
+@pytest.fixture
+def catalog(connect):
+    # Exercise the actual projections, joins and filters, not SQL Server permissions.
+    db = sqlite3.connect(":memory:")
+    db.executescript(r"""
+        ATTACH DATABASE ':memory:' AS sys;
+        CREATE TABLE sys.server_principals (
+            principal_id, name, type, type_desc, is_disabled,
+            default_database_name DEFAULT 'master', create_date, modify_date
+        );
+        INSERT INTO sys.server_principals (principal_id, name, type, type_desc, is_disabled)
+        VALUES (1, 'app''s', 'S', 'SQL_LOGIN', 1),
+               (2, 'LAB\user', 'U', 'WINDOWS_LOGIN', 0),
+               (3, 'LAB\team', 'G', 'WINDOWS_GROUP', 0),
+               (4, 'operators', 'R', 'SERVER_ROLE', 0),
+               (5, '##internal##', 'S', 'SQL_LOGIN', 0);
+        CREATE TABLE sys.sql_logins (
+            principal_id, is_policy_checked, is_expiration_checked, password_hash
+        );
+        INSERT INTO sys.sql_logins VALUES (1, 1, 0, 'not-for-inventory');
+    """)
+    connect.return_value = db
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def test_login_list_filters_principals_and_reports_disabled_types(catalog, connect):
+    result = security.login_list(instance_name="LAB")
+    connect.assert_called_once_with("LAB", {}, 5, "master")
+    assert result["result"] is True
+    assert [(r["name"], r["login_type"], r["is_disabled"]) for r in result["logins"]] == [
+        (r"LAB\team", "WINDOWS_GROUP", 0),
+        (r"LAB\user", "WINDOWS_LOGIN", 0),
+        ("app's", "SQL_LOGIN", 1),
+    ]
+
+
+def test_login_info_reports_disabled_sql_login_without_password(catalog, connect):
+    result = security.login_info("app's", instance_name="LAB")
+    connect.assert_called_once_with("LAB", {}, 5, "master")
+    assert result == {
+        "result": True,
+        "exists": True,
+        "login": {
+            "name": "app's",
+            "login_type": "SQL_LOGIN",
+            "is_disabled": 1,
+            "default_database_name": "master",
+            "create_date": None,
+            "modify_date": None,
+            "is_policy_checked": 1,
+            "is_expiration_checked": 0,
+        },
+    }
+
+
+def test_login_info_reports_enabled_windows_login(catalog):
+    result = security.login_info(r"LAB\user")
+    assert result["result"] is True and result["exists"] is True
+    assert result["login"]["login_type"] == "WINDOWS_LOGIN"
+    assert result["login"]["is_disabled"] == 0
+    assert result["login"]["is_policy_checked"] is None
+
+
+def test_login_info_name_match_can_be_a_server_role(catalog):
+    # Unlike login_list, exists alone is not a login-type assertion.
+    result = security.login_info("operators")
+    assert result["result"] is True and result["exists"] is True
+    assert result["login"]["login_type"] == "SERVER_ROLE"
+
+
+def test_login_info_no_visible_match(catalog):
+    assert security.login_info("unseen") == {"result": True, "exists": False, "login": None}
+
+
+@pytest.mark.parametrize("lookup", [security.login_info, security.login_list])
+def test_login_catalog_denial_is_not_absence(connect, lookup):
+    connect.return_value.cursor.return_value.execute.side_effect = PermissionError("catalog denied")
+    result = lookup("app's") if lookup is security.login_info else lookup()
+    assert result == {"result": False, "error": "catalog denied"}
+    connect.return_value.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("options", [{}, {"confirm": False}, {"confirm": 1}, {"confirm": "True"}])
+def test_set_login_enabled_requires_literal_confirmation(connect, enabled, options):
+    result = security.set_login_enabled("app", enabled=enabled, **options)
+    assert result["result"] is False and "confirm=True" in result["error"]
+    connect.assert_not_called()
+
+
+@pytest.mark.parametrize("enabled", [None, 0, 1, "False", "True"])
+def test_set_login_enabled_rejects_non_boolean(connect, enabled):
+    result = security.set_login_enabled("app", enabled=enabled, confirm=True)
+    assert result["result"] is False and "enabled must be a boolean" in result["error"]
+    connect.assert_not_called()
+
+
+@pytest.mark.parametrize("enabled, action", [(True, "ENABLE"), (False, "DISABLE")])
+def test_set_login_enabled_confirmed_alter(connect, enabled, action):
+    cursor = connect.return_value.cursor.return_value
+    cursor.rowcount = -1
+    cursor.nextset.return_value = None
+    result = security.set_login_enabled(
+        "app]login", enabled=enabled, instance_name="LAB", confirm=True
+    )
+    assert result["result"] is True and result["enabled"] is enabled
+    assert result["name"] == "app]login"
+    connect.assert_called_once_with("LAB", {}, 15, "master")
+    cursor.execute.assert_called_once_with(f"ALTER LOGIN [app]]login] {action}")
+    cursor.close.assert_called_once_with()
+    connect.return_value.close.assert_called_once_with()
