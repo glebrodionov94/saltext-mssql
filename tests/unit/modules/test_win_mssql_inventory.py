@@ -174,7 +174,7 @@ class InstanceInventoryTests(unittest.TestCase):
         self.odbc.connect.side_effect = probe
         items = api.inventory(max_workers=2)["instances"]
         self.assertEqual([x["name"] for x in items], ["SQL01", "SQL02", "SQL03"])
-        self.assertEqual(items[0]["error"], "offline")
+        self.assertEqual(items[0]["error"], "SQL Server metadata probe unavailable")
         self.assertEqual(items[1]["server_info"], {"edition": "Standard"})
         self.assertIsNone(items[2]["error"])
 

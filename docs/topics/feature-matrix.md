@@ -43,6 +43,7 @@ declaring each row complete.
 | SqlScriptQuery | `win_mssql.query` | Initial implementation |
 | SqlSecureConnection | `win_mssql_secure_connection.managed/absent` | [Initial implementation](windows-host.md) |
 | SqlServiceAccount | `win_mssql_service_account.managed` | [Initial implementation](windows-host.md) |
+| Local inventory | win_mssql grain / discover / inventory | [Local facts and live probes](#local-inventory) |
 | SqlSetup | Excluded: installs SQL Server Database Engine | Excluded by design |
 | Windows service status/control | `win_mssql_windows.service_status/service_control`, `win_mssql_service.running/stopped` | Initial implementation |
 | SqlTraceFlag | `win_mssql_trace_flag.managed` | [Initial implementation](instance-settings.md) |
@@ -133,3 +134,23 @@ catalog spelling when filtering. Unavailability suspends age checks without
 clearing them. Only transitions emit; initial healthy states are silent.
 Set `emit_recovery: false` to suppress healthy transitions. A healthy age
 does not verify the backup media or prove restore readiness.
+
+## Local inventory
+
+`grains.get win_mssql` provides registry identities, setup version/build,
+edition, installed feature tokens, local service state, enabled protocols,
+TCP IPAll settings and system DLL file versions for Microsoft ODBC 17/18.
+These are configured endpoints, not connectivity checks. The grain never
+opens SQL connections or enumerates databases. Its process-local snapshot
+expires after 60 seconds; Salt still controls when grains are collected.
+Refresh grains after expiry or use `salt-call --local win_mssql.discover`
+for an immediate uncached local snapshot. `win_mssql.inventory` also probes
+live SQL metadata; live values supersede setup values when available.
+
+`installed: false` means no registered instance; `null` with `status:
+unavailable` means discovery failed. Missing optional facts are null.
+`driver_status` describes supported Microsoft drivers, not legacy entries.
+A failed SQL probe retains local facts with `probe_status: unavailable`.
+`s3_status` is supported, unsupported or unknown from version and edition;
+unknown never authorizes S3. The backup provider checks live metadata and
+returns unavailable if it cannot be read. Capability is not proof of access.

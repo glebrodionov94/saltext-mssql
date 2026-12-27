@@ -11,6 +11,7 @@ from saltext.mssql.utils import _availability
 from saltext.mssql.utils import _ha
 from saltext.mssql.utils import _ha_service
 from saltext.mssql.utils._connection import connect
+from saltext.mssql.utils._discovery import snapshot as _snapshot, s3_capability as _s3_capability
 from saltext.mssql.utils._discovery import discover_instances, installed_odbc_drivers
 from saltext.mssql.utils._platform import is_windows
 from saltext.mssql.utils._sql import execute_query, iter_rows as _iter_rows
@@ -44,10 +45,10 @@ def discover():
 
         salt-call --local win_mssql.discover
     """
-    try:
-        return {"result": True, "instances": discover_instances(), "odbc_drivers": installed_odbc_drivers()}
-    except Exception as exc:
-        return _error(exc)
+    data = _snapshot(discover_instances, installed_odbc_drivers)
+    if data["installed"] is None:
+        return {**data, "result": False, "error": "Local instance discovery unavailable"}
+    return {**data, "result": True}
 
 def ping(instance_name="MSSQLSERVER", timeout=5):
     """
@@ -102,8 +103,9 @@ def _server_info(instance_name, pillar, drivers=None):
             conn.timeout = 5
             rows = execute_query(conn, sql)["rows"]
         return {"result": True, "instance_name": instance_name, "server": rows[0] if rows else {}}
-    except Exception as exc:
-        return _error(exc)
+    except Exception:
+        log.warning("SQL Server metadata probe unavailable")
+        return {"result": False, "error": "SQL Server metadata probe unavailable"}
 
 
 _DATABASE_COLUMNS = """
@@ -402,14 +404,23 @@ def inventory(max_workers=4):
 
     def inspect_instance(item):
         info = _server_info(item["name"], pillar, drivers)
-        return {**item, "server_info": info.get("server"), "error": info.get("error")}
+        server = info.get("server")
+        details = {**item, "server_info": server, "error": info.get("error"),
+                   "probe_status": "available" if server else "unavailable"}
+        if server:
+            details.update(_s3_capability(server))
+            for key in ("product_version", "edition"):
+                if server.get(key):
+                    details[key] = server[key]
+            details["build"] = details.get("product_version")
+        return details
 
     if len(items) == 1 or max_workers == 1:
         instances = [inspect_instance(item) for item in items]
     else:
         with ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
             instances = list(pool.map(inspect_instance, items))
-    return {"result": True, "instances": instances, "odbc_drivers": drivers}
+    return {**result, "instances": instances}
 
 
 def always_on(instance_name="MSSQLSERVER", enabled=None, allow_disable=False, confirm=False, test=False):
