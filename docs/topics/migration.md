@@ -72,7 +72,7 @@ only against approved targets, following the [runbook](operations.md).
 | SqlSetup, remote nodes | No engine install, upgrade, patch, repair or uninstall; no remote SQL or PowerShell Remoting. Provision hosts separately. |
 | SqlLogin, SqlDatabaseUser, SqlRole, SqlDatabaseRole | [Principal states](principals.md) reconcile explicit login defaults and SQL policy, user mappings, schema, role ownership and direct membership. Omitted properties stay unmanaged on existing objects. Enabling a login is separate. A password profile is for creation, not rotation. Review `allow_remap`, `allow_remove` and `allow_drop` separately. |
 | SqlPermission and related scopes | [Direct rows](permissions.md), not effective rights. Additive by default. Exact replacement requires all three lists and `allow_revoke: true`; delegation changes may need `allow_cascade: true`. Review downstream effects separately. |
-| SqlScriptQuery, SqlScript | [SQL calls](query.md) do not implement Get/Test/Set. `win_mssql.query` accepts a restricted SELECT under `saltext_mssql_reader` in the exact database. Provision that user and scoped rights first. Never substitute `win_mssql.execute` on refusal: it runs immediately as the connection login with `confirm=True`. |
+| SqlScriptQuery, SqlScript | [Bound script markers](scripts.md) support a limited Get/Test/Set contract, not arbitrary batches. For [SQL calls](query.md), `win_mssql.query` accepts a restricted SELECT under `saltext_mssql_reader` in the exact database. Provision that user and scoped rights first. Never substitute `win_mssql.execute` on refusal: it runs immediately as the connection login with `confirm=True`. |
 | SqlAlwaysOnService, SqlAG, SqlWaitForAG | [Stage by current role](always-on.md). Visibility and role checks do not prove synchronization. No automatic failover, database copy or cluster provisioning. |
 | SqlReplication, SqlRS, SqlRSSetup | [Dedicated local distribution and standalone reporting](distribution-reporting.md) only. No subscription reconciliation, shared Distributor, report scale-out or adoption of existing catalogs. |
 | Files and filegroups | [Storage](storage.md) is a separate state on an existing database. Map logical names to local paths and explicit sizes. No shrink, rename or relocation. Omission does not delete files. |
@@ -94,6 +94,11 @@ for example `win_mssql_agent_job.step_present`, not a nested function path.
 | [Sizing preview](sizing.md) | `win_mssql_sizing` | - |
 | [Snapshots and isolation](snapshots.md) | `win_mssql_snapshot` | `win_mssql_snapshot` |
 | [Database transitions](database-state.md) | `win_mssql_database_state` | `win_mssql_database_state` |
+| [Disabled FILE audit settings](audit-options.md) | `win_mssql_audit_options` | `win_mssql_audit_options` |
+| [FCI owner preflight](fci.md) | `win_mssql_fci` | - |
+| [Signing principals and login language](identity.md) | `win_mssql_identity` | `win_mssql_identity` |
+| [Scoped database settings](database-options.md) | `win_mssql_database_options` | `win_mssql_database_options` |
+| [Bound SQL markers](scripts.md) | `win_mssql_script` | `win_mssql_script` |
 | [Files and filegroups](storage.md) | `win_mssql_storage` | `win_mssql_storage` |
 | [Options](configuration.md) | `win_mssql_configuration` | `win_mssql_configuration`, `win_mssql_memory`, `win_mssql_maxdop` |
 | [Instance settings](instance-settings.md) | `win_mssql_instance`, `win_mssql_database_mail` | `win_mssql_alias`, `win_mssql_database_default_location`, `win_mssql_trace_flag`, `win_mssql_database_mail` |
