@@ -1,6 +1,7 @@
 """Beacon for failed SQL Server Agent jobs."""
 from __future__ import annotations
 import logging
+from uuid import UUID
 from saltext.mssql.utils import _monitoring
 from saltext.mssql.utils._platform import is_windows
 
@@ -46,9 +47,16 @@ def beacon(config):
         name = job.get("name")
         if not isinstance(name, str) or not name.strip():
             continue
-        jobs[name] = None if name in jobs else job
+        job_id = job.get("job_id")
+        if not isinstance(job_id, str):
+            continue
+        try:
+            job_id = str(UUID(job_id))
+        except ValueError:
+            continue
+        jobs[job_id] = None if job_id in jobs else job
     events = []
-    for name, job in jobs.items():
+    for job_id, job in jobs.items():
         if job is None:  # Conflicting outcomes for one identity.
             continue
         enabled = job.get("enabled")
@@ -59,16 +67,16 @@ def beacon(config):
         status = job.get("last_run_status")
         if type(status) is not int or status not in (0, 1):
             continue
-        key = f"win_mssql_agent:{(scope, instance, name)!r}"
+        key = f"win_mssql_agent:{(scope, instance, job_id)!r}"
         if status == 1:
             __context__.pop(key, None)
         elif key not in __context__:
             __context__[key] = "failed"
+            name = job["name"]
             events.append({
                 "tag": f"{instance}/job/{name}/failed",
                 "instance_name": instance,
                 "job_name": name,
                 "last_run_status": status,
-                "last_run_message": job.get("last_run_message"),
             })
     return events
