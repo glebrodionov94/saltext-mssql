@@ -67,3 +67,4 @@ _________
     _rs_service
     _rs_access
     _rs_retirement
+    _rs_backup_scope

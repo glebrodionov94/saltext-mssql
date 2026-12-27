@@ -4,7 +4,6 @@ import inspect
 import json
 import platform
 import sys
-from importlib import metadata
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,6 +11,7 @@ import pytest
 import salt.config
 import salt.loader
 import salt.version
+from check_loaders import check_installed
 from saltfactories.utils.functional import Loaders
 
 WORK = Path.cwd()
@@ -21,15 +21,15 @@ CONTRACT = json.loads((WORK / "signatures.json").read_text(encoding="utf-8"))
 
 @pytest.fixture(scope="module", autouse=True)
 def installed():
-    dist = metadata.distribution("saltext.mssql")
+    dist = check_installed(SITE)
     print(
         "Python", platform.python_version(), "Salt", salt.version.__version__, "wheel", dist.version
     )
-    assert Path(str(dist.locate_file(""))).resolve() == SITE
     (entry,) = [ep for ep in dist.entry_points if ep.group == "salt.loader"]
     assert (entry.name, entry.value) == ("saltext.mssql", "saltext.mssql")
     with patch.dict(sys.modules, {"pyodbc": None}):
         package = entry.load()
+        assert Path(package.__file__).resolve() == SITE / "saltext/mssql/__init__.py"
         assert package.PACKAGE_ROOT == SITE / "saltext/mssql"
         assert package.__version__ == dist.version
         with patch(

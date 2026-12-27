@@ -1,5 +1,6 @@
 """Read-only local Report Server key lifecycle prerequisites. No key material or credentials."""
 
+from saltext.mssql.utils import _rs_backup_scope
 from saltext.mssql.utils import _rs_catalog_provider
 from saltext.mssql.utils import _rs_retirement
 from saltext.mssql.utils._platform import is_windows as _is_windows
@@ -93,3 +94,20 @@ def assess_retirement(action, installation_id, name="SSRS"):
         salt-call --local win_mssql_rs_keys.assess_retirement action=remove_key installation_id=10101010-aaaa-bbbb-cccc-111111111111 name=SSRS
     """
     return _rs_retirement.assess(action, installation_id, name)
+
+
+def assess_backup(destination, installation_id, name="SSRS"):
+    """
+    Check one new local .snk destination and one independently identified installation.
+
+    Return read-only prerequisite status and manual checks, not permission to export.
+    Only ListReportServersInDatabase may be invoked. No media are opened or created.
+    Use a non-sensitive path: Salt can retain job arguments. Never supply secrets.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_rs_keys.assess_backup destination='C:\\Restricted\\new.snk' installation_id=10101010-aaaa-bbbb-cccc-111111111111 name=SSRS
+    """
+    return _rs_backup_scope.assess(destination, installation_id, name, _CHECKS["backup"])

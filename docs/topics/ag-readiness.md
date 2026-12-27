@@ -38,7 +38,19 @@ and cleanup can delay return past the deadline.
 
 Record the node alias, intended role, `status`, `attempts` (local snapshot
 attempts), `result` and `ready`, not raw SQL, configuration or driver output.
-On any false result, stop downstream work:
+On any false result, stop downstream work. `attempts: 0` means that no
+local database snapshot was attempted, not that synchronization timed out.
+Preflight failures do not poll or attach evidence.
+
+- `hadr_disabled`: the instance reported `IsHadrEnabled = 0`. Review Always
+  On configuration and any pending restart; this check does neither.
+- `hadr_unknown`: the instance did not report a valid 0 or 1. Do not infer
+  that Always On is disabled.
+- `permission_denied`: verify the visibility grants above under the actual
+  connection identity. A recognized SQL permission denial during a snapshot
+  also has this status, with a nonzero attempt count.
+- `read_failed`: the connection or read failed unexpectedly or the result
+  was ambiguous. Inspect protected diagnostics; do not infer missing membership.
 
 - `synchronizing` (single check) or `timeout`: inspect both nodes for progress.
   Start a new bounded check only after confirming ownership.
@@ -46,8 +58,8 @@ On any false result, stop downstream work:
   quorum, roles, endpoints and database membership on both nodes. During one
   wait the group, local replica, group database and local database IDs must
   remain stable. An interrupted rejoin needs a new review, not a blind replay.
-- `invalid_input`, `unsupported`, `unavailable` or `read_failed`: check the
-  arguments, WSFC group type, suspension, HADR status and visibility grants.
+- `invalid_input`, `unsupported` or `unavailable`: check the arguments,
+  engine version and edition, WSFC group type and database suspension.
   Missing rows do not prove absence. Never drop or restore based on this check.
 
 For lab acceptance, record a no-write preview and an empty second apply per
@@ -75,7 +87,10 @@ salt-call --local --out=json win_mssql_readiness.ag_database group=SalesAG datab
 Only a successful opt-in read adds `observation`. It contains the server and
 catalog names, membership IDs, local state, the node's view of the primary
 and `observed_at_ms` (Unix milliseconds at the start of the final local
-snapshot, not the end of transport). Protect these identifiers. Preserve the
+snapshot, not the end of transport). Query and transfer time count against
+freshness. Missing or malformed evidence can return `incomplete`; a local role
+that contradicts the reported primary returns `primary_mismatch`. Neither
+failure exports an observation. Protect these identifiers. Preserve the
 original returns and verify their provenance through your trusted collection
 channel; the checker cannot authenticate, sign or prevent replay of a report.
 

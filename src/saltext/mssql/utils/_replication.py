@@ -69,6 +69,40 @@ def _one(conn, query):
     return rows[0]
 
 
+_COMPONENT_PROBE = """
+    SET NOCOUNT ON;
+    DECLARE @installed int;
+    EXEC @installed = sys.sp_MS_replication_installed;
+    SELECT @installed AS installed;
+"""
+
+
+class DiagnosticError(ReplicationError):
+    """A fixed operational category and a safe message, never provider text."""
+
+    def __init__(self, status, message):
+        super().__init__(f"{status}: {message}")
+        self.status = status
+
+
+def _component_error(status):
+    messages = {
+        "missing_components": "SQL Server Replication components are not installed",
+        "permission_denied": "Permission denied checking SQL Server Replication components",
+        "unavailable": "Cannot verify SQL Server Replication components",
+    }
+    return DiagnosticError(status, messages[status])
+
+
+def failure_status(exc, *, components=False):
+    category = exc.classification if isinstance(exc, ODBCError) else None
+    if components and category == "replication_not_installed":
+        return "missing_components"
+    if isinstance(exc, PermissionError) or category == "permission_denied":
+        return "permission_denied"
+    return "unavailable"
+
+
 def check(conn):
     caps = _one(conn, """
         SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS int) AS major,
@@ -81,17 +115,18 @@ def check(conn):
             or "web" in (caps["edition"] or "").lower()):
         raise ReplicationError("Requires a distribution-capable SQL Server 2012 or later edition")
     if caps["is_admin"] != 1:
-        raise ReplicationError("Replication configuration requires sysadmin")
+        status = "permission_denied" if caps["is_admin"] == 0 else "unavailable"
+        raise DiagnosticError(status, "Replication configuration requires sysadmin")
     if not caps["server_name"] or caps["server_name"].casefold() != (caps["registered"] or "").casefold():
         raise ReplicationError("Correct the local SQL Server registration before configuring replication")
-    feature = _one(conn, """
-        SET NOCOUNT ON;
-        DECLARE @installed int;
-        EXEC @installed = sys.sp_MS_replication_installed;
-        SELECT @installed AS installed;
-    """)
-    if feature["installed"] != 1:
-        raise ReplicationError("SQL Server Replication components are not installed")
+    try:
+        feature = _one(conn, _COMPONENT_PROBE)
+    except Exception as exc:
+        raise _component_error(failure_status(exc, components=True)) from None
+    if feature.get("installed") == 0:
+        raise _component_error("missing_components")
+    if feature.get("installed") != 1:
+        raise _component_error("unavailable")
     return caps["server_name"]
 
 
@@ -269,11 +304,10 @@ def report(conn):
         try:
             rows = _rows(conn, sql)
         except Exception as exc:
-            category = exc.classification if isinstance(exc, ODBCError) else None
-            if section == "components" and category == "replication_not_installed":
+            reason = failure_status(exc, components=section == "components")
+            if reason == "missing_components":
                 return [{"installed": 0}]
-            denied = isinstance(exc, PermissionError) or category == "permission_denied"
-            issue("permission_denied" if denied else "unavailable")
+            issue(reason)
             return []
         if len(rows) > 100:
             issue("truncated")
@@ -299,8 +333,7 @@ def report(conn):
         issues.append(dict(section="distributor", database=None, reason="unavailable"))
     if status and status[0]["installed"]:
         result["distributors"].append(status[0]["distribution server"])
-    components = read("components", "SET NOCOUNT ON; DECLARE @i int; "
-                      "EXEC @i=sys.sp_MS_replication_installed; SELECT @i AS installed")
+    components = read("components", _COMPONENT_PROBE)
     databases = read("databases", """
         SELECT TOP (101) name, is_distributor, is_published, is_merge_published,
                CAST(NULL AS bit) AS is_subscribed

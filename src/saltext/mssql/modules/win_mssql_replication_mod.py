@@ -17,14 +17,20 @@ def __virtual__():
 
 
 def _failure(exc):
-    if isinstance(exc, _rep.ReplicationError):
-        return str(exc)
-    return "Local replication operation failed. Inspect the configuration before retrying"
+    if not isinstance(exc, _rep.ReplicationError):
+        exc = _rep.DiagnosticError(
+            _rep.failure_status(exc),
+            "Local replication operation failed. Inspect the configuration before retrying",
+        )
+    if isinstance(exc, _rep.DiagnosticError):
+        return {"status": exc.status, "error": str(exc)}
+    return {"error": str(exc)}
 
 
 def info(instance_name="MSSQLSERVER", database="distribution"):
     """
     Return credential-free metadata for the local Distributor.
+    Component probe failures return result=False, status and a sanitized error.
 
     CLI Example:
 
@@ -37,7 +43,7 @@ def info(instance_name="MSSQLSERVER", database="distribution"):
         with closing(connect(instance_name, __pillar__, 15, "master")) as conn:
             return {"result": True, **_rep.snapshot(conn, _rep.check(conn), database)}
     except Exception as exc:
-        return {"result": False, "error": _failure(exc)}
+        return {"result": False, **_failure(exc)}
 
 
 def _secret(profile):
@@ -68,8 +74,11 @@ def _execute(conn, action, arguments, password):
             )
             while cursor.nextset():
                 pass
-    except Exception:
-        raise _rep.ReplicationError(f"sp_{action} failed. Inspect local replication metadata before retrying") from None
+    except Exception as exc:
+        raise _rep.DiagnosticError(
+            _rep.failure_status(exc),
+            f"sp_{action} failed. Inspect local replication metadata before retrying",
+        ) from None
 
 
 def manage(
@@ -78,6 +87,8 @@ def manage(
 ):
     """
     Reconcile a dedicated local Distributor. Removal drops the distribution database.
+    Component probe failures stop both preview and apply with result=False and a
+    diagnostic status. Inspect completed procedures before retrying a failed write.
 
     CLI Example:
 
@@ -137,7 +148,7 @@ def manage(
             return {"result": True, "changes": changes, "comment": "Verified local distribution"}
     except Exception as exc:
         return {"result": False, "changes": {"completed": completed} if completed else {},
-                "error": _failure(exc)}
+                **_failure(exc)}
 
 
 def report(instance_name="MSSQLSERVER"):
