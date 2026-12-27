@@ -35,13 +35,13 @@ declaring each row complete. See the [pinned coverage ledger](../coverage/README
 | Signing principals and login language | `win_mssql_identity` | [Scope and guards](identity.md) |
 | Scoped database settings | `win_mssql_database_options` | [Scope and guards](database-options.md) |
 | Bound SQL markers | `win_mssql_script` | [Scope and guards](scripts.md) |
-| Network inventory and plans | `win_mssql_network` | [Scope and guards](network.md) |
-| Report package review | `win_mssql_rs_package` | [Scope and guards](rs-package.md) |
-| Report URL and binding review | `win_mssql_rs_web` | [Scope and guards](rs-web.md) |
+| Network inventory, plans and product firewall scope | `win_mssql_network` | [Scope and guards](network.md) |
+| Report package review and edition lookup | `win_mssql_rs_package` | [Scope and guards](rs-package.md) |
+| Portal discovery and binding addition/removal review | `win_mssql_rs_web` | [Scope and guards](rs-web.md) |
 | Report catalog preflight | `win_mssql_rs_catalog` | [Scope and guards](rs-catalog.md) |
 | Report key operation preflight | `win_mssql_rs_keys` | [Scope and guards](rs-keys.md) |
 | Report identities and SMTP review | `win_mssql_rs_identity` | [Scope and guards](rs-identity.md) |
-| Report diagnostics | `win_mssql_rs_ops` | [Scope and guards](rs-ops.md) |
+| Report diagnostics and aggregate execution counts | `win_mssql_rs_ops` | [Scope and guards](rs-ops.md) |
 | AG routing review | `win_mssql_routing` | [Scope and guards](routing.md) |
 | Storage | `win_mssql_storage.info/manage/managed` | [File and filegroup lifecycle](storage.md); SQL 2019 lab |
 | SqlDatabase | `win_mssql_database.present/absent/managed`, `win_mssql.database_list`, `win_mssql.database_info` | Single-query inventory; engine-aware compatibility checks, creation preview and verified property updates. Collation is creation-only; partial failures do not drop databases. |

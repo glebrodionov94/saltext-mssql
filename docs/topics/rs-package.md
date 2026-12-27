@@ -15,17 +15,44 @@ salt-call --local win_mssql_rs_package.inventory name=PBIRS media_path='D:\Media
 `installed: false` означает отсутствие обеих регистраций (SCM и HKLM).
 Частичная регистрация — ошибка. При ошибке чтения редакции сохраняются
 сведения об установке, но `result: false`. `version` — зарегистрированная
-версия, `edition_id` — числовой код WMI. Распознаются только следующие
-пары из `ConvertTo-SqlDscEditionName` (SqlServerDsc `e7eef6a`):
+версия, `edition_id` — числовой код WMI без знака.
 
-| Продукт | Код | Редакция |
-| --- | ---: | --- |
-| SSRS | 2176971986 | Developer |
-| PBIRS | 2017617798 | Developer |
-| PBIRS | 1369084056 | Evaluation |
+## Определение редакции по коду
 
-Неизвестный код даёт `Unknown`, код другого продукта — ошибку. Редакция
-не подтверждает права на использование ПО. Для проверки файла нужны права
+```powershell
+salt-call --local win_mssql_rs_package.edition_name name=SSRS edition_id=-2117995310
+salt-call --local win_mssql_rs_package.edition_name name=PBIRS edition_id=1369084056
+```
+
+`edition_name` работает по таблице, не обращается к WMI, реестру, службам
+или SQL и не требует установки сервера отчётов. Укажите `SSRS` или `PBIRS`
+без учёта регистра. Коды и названия сверены с [контрольными данными
+ConvertTo-SqlDscEditionName в SqlServerDsc `e7eef6a`](https://github.com/dsccommunity/SqlServerDsc/blob/e7eef6a22ee8ed56ef55cb9d316322c1e84d8c21/tests/Integration/Commands/ConvertTo-SqlDscEditionName.Integration.Tests.ps1).
+Это не справочник редакций ядра SQL Server.
+
+| `name` | `edition_id` | `edition` | `edition_name` |
+| --- | ---: | --- | --- |
+| SSRS | 2176971986 | Developer | SQL Server Developer |
+| PBIRS | 2017617798 | Developer | Power BI Report Server - Developer |
+| PBIRS | 1369084056 | Evaluation | Power BI Report Server - Evaluation |
+
+Передайте целое число от `-2147483648` до `4294967295`. Только эта
+функция принимает знаковое представление: к отрицательному значению
+прибавляется `4294967296`, поэтому первый пример возвращает `2176971986`.
+В `plan` используйте беззнаковый код из `inventory`.
+
+- Для пары из таблицы `result: true`, `known: true`.
+- Если кода нет в таблице, `result: true`, `known: false`, а оба названия —
+  `Unknown`. Это не означает отсутствия установки. `plan` такой код отклоняет.
+- Код другого продукта, неподдерживаемое имя, строка вместо числа, дробное
+  или логическое значение и выход за диапазон дают `result: false` и `error`.
+
+Название не подтверждает лицензию или право на обновление. По коду нельзя
+определить, разрешено ли использовать продукт в конкретной среде.
+
+## Проверка файла в `inventory`
+
+Для проверки файла нужны права
 чтения оригинального `SQLServerReportingServices.exe` или `PowerBIReportServer.exe`
 на локальном фиксированном томе. Укажите канонический путь без точек повторной
 обработки, защитите носитель и его каталоги от подмены. Проверяются только
