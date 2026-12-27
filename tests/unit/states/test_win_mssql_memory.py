@@ -4,6 +4,7 @@ from __future__ import annotations
 import pytest
 
 import saltext.mssql.states.win_mssql_memory_mod as state
+from saltext.mssql.utils import _sizing
 
 MIN = "min server memory (MB)"
 MAX = "max server memory (MB)"
@@ -23,7 +24,7 @@ def memory(monkeypatch):
             active = 2147483647
         row = {
             "name": name, "value": value, "value_in_use": active,
-            "minimum": 128 if name == MAX else 0, "maximum": 32768,
+            "minimum": 128 if name == MAX else 0, "maximum": 2147483647 if name == MAX else 32768,
             "is_dynamic": True, "is_advanced": name in (MIN, MAX),
         }
         return {"result": True, "exists": True, "option": row, "pending_options": pending.get(name, {})}
@@ -68,7 +69,7 @@ def test_rejects_minimum_above_maximum(memory):
     assert not writes
 
 
-@pytest.mark.parametrize("high", [65536, 0, True, 4096.5])
+@pytest.mark.parametrize("high", [2147483648, 0, True, 4096.5])
 def test_invalid_second_bound_blocks_first(memory, high):
     _, writes, _ = memory
     for test in (True, False):
@@ -130,3 +131,152 @@ def test_omitted_unlimited_max_and_explicit_max_only(memory):
     assert result["result"] is True and result["name"] == "LAB"
     assert state.managed(max_memory_mb="4096", instance_name="LAB")["result"] is True
     assert writes == [(MIN, 2048), (MAX, 4096)]
+
+
+@pytest.mark.parametrize("default_max", [0, 2147483647])
+def test_absent_preview_apply_repeat_and_effective_defaults(memory, default_max):
+    values, writes, _ = memory
+    state.__opts__["test"] = True
+    preview = state.absent("reset", "LAB")
+    assert preview["result"] is None and preview["name"] == "reset" and not writes
+    assert preview["changes"] == {
+        MIN: {"old": 1024, "new": 0}, MAX: {"old": 8192, "new": 2147483647}
+    }
+    state.__opts__["test"] = False
+    applied = state.absent("reset", "LAB")
+    assert applied["result"] is True and applied["changes"] == preview["changes"]
+    values[MAX] = default_max
+    repeat = state.absent("reset", "LAB")
+    assert repeat["result"] is True and not repeat["changes"]
+    assert writes == [(MIN, 0), (MAX, 2147483647)]
+
+
+@pytest.mark.parametrize("flag", [0, None, "False"])
+def test_invalid_test_flag_blocks_apply(memory, flag):
+    state.__opts__["test"] = flag
+    assert state.managed(0, instance_name="LAB")["result"] is False
+    assert not memory[1]
+
+
+def test_readback_blocks_second_write(memory, monkeypatch):
+    values, writes, _ = memory
+    setter = state.__salt__["win_mssql_configuration.set_option"]
+
+    def drift(*args, **kwargs):
+        result = setter(*args, **kwargs)
+        values[MIN] = 1024
+        return result
+
+    monkeypatch.setitem(state.__salt__, "win_mssql_configuration.set_option", drift)
+    assert state.managed(0, 4096, "LAB")["result"] is False
+    assert writes == [(MIN, 0)]
+
+
+@pytest.fixture
+def sizing(memory, monkeypatch):
+    calls = []
+    host = {
+        "major_version": 16, "edition": "Developer Edition", "is_clustered": 0,
+        "physical_memory_mb": 16384, "max_workers_count": 512, "stack_size_in_bytes": 2097152,
+        "cpu_count": 4, "scheduler_count": 4, "online_node_count": 1, "affinity_type_desc": "AUTO",
+    }
+    nodes = [{"node_id": 0, "schedulers": 4, "online_scheduler_count": 4}]
+
+    def plan(instance_name, **kwargs):
+        calls.append((instance_name, kwargs))
+        info = state.__salt__["win_mssql_configuration.option_info"]
+        options = [info(key, instance_name)["option"] for key in (MIN, MAX)]
+        options.append({
+            "name": "max degree of parallelism", "minimum": 0, "maximum": 64,
+            "value": 0, "value_in_use": 0,
+        })
+        data = _sizing.plan(host, nodes, options, _sizing.Policy(**kwargs))
+        return {"result": True, "instance_name": "lab", **data}
+
+    monkeypatch.setitem(state.__salt__, "win_mssql_sizing.plan", plan)
+    return calls
+
+
+@pytest.mark.parametrize("args, expected", [
+    ({"dynamic_alloc": True}, [(MAX, 11520)]),
+    ({"min_memory_percent": 25}, [(MIN, 4096)]),
+    ({"max_memory_percent": 50, "min_memory_mb": "512"}, [(MIN, 512)]),
+    ({"min_memory_percent": 0, "max_memory_mb": 4096}, [(MIN, 0), (MAX, 4096)]),
+    ({"min_memory_percent": 25, "dynamic_alloc": True}, [(MIN, 4096), (MAX, 11520)]),
+])
+def test_calculated_preview_apply_repeat(memory, sizing, args, expected):
+    _, writes, _ = memory
+    state.__opts__["test"] = True
+    preview = state.managed(name="budget", instance_name="LAB", **args)
+    assert preview["result"] is None and preview["name"] == "budget" and not writes
+    state.__opts__["test"] = False
+    applied = state.managed(instance_name="LAB", **args)
+    assert applied["result"] is True and applied["changes"] == preview["changes"]
+    repeat = state.managed(instance_name="LAB", **args)
+    assert repeat["result"] is True and not repeat["changes"]
+    assert writes == expected and len(sizing) == 3
+
+
+@pytest.mark.parametrize("args", [
+    {"dynamic_alloc": 1}, {"dynamic_alloc": True, "max_memory_mb": 4096},
+    {"dynamic_alloc": True, "max_memory_percent": 50},
+    {"min_memory_mb": 0, "min_memory_percent": 0},
+    {"max_memory_mb": 4096, "max_memory_percent": 50},
+    {"max_memory_percent": True}, {"min_memory_percent": -1},
+    {"max_memory_percent": 0}, {"max_memory_percent": 100},
+])
+def test_reject_policy_before_sizing(memory, sizing, args):
+    assert state.managed(instance_name="LAB", **args)["result"] is False
+    assert not sizing and not memory[1]
+
+
+@pytest.mark.parametrize("patch", [
+    {"result": False, "reason": "unsupported"}, {"result": 1}, {"instance_name": "OTHER"},
+    {"recommended": {}}, {"recommended": {"max_memory_mb": True}}, {"current": {}},
+    {"recommended": {"min_memory_mb": 1024, "max_memory_mb": 16384}},
+    {"warnings": ["unsafe"]}, {"sources": {}}, {"evidence": {}},
+])
+def test_reject_untrusted_sizing(memory, sizing, patch, monkeypatch):
+    key = "win_mssql_sizing.plan"
+    plan = state.__salt__[key]
+    monkeypatch.setitem(state.__salt__, key, lambda **kw: {**plan(**kw), **patch})
+    for test in (False, True):
+        state.__opts__["test"] = test
+        result = state.managed(instance_name="LAB", dynamic_alloc=True)
+        assert result["result"] is False and not result["changes"] and not memory[1]
+
+
+@pytest.mark.parametrize("missing", ["pending_options", "is_advanced"])
+def test_incomplete_option_blocks_first_write(memory, monkeypatch, missing):
+    key = "win_mssql_configuration.option_info"
+    info = state.__salt__[key]
+
+    def incomplete(name, instance):
+        data = info(name, instance)
+        if name == MAX:
+            (data if missing == "pending_options" else data["option"]).pop(missing)
+        return data
+
+    monkeypatch.setitem(state.__salt__, key, incomplete)
+    assert state.managed(0, instance_name="LAB")["result"] is False
+    assert not memory[1]
+
+
+def test_sizing_warning_and_preserved_upper_bound_block_changes(memory, sizing):
+    for args in ({"max_memory_percent": 90}, {"min_memory_percent": 60}):
+        result = state.managed(instance_name="LAB", **args)
+        assert result["result"] is False and not memory[1]
+
+
+def test_inconsistent_calculated_target(memory, sizing, monkeypatch):
+    key = "win_mssql_sizing.plan"
+    plan = state.__salt__[key]
+
+    def inconsistent(**kwargs):
+        data = plan(**kwargs)
+        data["recommended"]["max_memory_mb"] = 15000
+        return data
+
+    monkeypatch.setitem(state.__salt__, key, inconsistent)
+    assert state.managed(instance_name="LAB", dynamic_alloc=True)["result"] is False
+    assert not memory[1]

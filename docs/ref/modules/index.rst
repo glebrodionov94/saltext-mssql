@@ -46,3 +46,7 @@ _________________
     win_mssql_rs_package_mod
     win_mssql_rs_web_mod
     win_mssql_readiness_mod
+    win_mssql_login_mod
+    win_mssql_role_mod
+    win_mssql_database_user_mod
+    win_mssql_database_role_mod
