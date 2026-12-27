@@ -1,0 +1,80 @@
+# Локальная проверка каталога Report Server (#62)
+
+`win_mssql_rs_catalog` читает только метаданные локального WMI через Windows
+PowerShell. Это не средство применения изменений. Нет SQL-подключений,
+удалённых сеансов, вызовов методов провайдера, чтения паролей, генерации или
+выполнения скриптов, установки DSC либо компонентов SQL Server.
+
+```powershell
+salt-call --local win_mssql_rs_catalog.info name=SSRS
+salt-call --local win_mssql_rs_catalog.plan name=SSRS action=timeouts logon_timeout=30 query_timeout=120
+salt-call --local win_mssql_rs_catalog.plan name=SSRS action=rights
+salt-call --local win_mssql_rs_catalog.plan name=SSRS action=initialize
+salt-call --local win_mssql_rs_catalog.plan name=SSRS action=upgrade
+salt-call --local win_mssql_rs_catalog.plan name=SSRS action=rebind instance_name=ERP database=ReportsNew
+salt-call --local win_mssql_rs_catalog.plan name=PBIRS action=create instance_name=MSSQLSERVER database=ReportServer
+```
+
+## Что именно проверяется
+
+Нужны Windows Minion, Windows PowerShell с CIM и права чтения классов и
+экземпляров в локальном пространстве `root\Microsoft\SQLServer\ReportServer`.
+Проверяйте доступ от имени Minion, а не только интерактивного администратора.
+Подходят только имена `SSRS` и `PBIRS`, единственное пространство
+`RS_<имя>\vN\Admin` с N ≥ 14 и единственный соответствующий экземпляр
+`MSReportServer_ConfigurationSetting` в native mode. Это фильтр метаданных,
+не гарантия соответствия версии продукта. Редакция и лицензия не определяются;
+ни одна комбинация версии и редакции здесь не квалифицирована для записи.
+
+`info` возвращает `catalog` и `advertised_methods`. `installation` означает
+только наличие непустого `InstallationID`; сам ID не выводится. `initialized`
+берётся из `IsInitialized`. `database` и `instance_name` описывают локальную
+привязку, а не существование базы. Сервер должен совпасть с коротким именем
+машины, допускается суффикс `\INSTANCE`; нет разрешения DNS, проверки SQL-алиасов
+или перехода по ссылке. FQDN, IP, `.` и иные обозначения отклоняются. Пустая
+привязка допустима только до инициализации. `DatabaseLogonType` — 0 (Windows),
+1 (SQL) или 2 (служба); планы для существующей привязки требуют 2. Таймауты
+`DatabaseLogonTimeout` и `DatabaseQueryTimeout` — секунды входа и запросов к
+каталогу, не к источникам отчётов. Проверка не перечисляет регистрации в БД:
+`ListReportServersInDatabase` требует доступа к каталогу и не вызывается.
+
+`plan` всегда оставляет `changes: {}`. При доступном плане `proposed` содержит
+только различия в заданных свойствах. Пустое поле не свидетельствует о наличии
+прав или подходящей версии схемы. `result: true` означает лишь отсутствие
+выявленных локальных препятствий. Проверьте `manual_checks` независимо;
+`blockers` и `missing_methods` запрещают считать план успешным. Наличие имени в
+`Get-CimClass` не подтверждает сигнатуру, разрешение на вызов или совместимость.
+При отказе см. `error`; текст исключений и содержимое stderr не возвращаются.
+
+| Действие | Граница проверки |
+| --- | --- |
+| `timeouts` | Хотя бы одно целое значение 1…2147483647; ноль можно прочитать, но не предложить. Для различий проверяются имена `SetDatabaseLogonTimeout` и/или `SetDatabaseQueryTimeout`. |
+| `create` | Только без привязки. Проверяются имена `GenerateDatabaseCreationScript`, `GenerateDatabaseRightsScript`, `SetDatabaseConnection`. Независимо исключите конфликт имён обеих БД. |
+| `rebind` | Только с существующей привязкой. Сравнение имени базы точное, экземпляра — без учёта регистра. При различии проверяется имя `SetDatabaseConnection`. Нужны проверенные резервные копии пары БД и ключа, проверка всех узлов, владельца и плана отката. |
+| `rights` | `GenerateDatabaseRightsScript` — только наличие в схеме WMI. Сверьте учётную запись службы и фактические SQL-права для каждой БД отдельно. |
+| `initialize` | Если уже инициализировано, изменений не предлагается. Иначе план заблокирован: до `InitializeReportServer` нужны подтверждение регистрации открытого ключа и доверенный узел с доступом к защищённым данным. |
+| `upgrade` | Всегда заблокирован. Документация `GenerateDatabaseUpgradeScript` описывает старые схемы, не доказывает пригодность для современных версий. |
+
+Для `create` и `rebind` обязательны оба имени. База: `[A-Za-z_][A-Za-z0-9_]{0,99}`,
+кроме `master`, `model`, `tempdb`, `msdb`, `resource`, `distribution`. Экземпляр:
+`[A-Za-z_][A-Za-z0-9_$]{0,15}`; `MSSQLSERVER` — основной. Параметры адреса,
+учётных данных и применения не предусмотрены.
+
+## Квалификация (#7)
+
+Модульные тесты, в том числе с подменёнными CIM-командами Windows PowerShell,
+не подтверждают работоспособность на SSRS или PBIRS. Нужны отдельные одноразовые
+стенды обоих продуктов с известными сборкой, редакцией и локальным SQL Server.
+Проверить загрузку установленного wheel, фактическое пространство WMI и свойства
+под учётной записью Minion до и после привязки, сопоставить с Configuration
+Manager, отличить отказ доступа от отсутствия, проверить остановленную службу,
+неоднозначный провайдер и повтор без записи. Отдельно подтвердить отсутствие
+сетевых обращений со стороны самого провайдера. Регистрации в БД, права, скрипты,
+инициализация, изменение таймаутов, миграция и перепривязка остаются открытыми.
+Для будущих операций нужны отдельное разрешение, проверка совместимости и прав,
+предпросмотр без записи, чтение после применения, повтор без записи и проверка
+восстановления. Не используйте рабочий каталог для таких испытаний.
+
+- [Свойства и методы WMI](https://learn.microsoft.com/en-us/sql/reporting-services/wmi-provider-library-reference/msreportserver-configurationsetting-members)
+- [InitializeReportServer](https://learn.microsoft.com/en-us/sql/reporting-services/wmi-provider-library-reference/configurationsetting-method-initializereportserver)
+- [GenerateDatabaseUpgradeScript](https://learn.microsoft.com/en-us/sql/reporting-services/wmi-provider-library-reference/configurationsetting-method-generatedatabaseupgradescript)

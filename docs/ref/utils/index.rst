@@ -53,3 +53,12 @@ _________
     _fci
     _identity
     _script
+    _network
+    _routing
+    _rs_catalog_provider
+    _rs_identity
+    _rs_ops
+    _rs_ops_provider
+    _rs_package
+    _rs_web
+    _rs_web_provider

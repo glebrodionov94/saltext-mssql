@@ -99,6 +99,14 @@ for example `win_mssql_agent_job.step_present`, not a nested function path.
 | [Signing principals and login language](identity.md) | `win_mssql_identity` | `win_mssql_identity` |
 | [Scoped database settings](database-options.md) | `win_mssql_database_options` | `win_mssql_database_options` |
 | [Bound SQL markers](scripts.md) | `win_mssql_script` | `win_mssql_script` |
+| [Network inventory and plans](network.md) | `win_mssql_network` | - |
+| [Report package review](rs-package.md) | `win_mssql_rs_package` | - |
+| [Report URL and binding review](rs-web.md) | `win_mssql_rs_web` | - |
+| [Report catalog preflight](rs-catalog.md) | `win_mssql_rs_catalog` | - |
+| [Report key operation preflight](rs-keys.md) | `win_mssql_rs_keys` | - |
+| [Report identities and SMTP review](rs-identity.md) | `win_mssql_rs_identity` | - |
+| [Report diagnostics](rs-ops.md) | `win_mssql_rs_ops` | - |
+| [AG routing review](routing.md) | `win_mssql_routing` | - |
 | [Files and filegroups](storage.md) | `win_mssql_storage` | `win_mssql_storage` |
 | [Options](configuration.md) | `win_mssql_configuration` | `win_mssql_configuration`, `win_mssql_memory`, `win_mssql_maxdop` |
 | [Instance settings](instance-settings.md) | `win_mssql_instance`, `win_mssql_database_mail` | `win_mssql_alias`, `win_mssql_database_default_location`, `win_mssql_trace_flag`, `win_mssql_database_mail` |
