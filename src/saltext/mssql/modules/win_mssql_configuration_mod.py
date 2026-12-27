@@ -1,11 +1,9 @@
 """SQL Server configuration options, memory, and MAXDOP management."""
 from __future__ import annotations
-import logging
 from saltext.mssql.utils._connection import connect
 from saltext.mssql.utils._sql import execute_query
 from saltext.mssql.utils._platform import is_windows
 
-log = logging.getLogger(__name__)
 __virtualname__ = "win_mssql_configuration"
 
 def __virtual__():
@@ -19,7 +17,10 @@ def options(instance_name="MSSQLSERVER"):
         conn = connect(instance_name, __pillar__, 5, "master")
         try:
             rows = execute_query(conn, """
-                SELECT name, value, value_in_use, minimum, maximum,
+                SELECT name, CONVERT(bigint, value) AS value,
+                       CONVERT(bigint, value_in_use) AS value_in_use,
+                       CONVERT(bigint, minimum) AS minimum,
+                       CONVERT(bigint, maximum) AS maximum,
                        is_dynamic, is_advanced
                 FROM sys.configurations ORDER BY name
             """)["rows"]
@@ -35,7 +36,10 @@ def option_info(name, instance_name="MSSQLSERVER"):
         conn = connect(instance_name, __pillar__, 5, "master")
         try:
             rows = execute_query(conn, """
-                SELECT name, value, value_in_use, minimum, maximum,
+                SELECT name, CONVERT(bigint, value) AS value,
+                       CONVERT(bigint, value_in_use) AS value_in_use,
+                       CONVERT(bigint, minimum) AS minimum,
+                       CONVERT(bigint, maximum) AS maximum,
                        is_dynamic, is_advanced
                 FROM sys.configurations WHERE name = ?
             """, (name,))["rows"]
@@ -45,54 +49,104 @@ def option_info(name, instance_name="MSSQLSERVER"):
     except Exception as exc:
         return {"result": False, "error": str(exc)}
 
+_FLAG = "show advanced options"
+
+
+def _read(name, instance):
+    info = option_info(name, instance)
+    if not info.get("result") or not info.get("exists"):
+        raise ValueError(info.get("error") or f"Cannot read configuration option {name!r}")
+    return info["option"]
+
+
+def _advanced(instance):
+    row = _read(_FLAG, instance)
+    values = (row["value"], row["value_in_use"])
+    if any(type(v) is not int for v in values) or values not in ((0, 0), (1, 1)):
+        raise ValueError("Ambiguous configured/active show advanced options")
+    return values[0]
+
+
+def _write(instance, name, value):
+    # Use a fresh autocommit connection even if the previous cursor failed.
+    conn = connect(instance, __pillar__, 15, "master")
+    try:
+        cursor = conn.cursor()
+        try:
+            cursor.execute("EXEC sys.sp_configure ?, ?", (name, value))
+            cursor.execute("RECONFIGURE")
+        finally:
+            cursor.close()
+    finally:
+        conn.close()
+
+
+def _restore(instance):
+    errors = []
+    try:
+        _write(instance, _FLAG, 0)
+    except Exception as exc:
+        errors.append(f"Restore failed: {exc}")
+    try:
+        if _advanced(instance) != 0:
+            errors.append("show advanced options is still enabled")
+            return errors, True
+    except Exception as exc:
+        errors.append(f"Cannot verify show advanced options: {exc}")
+        return errors, True
+    return errors, False
+
+
 def set_option(name, value, instance_name="MSSQLSERVER", confirm=False):
-    """Set a numeric sp_configure option and report whether restart is required."""
+    """Apply a numeric option immediately and verify the configured value.
+
+    Requires exclusive configuration access. A failure may leave the target
+    configured; inspect it before retrying. Cleanup concerns only the flag.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt 'sql-lab' win_mssql_configuration.set_option name='cost threshold for parallelism' value=5 confirm=True
+    """
     if confirm is not True:
         return {"result": False, "error": "Changing SQL Server configuration requires confirm=True"}
+    errors = []
+    cleanup = []
+    manual = temporary = False
     try:
-        info = option_info(name, instance_name)
-        if not info.get("result") or not info.get("exists"):
-            return {"result": False, "error": info.get("error", f"Unknown SQL Server configuration option {name!r}")}
-        option = info["option"]
+        option = _read(name, instance_name)
         numeric = int(value)
-        if numeric < int(option["minimum"]) or numeric > int(option["maximum"]):
+        if not int(option["minimum"]) <= numeric <= int(option["maximum"]):
             raise ValueError(f"{name} must be between {option['minimum']} and {option['maximum']}")
-        conn = connect(instance_name, __pillar__, 15, "master")
-        try:
-            cursor = conn.cursor()
-            try:
-                show_advanced = option_info("show advanced options", instance_name)
-                restore_advanced = (
-                    bool(option.get("is_advanced"))
-                    and name.casefold() != "show advanced options"
-                    and show_advanced.get("result")
-                    and show_advanced.get("exists")
-                    and int(show_advanced["option"]["value_in_use"]) == 0
-                )
-                if restore_advanced:
-                    cursor.execute("EXEC sys.sp_configure ?, ?", ("show advanced options", 1))
-                    cursor.execute("RECONFIGURE")
-                cursor.execute("EXEC sys.sp_configure ?, ?", (name, numeric))
-                cursor.execute("RECONFIGURE")
-                if restore_advanced:
-                    cursor.execute("EXEC sys.sp_configure ?, ?", ("show advanced options", 0))
-                    cursor.execute("RECONFIGURE")
-            finally:
-                cursor.close()
-        finally:
-            conn.close()
-        after = option_info(name, instance_name)
-        if not after.get("result") or not after.get("exists"):
-            return {"result": False, "error": after.get("error", "Unable to verify configuration")}
-        state = after["option"]
-        return {
-            "result": True,
-            "name": name,
-            "value": state["value"],
-            "value_in_use": state["value_in_use"],
-            "is_dynamic": state["is_dynamic"],
-            "pending_restart": int(state["value"]) != int(state["value_in_use"]),
-        }
+        state = option
+        direct = option["name"].casefold() == _FLAG
+        if option["value"] != numeric or (direct and option["value_in_use"] != numeric):
+            if option["is_advanced"] and not direct and _advanced(instance_name) == 0:
+                # Arm cleanup before the first write: an exception can follow a commit.
+                temporary = True
+                _write(instance_name, _FLAG, 1)
+                if _advanced(instance_name) != 1:
+                    raise RuntimeError("Cannot verify temporary show advanced options")
+            _write(instance_name, option["name"], numeric)
+            state = _read(name, instance_name)
+        if state["value"] != numeric or (direct and state["value_in_use"] != numeric):
+            raise RuntimeError(f"Cannot verify requested value for {name}")
     except Exception as exc:
-        log.warning("Unable to set SQL Server configuration option %s: %s", name, exc)
-        return {"result": False, "error": str(exc)}
+        errors.append(f"Configuration failed: {exc}")
+    finally:
+        if temporary:
+            cleanup, manual = _restore(instance_name)
+    if errors or cleanup:
+        message = "; ".join(errors + cleanup)
+        if manual:
+            message += "; manual intervention required: inspect show advanced options"
+        return {
+            "result": False, "error": message, "cleanup_error": "; ".join(cleanup) or None,
+            "manual_intervention_required": manual,
+        }
+    return {
+        "result": True, "name": name, "value": state["value"],
+        "value_in_use": state["value_in_use"], "is_dynamic": state["is_dynamic"],
+        "pending_restart": state["value"] != state["value_in_use"],
+    }
