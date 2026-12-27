@@ -89,6 +89,11 @@ for example `win_mssql_agent_job.step_present`, not a nested function path.
 | Area | Execution modules | State modules |
 | --- | --- | --- |
 | Inventory, databases and [SQL calls](query.md) | `win_mssql` | `win_mssql_database` |
+| [Local SQL facts](facts.md) | `win_mssql_facts` | - |
+| [New backup media](media.md) | `win_mssql_media` | - |
+| [Sizing preview](sizing.md) | `win_mssql_sizing` | - |
+| [Snapshots and isolation](snapshots.md) | `win_mssql_snapshot` | `win_mssql_snapshot` |
+| [Database transitions](database-state.md) | `win_mssql_database_state` | `win_mssql_database_state` |
 | [Files and filegroups](storage.md) | `win_mssql_storage` | `win_mssql_storage` |
 | [Options](configuration.md) | `win_mssql_configuration` | `win_mssql_configuration`, `win_mssql_memory`, `win_mssql_maxdop` |
 | [Instance settings](instance-settings.md) | `win_mssql_instance`, `win_mssql_database_mail` | `win_mssql_alias`, `win_mssql_database_default_location`, `win_mssql_trace_flag`, `win_mssql_database_mail` |

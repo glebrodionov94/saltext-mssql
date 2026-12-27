@@ -25,6 +25,11 @@ declaring each row complete. See the [pinned coverage ledger](../coverage/README
 | SQL Agent Jobs / Steps / Schedules | `win_mssql_agent_job.*`, `win_mssql_agent_schedule.*` | [Initial implementation](agent-jobs.md) (local jobs, T-SQL, bounded history, once, daily, weekly, monthly and sub-day schedules) |
 | SqlAlias | `win_mssql_alias.present/absent` | [Initial implementation](instance-settings.md) |
 | SqlConfiguration | `win_mssql_configuration.managed` | Numeric ODBC reads; temporary advanced flag cleanup and verification. Serialize changes: RECONFIGURE is instance-wide. On failure check the target before retrying; manual_intervention_required refers to flag restoration only. |
+| Local SQL facts | `win_mssql_facts` | [Scope and guards](facts.md) |
+| New backup media | `win_mssql_media` | [Scope and guards](media.md) |
+| Sizing preview | `win_mssql_sizing` | [Scope and guards](sizing.md) |
+| Snapshots and isolation | `win_mssql_snapshot` | [Scope and guards](snapshots.md) |
+| Database transitions | `win_mssql_database_state` | [Scope and guards](database-state.md) |
 | Storage | `win_mssql_storage.info/manage/managed` | [File and filegroup lifecycle](storage.md); SQL 2019 lab |
 | SqlDatabase | `win_mssql_database.present/absent/managed`, `win_mssql.database_list`, `win_mssql.database_info` | Single-query inventory; engine-aware compatibility checks, creation preview and verified property updates. Collation is creation-only; partial failures do not drop databases. |
 | SqlDatabaseDefaultLocation | `win_mssql_database_default_location.managed` | [Initial implementation](instance-settings.md) |

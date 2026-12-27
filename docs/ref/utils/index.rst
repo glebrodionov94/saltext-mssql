@@ -42,3 +42,9 @@ _________
     _types
     _windows_provider
     _windows_settings
+    _database_state
+    _fact_services
+    _facts
+    _media
+    _sizing
+    _snapshot
