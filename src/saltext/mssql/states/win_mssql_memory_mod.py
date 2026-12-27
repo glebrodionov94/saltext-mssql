@@ -1,7 +1,7 @@
 """Idempotent state for SQL Server min/max server memory."""
 from __future__ import annotations
 
-from saltext.mssql.modules.win_mssql_configuration_mod import _plan, _read
+from saltext.mssql.utils import _configuration as _config
 
 __virtualname__ = "win_mssql_memory"
 _MIN = "min server memory (MB)"
@@ -33,7 +33,7 @@ def managed(min_memory_mb=None, max_memory_mb=None, instance_name="MSSQLSERVER",
     ret = {"name": label, "result": True, "changes": {}, "comment": ""}
     try:
         reader = __salt__["win_mssql_configuration.option_info"]
-        rows = {key: _read(key, instance_name, reader) for key in (_MIN, _MAX)}
+        rows = {key: _config.read(key, instance_name, reader) for key in (_MIN, _MAX)}
         current_max = rows[_MAX]["value"]
         # A configured zero can represent the unlimited SQL Server default.
         if current_max == 0 and rows[_MAX]["value_in_use"] == 2147483647:
@@ -44,7 +44,7 @@ def managed(min_memory_mb=None, max_memory_mb=None, instance_name="MSSQLSERVER",
             if value is None:
                 continue
             row = rows[key]
-            desired[key], delta, _ = _plan(row, value, row["pending_options"], reader, instance_name)
+            desired[key], delta, _ = _config.plan(row, value, reader, instance_name)
             if delta:
                 changes[key] = delta["value"]
 

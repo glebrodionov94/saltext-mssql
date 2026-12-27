@@ -1,7 +1,7 @@
 """Idempotent state for SQL Server MAXDOP."""
 from __future__ import annotations
 
-from saltext.mssql.modules.win_mssql_configuration_mod import _plan, _read
+from saltext.mssql.utils import _configuration as _config
 
 __virtualname__ = "win_mssql_maxdop"
 _OPTION = "max degree of parallelism"
@@ -31,9 +31,8 @@ def managed(value, instance_name="MSSQLSERVER", name=None):
     ret = {"name": label, "result": True, "changes": {}, "comment": ""}
     try:
         reader = __salt__["win_mssql_configuration.option_info"]
-        option = _read(_OPTION, instance_name, reader)
-        desired, delta, _ = _plan(
-            option, value, option["pending_options"], reader, instance_name
+        _, desired, delta, _ = _config.read_plan(
+            _OPTION, value, instance_name, reader
         )
     except ValueError as exc:
         ret.update(result=False, comment=str(exc))
@@ -58,7 +57,7 @@ def managed(value, instance_name="MSSQLSERVER", name=None):
                 comment += "; manual intervention required: inspect show advanced options"
             ret.update(result=False, comment=comment)
             return ret
-        current = _read(_OPTION, instance_name, reader)
+        current = _config.read(_OPTION, instance_name, reader)
         if current["value"] != desired or current["value_in_use"] != desired:
             ret.update(result=False, comment="Cannot verify configured and active MAXDOP")
             return ret

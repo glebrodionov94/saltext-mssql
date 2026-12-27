@@ -13,6 +13,7 @@ _________
     _agent_state
     _audit
     _availability
+    _configuration
     _connection
     _database_mail
     _discovery
