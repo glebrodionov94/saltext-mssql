@@ -121,3 +121,114 @@ def test_failed_write_is_not_replayed_or_disclosed(server, raises):
     assert "provider secret" not in ret["comment"]
     if not raises:
         assert "show advanced options" in ret["comment"]
+
+
+@pytest.mark.parametrize("mode,target", [("dynamic", 8), ("absent", 0)])
+def test_preview_apply_repeat_and_drift(server, mode, target):
+    row, _, writes = server
+    calls = []
+
+    def plan(instance_name):
+        calls.append(instance_name)
+        return _automatic_plan(row)
+
+    state.__salt__["win_mssql_sizing.plan"] = plan
+
+    def reconcile():
+        if mode == "absent":
+            return state.absent("parallelism", "REPORTS")
+        return state.managed(name="parallelism", instance_name="REPORTS", dynamic_alloc=True)
+
+    expected = {"max_degree_of_parallelism": {"old": 4, "new": target}}
+    state.__opts__["test"] = True
+    preview = reconcile()
+    assert preview["result"] is None and preview["name"] == "parallelism"
+    assert preview["changes"] == expected and not writes
+    state.__opts__["test"] = False
+    applied = reconcile()
+    assert applied["result"] is True and applied["changes"] == expected
+    for preview_mode in (True, False):
+        state.__opts__["test"] = preview_mode
+        repeat = reconcile()
+        assert repeat["result"] is True and repeat["changes"] == {}
+    assert writes == [(_OPTION, target, "REPORTS", True)]
+    row.update(value=4, value_in_use=4)
+    assert reconcile()["changes"] == expected
+    assert len(writes) == 2
+    assert calls == (["REPORTS"] * 5 if mode == "dynamic" else [])
+
+
+def _automatic_plan(row):
+    from saltext.mssql.utils import _sizing
+
+    host = {
+        "major_version": 15, "edition": "Standard Edition", "is_clustered": 0,
+        "physical_memory_mb": 8192, "max_workers_count": 640, "stack_size_in_bytes": 2097152,
+        "cpu_count": 12, "scheduler_count": 12, "affinity_type_desc": "AUTO",
+        "online_node_count": 1,
+    }
+    nodes = [{"node_id": 0, "schedulers": 12, "online_scheduler_count": 12}]
+    options = [row]
+    for bound, value in (("min", 0), ("max", 4096)):
+        options.append({"name": f"{bound} server memory (MB)", "value": value,
+                        "value_in_use": value, "minimum": 0, "maximum": 2147483647})
+    return {"result": True, "instance_name": "Reports", **_sizing.plan(host, nodes, options)}
+
+
+@pytest.mark.parametrize("kwargs", [
+    {}, {"value": 0, "dynamic_alloc": True}, {"value": 2, "dynamic_alloc": False},
+    {"dynamic_alloc": 1}, {"value": 2, "dynamic_alloc": "false"},
+])
+def test_only_explicit_dynamic_mode_calls_sizing(server, kwargs):
+    calls = []
+    state.__salt__["win_mssql_sizing.plan"] = lambda **kw: calls.append(kw)
+    ret = state.managed(instance_name="REPORTS", **kwargs)
+    assert not calls
+    if kwargs.get("dynamic_alloc") is False:
+        assert ret["result"] is True
+    else:
+        assert ret["result"] is False and not server[2]
+
+
+@pytest.mark.parametrize("flag", [None, 0, 1, "false", "true"])
+def test_ambiguous_test_rejected_before_provider_access(server, flag):
+    calls = []
+    state.__opts__["test"] = flag
+    state.__salt__["win_mssql_sizing.plan"] = lambda **kw: calls.append(kw)
+    assert state.managed(1, "REPORTS")["result"] is False
+    assert state.absent("reset", "REPORTS")["result"] is False
+    assert state.managed(instance_name="REPORTS", dynamic_alloc=True)["result"] is False
+    assert not calls and not server[2]
+
+
+@pytest.mark.parametrize("key,bad", [
+    ("result", False), ("result", 1), ("instance_name", "OTHER"), ("reason", "unsupported"),
+    ("warnings", ["unsafe"]), ("sources", {"maxdop": "explicit"}), ("current", {}),
+    ("evidence", {}), ("evidence.is_clustered", 1), ("evidence.online_schedulers", 2),
+    ("recommended", {}), ("recommended.maxdop", 0), ("recommended.maxdop", True),
+    ("recommended.maxdop", "8"), ("recommended.maxdop", 8.0), ("recommended.maxdop", 9),
+    ("changes", {}), ("stale", None), ("raises", None),
+])
+def test_reject_unsafe_sizing_before_write(server, key, bad):
+    row, _, writes = server
+    plan = _automatic_plan(row)
+    if key == "stale":
+        row.update(value=2, value_in_use=2)
+    elif "." in key:
+        section, field = key.split(".")
+        plan[section][field] = bad
+    else:
+        plan[key] = bad
+
+    def sizing(instance_name):
+        if key == "raises":
+            raise ValueError("provider secret")
+        return plan
+
+    state.__salt__["win_mssql_sizing.plan"] = sizing
+    for preview in (True, False):
+        state.__opts__["test"] = preview
+        ret = state.managed(instance_name="REPORTS", dynamic_alloc=True)
+        assert ret["result"] is False and ret["changes"] == {}
+        assert "provider secret" not in ret["comment"]
+    assert not writes

@@ -13,8 +13,13 @@ def __virtual__():
 
 
 def present(name, database, owner=None, instance_name="MSSQLSERVER", members=None,
-            remove_members=None, allow_remove=False):
+            remove_members=None, allow_remove=False, exact=False):
     """Manage owner and named direct members. Preview lists drift; repeats are no-ops.
+
+    By default, unlisted members are unchanged. For user-defined roles only,
+    set ``exact=True`` with an explicit ``members`` list and omit ``remove_members``.
+    Removing extra direct members requires ``allow_remove=True``; with this
+    consent an empty list clears all direct members.
 
     .. code-block:: yaml
 
@@ -25,7 +30,7 @@ def present(name, database, owner=None, instance_name="MSSQLSERVER", members=Non
     """
     return _security.state(__salt__, __opts__, name, "database_role", instance_name, database,
                            owner=owner, members=members, remove_members=remove_members,
-                           allow_remove=allow_remove)
+                           allow_remove=allow_remove, exact=exact)
 
 
 def member_present(name, member, database, instance_name="MSSQLSERVER"):

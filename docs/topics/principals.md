@@ -6,6 +6,30 @@
 учётную запись с запретом видимости отдельных объектов. Для сопоставления
 пользователя с логином нужны оба уровня. Указывайте имена в регистре каталога.
 
+## Просмотр логинов, пользователей и ролей
+
+Для чтения не нужны права на изменение объектов. Укажите `database` для
+пользователей и ролей базы. В `info` первым аргументом идёт `name`.
+
+```bash
+salt-call --local win_mssql_login.list instance_name=ERP include_roles=True
+salt-call --local win_mssql_database_user.info name=AppUser database=Sales instance_name=ERP include_roles=True
+salt-call --local win_mssql_role.info name=Reporting instance_name=ERP include_members=True
+salt-call --local win_mssql_database_role.list database=Sales instance_name=ERP include_members=True
+```
+
+Сначала проверьте `result`. При успехе `list` возвращает `logins`, `users`
+или `roles`, а `info` — `exists` и соответствующее поле `login`, `user` или
+`role`. При `result=False` чтение не удалось, делать вывод об отсутствии нельзя.
+Даже при успешном чтении пустой список или `exists=False` не доказывают
+отсутствие объекта: SQL Server может скрывать метаданные от текущей учётной записи.
+
+Обе функции по умолчанию не запрашивают членство. С `include_roles=True`
+у каждого логина или пользователя появляется список `roles`, а с
+`include_members=True` у каждой роли — список `members`. В них входят только
+видимые прямые связи. Вложенные роли не раскрываются, эффективные права
+по этим спискам определить нельзя.
+
 ## Проверка цели перед изменением
 
 `manage_principal` повторно проверяет план перед первой записью, а после
@@ -92,3 +116,21 @@ report_readers:
 под разными именами, Salt отклоняет изменение роли. Проверьте, не переименовали
 ли участника и доступны ли метаданные. `members` добавляет участников, а не
 заменяет весь список, в отличие от `Members` в DSC.
+
+## Exact direct membership
+
+For user-defined server and database roles, `members` remains additive by default.
+Set `exact: true` with an explicit `members` list to manage all direct members
+(DSC `Members`). Do not combine with `remove_members`. Removing extra members
+requires `allow_remove: true`; an empty list with that consent clears direct
+membership. Fixed roles and protected principals are not supported in exact mode.
+Reserve exclusive access. Changes are verified individually, not atomic.
+
+```yaml
+app_readers:
+  win_mssql_database_role.present:
+    - database: ERP
+    - members: [app]
+    - exact: true
+    - allow_remove: true
+```

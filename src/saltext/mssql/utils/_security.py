@@ -189,6 +189,8 @@ def direct_members(query, row, database):
     rows = query(f"""SELECT p.name, rm.member_principal_id FROM sys.{scope}_role_members rm
                      LEFT JOIN sys.{scope}_principals p ON p.principal_id = rm.member_principal_id
                      WHERE rm.role_principal_id = ?""", (row["principal_id"],), database or "master")
+    if not isinstance(rows, (list, tuple)):
+        raise Refusal("Incomplete membership visibility")
     members = {}
     ids = set()
     for item in rows:
@@ -204,6 +206,12 @@ def direct_members(query, row, database):
 
 def role_plan(query, name, row, database, options, noun, identities):
     owner = options.get("owner")
+    exact = options.get("exact", False)
+    if exact:
+        if options.get("members") is None or options.get("remove_members") is not None:
+            raise Refusal("Exact membership requires members and excludes remove_members")
+        if options.get("membership_only") or protected(name, row, database) or (row and row["is_fixed_role"]):
+            raise Refusal("Exact membership requires an unprotected user-defined role")
     members = direct_members(query, row, database)
     todo = []
     if options.get("membership_only") and owner is not None:
@@ -230,6 +238,9 @@ def role_plan(query, name, row, database, options, noun, identities):
     seen = set()
     for key, action in (("members", "ADD"), ("remove_members", "DROP")):
         values = options.get(key)
+        if exact and action == "DROP":
+            # All requested names have been validated; never depend on SQL row order.
+            values = sorted(members.keys() - seen)
         if values is None:
             continue
         if not isinstance(values, (tuple, list)):
@@ -247,14 +258,24 @@ def role_plan(query, name, row, database, options, noun, identities):
             # A rename between enumeration and lookup can hide an existing edge.
             if target and member not in members and target["principal_id"] in members.values():
                 raise Refusal("Role member identity listed under a different name")
-            if (member in members) == (action == "ADD"):
+            matched = (member in members) == (action == "ADD")
+            if matched and not exact:
                 continue
             if action == "DROP" and options.get("allow_remove") is not True:
                 raise Refusal("Removing membership requires allow_remove=True")
             if not target or target["type"] not in ("S", "U", "G", "R") or protected(member, target, database):
                 raise Refusal("Missing, protected or incompatible member")
+            if exact and target["type"] == "R" and target["is_fixed_role"]:
+                raise Refusal("Exact membership cannot manage fixed role members")
+            if matched:
+                continue
             todo.append((f"{action.lower()}:{member}", {"member": member, "present": action == "ADD"},
                          f"ALTER {noun} {ident(name)} {action} MEMBER {ident(member)}"))
+    if exact:
+        if len({member.casefold() for member in seen}) != len(seen):
+            raise Refusal("Ambiguous role member spelling")
+        if direct_members(query, row, database) != members:
+            raise Refusal("Direct membership changed during planning")
     return todo
 
 
@@ -270,7 +291,7 @@ def protected(name, row, database):
     )
 
 
-_ROLE_OPTIONS = {"owner", "members", "remove_members", "allow_remove", "membership_only"}
+_ROLE_OPTIONS = {"owner", "members", "remove_members", "allow_remove", "membership_only", "exact"}
 _FIELDS = {
     "login": {"login_type", "check_policy", "check_expiration", "default_database",
               "password_profile", "enabled"},
@@ -289,7 +310,8 @@ def plan(query, name, kind, database, options, identities, *, created=False):
         ident(database)
     elif database is not None:
         raise Refusal("Server principals do not accept a database")
-    for flag in ("absent", "allow_drop", "membership_only", "enabled", "allow_remove", "allow_remap"):
+    for flag in ("absent", "allow_drop", "membership_only", "enabled", "allow_remove", "allow_remap",
+                 "exact"):
         if flag in options and type(options[flag]) is not bool:
             raise Refusal(f"{flag} must be a boolean")
     absent = options.get("absent", False)

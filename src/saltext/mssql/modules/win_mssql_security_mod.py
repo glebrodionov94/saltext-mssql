@@ -48,35 +48,112 @@ def _run(sql, instance_name="MSSQLSERVER", confirm=False, database="master"):
         conn.close()
 
 
-def login_list(instance_name="MSSQLSERVER"):
-    """List server principals without returning password material."""
-    try:
-        rows = _query("""
-            SELECT sp.name, sp.type_desc AS login_type, sp.is_disabled,
-                   sp.default_database_name, sp.create_date, sp.modify_date
-            FROM sys.server_principals AS sp
-            WHERE sp.type IN ('S', 'U', 'G') AND sp.name NOT LIKE '##%'
-            ORDER BY sp.name
-        """, instance_name=instance_name)["rows"]
-        return {"result": True, "logins": rows}
-    except Exception as exc:
-        return {"result": False, "error": str(exc)}
+_ALL = object()
 
 
-def login_info(name, instance_name="MSSQLSERVER"):
-    """Return one login's metadata, never its secret."""
+def _principal_sql(kind, scope, named, expand):
+    """Use only fixed fragments; keep legacy list filters separate from name lookup."""
+    if kind == "login":
+        alias = "sp"
+        fields = """sp.name, sp.type_desc AS login_type, sp.is_disabled,
+                    sp.default_database_name, sp.create_date, sp.modify_date,
+                    sl.is_policy_checked, sl.is_expiration_checked"""
+        source = """sys.server_principals AS sp
+            LEFT JOIN sys.sql_logins AS sl ON sp.principal_id = sl.principal_id"""
+        where = "sp.name = ?" if named else "sp.type IN ('S', 'U', 'G') AND sp.name NOT LIKE '##%'"
+    elif kind == "user":
+        alias = "dp"
+        fields = """dp.name, dp.type_desc AS user_type, dp.default_schema_name,
+                    sp.name AS login_name, dp.create_date, dp.modify_date"""
+        source = """sys.database_principals AS dp
+            LEFT JOIN sys.server_principals AS sp ON dp.sid = sp.sid"""
+        where = "dp.name = ?" if named else (
+            "dp.type IN ('S', 'U', 'G', 'E', 'X') "
+            "AND dp.name NOT IN ('dbo','guest','sys','INFORMATION_SCHEMA')"
+        )
+    else:
+        alias = "rp" if expand else ""
+        prefix = "rp." if expand else ""
+        fields = prefix + "name, "
+        if scope == "database":
+            fields += prefix + "type_desc, "
+        fields += f"{prefix}is_fixed_role, {prefix}create_date, {prefix}modify_date"
+        source = f"sys.{scope}_principals" + (" AS rp" if expand else "")
+        where = prefix + "type = 'R'" + (f" AND {prefix}name = ?" if named else "")
+
+    order = f"{alias}.name" if alias else "name"
+    if expand:
+        root, target = ("role", "member") if kind == "role" else ("member", "role")
+        fields += ", related.name AS related_name"
+        source += f"""
+            LEFT JOIN sys.{scope}_role_members AS edge
+              ON edge.{root}_principal_id = {alias}.principal_id
+            LEFT JOIN sys.{scope}_principals AS related
+              ON related.principal_id = edge.{target}_principal_id"""
+        order += ", related.name"
+    return f"SELECT {fields} FROM {source} WHERE {where} ORDER BY {order}"
+
+
+def _inventory(kind, scope, instance_name, expand, database="master", name=_ALL):
+    detail = "members" if kind == "role" else "roles"
+    if not isinstance(expand, bool):
+        return {"result": False, "error": f"include_{detail} must be a boolean"}
+    named = name is not _ALL
+    if named and (not isinstance(name, str) or not name or "\x00" in name):
+        return {"result": False, "error": "Invalid principal name"}
     try:
-        rows = _query("""
-            SELECT sp.name, sp.type_desc AS login_type, sp.is_disabled,
-                   sp.default_database_name, sp.create_date, sp.modify_date,
-                   sl.is_policy_checked, sl.is_expiration_checked
-            FROM sys.server_principals AS sp
-            LEFT JOIN sys.sql_logins AS sl ON sp.principal_id = sl.principal_id
-            WHERE sp.name = ?
-        """, (name,), instance_name)["rows"]
-        return {"result": True, "exists": bool(rows), "login": rows[0] if rows else None}
+        sql = _principal_sql(kind, scope, named, expand)
+        rows = _query(sql, (name,) if named else (), instance_name, database)["rows"]
+        if expand:
+            grouped = {}
+            for row in rows:
+                related = row.pop("related_name")
+                principal = grouped.setdefault(row["name"], row)
+                names = principal.setdefault(detail, [])
+                if related is not None:
+                    names.append(related)
+            rows = list(grouped.values())
+        if named:
+            return {"result": True, "exists": bool(rows), kind: rows[0] if rows else None}
+        result = {"result": True, kind + "s": rows}
+        if scope == "database":
+            result["database"] = database
+        return result
     except Exception as exc:
-        return {"result": False, "error": str(exc)}
+        # Preserve only the two public denial diagnostics, never driver text.
+        for denial in ("catalog denied", "access denied"):
+            if exc.args == (denial,):
+                return {"result": False, "error": denial}
+        return {"result": False, "error": "Unable to read principal catalog"}
+
+
+def login_list(instance_name="MSSQLSERVER", include_roles=False):
+    """List visible server logins in ``logins``.
+
+    ``include_roles`` adds only visible direct roles by name.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' win_mssql_security.login_list include_roles=True
+    """
+    return _inventory("login", "server", instance_name, include_roles)
+
+
+def login_info(name, instance_name="MSSQLSERVER", include_roles=False):
+    """Return ``exists`` and ``login`` (None if not visible).
+
+    ``include_roles`` adds only visible direct roles by name.
+    Legacy name matching does not check principal type.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' win_mssql_security.login_info name=app include_roles=True
+    """
+    return _inventory("login", "server", instance_name, include_roles, name=name)
 
 
 def _login_password(name, password_profile):
@@ -188,35 +265,33 @@ def drop_login(name, instance_name="MSSQLSERVER", confirm=False):
         return {"result": False, "error": str(exc)}
 
 
-def database_users(database, instance_name="MSSQLSERVER"):
-    """List users in one local database."""
-    try:
-        rows = _query("""
-            SELECT dp.name, dp.type_desc AS user_type, dp.default_schema_name,
-                   sp.name AS login_name, dp.create_date, dp.modify_date
-            FROM sys.database_principals AS dp
-            LEFT JOIN sys.server_principals AS sp ON dp.sid = sp.sid
-            WHERE dp.type IN ('S', 'U', 'G', 'E', 'X') AND dp.name NOT IN ('dbo','guest','sys','INFORMATION_SCHEMA')
-            ORDER BY dp.name
-        """, instance_name=instance_name, database=database)["rows"]
-        return {"result": True, "database": database, "users": rows}
-    except Exception as exc:
-        return {"result": False, "error": str(exc)}
+def database_users(database, instance_name="MSSQLSERVER", include_roles=False):
+    """List visible database users in ``users``.
+
+    ``include_roles`` adds only visible direct roles by name.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' win_mssql_security.database_users database=Sales include_roles=True
+    """
+    return _inventory("user", "database", instance_name, include_roles, database)
 
 
-def database_user_info(name, database, instance_name="MSSQLSERVER"):
-    """Return one database user's metadata."""
-    try:
-        rows = _query("""
-            SELECT dp.name, dp.type_desc AS user_type, dp.default_schema_name,
-                   sp.name AS login_name
-            FROM sys.database_principals AS dp
-            LEFT JOIN sys.server_principals AS sp ON dp.sid = sp.sid
-            WHERE dp.name = ?
-        """, (name,), instance_name, database)["rows"]
-        return {"result": True, "exists": bool(rows), "user": rows[0] if rows else None}
-    except Exception as exc:
-        return {"result": False, "error": str(exc)}
+def database_user_info(name, database, instance_name="MSSQLSERVER", include_roles=False):
+    """Return ``exists`` and ``user`` (None if not visible).
+
+    ``include_roles`` adds only visible direct roles by name.
+    Legacy name matching does not check principal type.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' win_mssql_security.database_user_info name=reader database=Sales include_roles=True
+    """
+    return _inventory("user", "database", instance_name, include_roles, database, name=name)
 
 
 def create_database_user(name, database, login_name=None, default_schema=None,
@@ -270,16 +345,32 @@ def set_database_role_member(role, member, database, add=True, instance_name="MS
         return {"result": False, "error": str(exc)}
 
 
-def server_role_list(instance_name="MSSQLSERVER"):
-    """List fixed and user-defined server roles."""
-    try:
-        rows = _query("""
-            SELECT name, is_fixed_role, create_date, modify_date
-            FROM sys.server_principals WHERE type = 'R' ORDER BY name
-        """, instance_name=instance_name)["rows"]
-        return {"result": True, "roles": rows}
-    except Exception as exc:
-        return {"result": False, "error": str(exc)}
+def server_role_list(instance_name="MSSQLSERVER", include_members=False):
+    """List visible server roles in ``roles``.
+
+    ``include_members`` adds only visible direct members by name.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' win_mssql_security.server_role_list include_members=True
+    """
+    return _inventory("role", "server", instance_name, include_members)
+
+
+def server_role_info(name, instance_name="MSSQLSERVER", include_members=False):
+    """Return ``exists`` and ``role`` (None if not visible).
+
+    ``include_members`` adds only visible direct members by name.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' win_mssql_security.server_role_info name=operators include_members=True
+    """
+    return _inventory("role", "server", instance_name, include_members, name=name)
 
 
 def server_role_membership(role, member, instance_name="MSSQLSERVER"):
@@ -307,17 +398,32 @@ def set_server_role_member(role, member, add=True, instance_name="MSSQLSERVER", 
         return {"result": False, "error": str(exc)}
 
 
-def database_role_list(database, instance_name="MSSQLSERVER"):
-    """List database roles in a local database."""
-    try:
-        rows = _query("""
-            SELECT name, type_desc, is_fixed_role, create_date, modify_date
-            FROM sys.database_principals
-            WHERE type = 'R' ORDER BY name
-        """, instance_name=instance_name, database=database)["rows"]
-        return {"result": True, "database": database, "roles": rows}
-    except Exception as exc:
-        return {"result": False, "error": str(exc)}
+def database_role_list(database, instance_name="MSSQLSERVER", include_members=False):
+    """List visible database roles in ``roles``.
+
+    ``include_members`` adds only visible direct members by name.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' win_mssql_security.database_role_list database=Sales include_members=True
+    """
+    return _inventory("role", "database", instance_name, include_members, database)
+
+
+def database_role_info(name, database, instance_name="MSSQLSERVER", include_members=False):
+    """Return ``exists`` and ``role`` (None if not visible).
+
+    ``include_members`` adds only visible direct members by name.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' win_mssql_security.database_role_info name=db_owner database=Sales include_members=True
+    """
+    return _inventory("role", "database", instance_name, include_members, database, name=name)
 
 
 def create_database_role(name, database, owner=None, instance_name="MSSQLSERVER", confirm=False):
