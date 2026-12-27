@@ -7,7 +7,7 @@ Use test=True to preview without writes. Applying requires confirm=True.
 
 from builtins import list as _list
 
-from saltext.mssql.utils import _database
+from saltext.mssql.utils import _database, _database_copy
 from saltext.mssql.utils._platform import is_windows
 
 __virtualname__ = "win_mssql_database"
@@ -170,3 +170,23 @@ def drop(name, instance_name="MSSQLSERVER", allow_drop=False, confirm=False, tes
         salt-call --local win_mssql_database.drop name=Sales instance_name=ERP allow_drop=True test=True
     """
     return _manage("drop", name, instance_name, confirm, test, allow_drop=allow_drop)
+
+
+def copy(source, destination, instance_name="MSSQLSERVER", data_directory=None,
+         log_directory=None, overwrite=False, timeout=3600, confirm=False, test=False):
+    """Create an independent writable copy on the same standalone instance.
+
+    Use a new database name. Overwrite is reserved and must be False.
+    Preview checks catalog and paths only. Applying requires confirm=True,
+    sysadmin and private local directories accessible to SQL Server and Salt.
+    A failed attempt can leave temporary media or a restoring database.
+    Inspect phase and temporary_file before retrying. Never run on every highstate.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt 'sql-lab' win_mssql_database.copy Sales SalesTest test=True
+    """
+    return _database_copy.run(__pillar__, source, destination, instance_name,
+                              data_directory, log_directory, overwrite, timeout, confirm, test)

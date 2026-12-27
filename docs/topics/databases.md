@@ -69,3 +69,44 @@ the same database. No forced disconnection or automatic retry is attempted.
 Serialize administration: inventory and DDL are not one transaction. On failure
 check the catalog and any confirmed changes before retrying; creation is not
 rolled back automatically. Validate on a disposable instance first.
+
+## Copy to a new database on this instance
+
+`win_mssql_database.copy` is a one-shot execution function, not a state.
+Use trusted sources only: the copy includes data, database users, permissions
+and executable objects. External references may still point to live systems.
+
+```bash
+salt-call --local win_mssql_database.copy ERP ERP_TEST test=True
+salt-call --local win_mssql_database.copy ERP ERP_TEST confirm=True
+```
+
+Run the second command only after reviewing the preview. Alternatively, in
+an explicitly invoked SLS (not a recurring highstate):
+
+```yaml
+copy_erp_once:
+  module.run:
+    - win_mssql_database.copy:
+      - source: ERP
+      - destination: ERP_TEST
+      - instance_name: MSSQLSERVER
+      - confirm: true
+```
+
+Use a standalone local SQL Server with sysadmin and a visible default backup
+path. Only online writable multi-user, unencrypted user databases with ordinary
+ROWS and LOG files are supported. Reserve exclusive administration and trusted
+local directories accessible to both Salt and SQL Server. Optional `data_directory`
+and `log_directory` override the instance defaults. All files get new paths;
+logical file names are preserved. The free-space check is an estimate, not a
+reservation. `timeout` is per SQL statement (default 3600 seconds).
+
+Preview performs catalog and path checks, not a backup or restore. Applying uses
+one temporary checksummed COPY_ONLY full backup, verifies it, restores with MOVE
+and verifies ONLINE, writable status and file mapping. Cleanup removes only the
+verified temporary file. No overwrite (`overwrite=True` is rejected), disconnects,
+source detach or automatic retry. An existing target fails even on repeat.
+On failure inspect `phase`, `changes`, `temporary_file` if present, SQL history,
+files and database state. A partial restore may remain. Protect retained media
+like the source; do not retry blindly or remove another operator's files.
