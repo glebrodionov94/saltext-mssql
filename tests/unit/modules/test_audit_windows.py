@@ -37,15 +37,15 @@ def test_freshness_identity(monkeypatch):
                                    r"DBNMPNTW,\\HOST\PIPE\MSSQL$ERP\sql\query"])
 def test_alias_roundtrip(monkeypatch, value):
     monkeypatch.setattr(instance._registry, "read", lambda key: value)
-    settings = instance.alias_info("ERP", include_settings=True)["settings"]
-    assert instance.manage_alias("ERP", test=True, **settings)["changes"] == {}
+    settings = instance.alias_info("ERP")["item"]["settings"]
+    assert instance.manage_alias("ERP", test=True, settings=settings)["status"] == "noop"
 
 
 def test_ambiguity(monkeypatch):
     monkeypatch.setattr(instance._registry, "alias_keys", lambda name: {"32": 1, "64": 2})
     monkeypatch.setattr(instance._registry, "read", lambda key: f"DBMSSOCN,HOST,{key}")
     result = instance.alias_info("ERP", include_settings=True)
-    assert result["settings"] is None and result["reason"]
+    assert not result["item"]["settings"] and result["item"]["state"]["conflict"] is True
 
 
 def test_metadata(monkeypatch):

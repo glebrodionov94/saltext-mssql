@@ -113,7 +113,8 @@ blocks a real change until the reviewed SLS explicitly allows it.
 report_catalog_query_timeout:
   win_mssql_rs_catalog.timeouts:
     - name: SSRS
-    - query_timeout: 60
+    - settings:
+        query_timeout: 60
     - confirm: false
 ```
 

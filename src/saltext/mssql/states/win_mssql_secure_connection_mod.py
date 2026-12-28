@@ -1,6 +1,6 @@
 """Manage SQL Server TLS configuration without a service restart."""
 
-from saltext.mssql.utils._instance_state import apply as _apply
+from saltext.mssql.utils._instance_operation import apply as _apply
 
 __virtualname__ = "win_mssql_secure_connection"
 _FUNCTION = "win_mssql_host.manage_secure_connection"

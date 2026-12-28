@@ -359,5 +359,5 @@ class InstanceInventoryTests(unittest.TestCase):
             discover.return_value = [{"name": "ERP", "instance_id": "MSSQL16.ERP"}]
             result = windows.protocol_info("ERP")
             self.assertTrue(result["result"], result)
-            self.assertEqual(set(result["protocols"]), {"tcp", "named_pipes", "shared_memory"})
+            self.assertEqual(set(result["item"]["state"]["protocols"]), {"tcp", "named_pipes", "shared_memory"})
             discover.assert_called_once()

@@ -265,7 +265,7 @@ name. Check audit GUID, specification bindings, action groups, enabled flags,
 `sys.dm_server_audit_status`, disk capacity and engine write rights. STARTED
 is not proof of delivery: verify an authorized test event in the destination.
 Preserve files and record any collection gap. After partial DDL inspect
-`changes.completed` and re-read inventory. Restore the approved FILE target
+`progress.completed` and re-read inventory. Restore the approved FILE target
 before enabling dependent specifications. Disabling or rebinding can interrupt
 other consumers and needs `allow_change: true`. Never remove the parent to
 repair a specification. See [audit dependencies](audit.md).

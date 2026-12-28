@@ -1,6 +1,6 @@
 """Manage local inbound SQL service rules in Windows Firewall."""
 
-from saltext.mssql.utils._instance_state import apply as _apply
+from saltext.mssql.utils._instance_operation import apply as _apply
 
 __virtualname__ = "win_mssql_firewall"
 _FUNCTION = "win_mssql_host.manage_firewall"

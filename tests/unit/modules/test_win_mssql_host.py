@@ -142,7 +142,8 @@ class HostTests(unittest.TestCase):
         self.apply(None, None)
         result = firewall.present("test", _NET)
         self.assertFalse(result["result"])
-        self.assertEqual(result["changes"], {"write_completed": True})
+        self.assertEqual(result["changes"], {})
+        self.assertIn("Verification failed", result["comment"])
         self.assertEqual(self.run.call_count, 3)
 
     def test_concurrent_change_fails_closed(self):

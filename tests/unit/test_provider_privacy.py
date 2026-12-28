@@ -66,7 +66,7 @@ def test_provider_failure_through_states(run, caplog, mode):
     else:
         run.return_value = _reply({"error": {"message": _DETAIL}}, int(mode == "nonzero"))
     for result in (host.secure_connection_info(), reporting.info(),
-                   tls.managed("MSSQLSERVER", "a" * 40), reports.managed("SSRS", reports_directory="Portal")):
+                   tls.managed("MSSQLSERVER", "a" * 40), reports.managed("SSRS", settings={"reports_directory": "Portal"})):
         assert result["result"] is False and result["changes"] == {}
         assert result.get("error") or result["comment"]
         _clean(caplog, result)
@@ -110,7 +110,7 @@ def test_unexpected_provider_exception(run, monkeypatch, caplog, error):
     monkeypatch.setattr(_windows_provider, "run", Mock(side_effect=error(_DETAIL)))
     monkeypatch.setattr(_reporting_provider, "run", Mock(side_effect=error(_DETAIL)))
     for result in (host.secure_connection_info(), reporting.info(),
-                   tls.managed("MSSQLSERVER", "a" * 40), reports.managed("SSRS", reports_directory="Portal")):
+                   tls.managed("MSSQLSERVER", "a" * 40), reports.managed("SSRS", settings={"reports_directory": "Portal"})):
         assert result["result"] is False and result["changes"] == {}
         _clean(caplog, result)
     run.assert_not_called()
@@ -121,7 +121,7 @@ def test_tls_failed_verification_preserves_write(run, monkeypatch, caplog):
     monkeypatch.setattr(_windows_provider, "run", provider)
     result = tls.managed("MSSQLSERVER", "a" * 40)
     assert provider.call_count == 3 and result["result"] is False
-    assert result["changes"] == {"write_completed": True}
+    assert result["changes"] == {} and "Verification failed" in result["comment"]
     _clean(caplog, result)
 
 
@@ -164,7 +164,7 @@ def test_configuration_schema(run, caplog, field):
     assert run.call_count == 2
     _clean(caplog, result)
     if field is None:
-        assert result["result"] is True and result["configuration"] == configuration
+        assert result["result"] is True and result["item"]["state"]["configuration"] == configuration
     else:
         assert result["result"] is False
 

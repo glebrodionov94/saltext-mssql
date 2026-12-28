@@ -2,7 +2,7 @@
 
 from saltext.mssql.utils import _windows_provider as _provider
 from saltext.mssql.utils import _windows_settings as _settings
-from saltext.mssql.utils import _connection
+from saltext.mssql.utils import _connection, _operation
 from saltext.mssql.utils._platform import is_windows
 
 __virtualname__ = "win_mssql_host"
@@ -21,7 +21,7 @@ def _message(exc):
 
 
 def _error(exc):
-    return {"result": False, "changes": {}, "error": _message(exc)}
+    return _operation.outcome("failed", _message(exc), stage="preflight", code="host_check_failed")
 
 
 def _guard(test, confirm):
@@ -46,7 +46,7 @@ def _activation(kind, state, result):
     """Keep runtime evidence distinct from the restart impact of a planned write."""
     if kind not in ("account", "tls"):
         return result
-    changes = result["changes"]
+    changes = result.get("plan", result["changes"])
     affects_start = bool(changes) if kind == "account" else bool(
         {"thumbprint", "force_encryption"}.intersection(changes)
     )
@@ -57,7 +57,7 @@ def _activation(kind, state, result):
     else:
         if kind == "tls":
             result["comment"] += ". Effective TLS settings unknown"
-            if affects_start and result["result"] is True and status == "Running":
+            if affects_start and result["status"] == "applied" and status == "Running":
                 pending = True
         elif pending is None:
             result["comment"] += ". Running identity unknown"
@@ -77,7 +77,7 @@ def _manage(kind, request, test, *, profile=None, force=False):
     _settings.check_service(kind, request, before)
     changes = _settings.changes(kind, before["state"], request, force)
     if not changes:
-        result = {"result": True, "changes": {}, "comment": "Local configuration already matches"}
+        result = _operation.outcome("noop", "Local configuration already matches")
         return _activation(kind, before["state"], result)
     if before["admin"] is not True:
         raise _settings.Refusal("Local administrator rights required")
@@ -89,13 +89,12 @@ def _manage(kind, request, test, *, profile=None, force=False):
                 raise _provider.ProviderError("The provider did not confirm the change")
         except Exception as exc:
             target = "TLS settings and private key ACL" if kind == "tls" else f"{kind} settings"
-            failure = _error(_provider.ProviderError(
-                f"{_message(exc)}. Check whether the local {target} changed before retrying"
-            ))
+            message = f"{_message(exc)}. Check whether the local {target} changed before retrying"
+            verified = {}
             if "key_read" in changes and isinstance(exc, _provider.ProviderError) and exc.key_granted:
-                failure["changes"] = {"key_read": changes["key_read"]}
-                failure["error"] += ". Private key Read grant verified; inspect before restarting"
-            return failure
+                verified["key_read"] = changes["key_read"]
+                message += ". Private key Read grant verified; inspect before restarting"
+            return _operation.outcome("uncertain", message, verified, stage="write")
         finally:
             password = None
         try:
@@ -104,12 +103,12 @@ def _manage(kind, request, test, *, profile=None, force=False):
             if _settings.changes(kind, after["state"], request):
                 raise RuntimeError("Configuration did not converge")
         except Exception as exc:
-            return {"result": False, "changes": {"write_completed": True},
-                    "error": f"Inspect the local {kind} settings. Verification failed. {_message(exc)}"}
+            return _operation.outcome("uncertain", f"Inspect the local {kind} settings. Verification failed. {_message(exc)}",
+                                      stage="readback", acknowledged=True)
     message = "Would change local configuration" if test else "Verified local configuration"
     if kind == "account" and not test:
         message = "WMI accepted the change and the configured identity was verified"
-    result = {"result": None if test else True, "changes": changes, "comment": message}
+    result = _operation.outcome("planned" if test else "applied", message, changes)
     return _activation(kind, (before if test else after)["state"], result)
 
 
