@@ -38,7 +38,8 @@ fabrikam_database:
   win_mssql_database.present:
     - name: Fabrikam
     - instance_name: DSC
-    - compatibility_level: 130
+    - settings:
+        compatibility_level: 130
 ```
 
 Save the example as `migration/fabrikam.sls` under the approved file root.
@@ -112,7 +113,8 @@ blocks a real change until the reviewed SLS explicitly allows it.
 report_catalog_query_timeout:
   win_mssql_rs_catalog.timeouts:
     - name: SSRS
-    - query_timeout: 60
+    - settings:
+        query_timeout: 60
     - confirm: false
 ```
 

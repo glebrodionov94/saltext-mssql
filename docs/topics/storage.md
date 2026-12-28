@@ -1,7 +1,7 @@
 # Локальные файлы и файловые группы SQL Server
 
 `win_mssql_storage.info name=Lab instance_name=MSSQLSERVER` читает каталоги
-самой БД. Ключи `files` — логические имена; `physical_name` — путь на сервере.
+самой БД. Наблюдения находятся в `item.state`. Ключи `files` — логические имена; `physical_name` — путь на сервере.
 `size_kb` и `max_size_kb` выражены в КиБ (значение `-1` в каталоге возвращается
 как `unlimited`, `0` означает запрет увеличения). `growth` — строка с `KB`
 или `%`; `0KB` отключает автоувеличение. `filegroups` и `default_filegroup`
@@ -11,21 +11,28 @@
 Lab:
   win_mssql_storage.managed:
     - instance_name: MSSQLSERVER
-    - filegroups:
-        Reports: {}
-    - files:
-        Lab_reports:
-          type: data
-          physical_name: 'D:\SQLData\Lab_reports.ndf'
-          filegroup: Reports
-          size: 128MB
-          max_size: 4GB
-          growth: 64MB
-        Lab_log:
-          type: log
-          growth: '10%'
-    - default_filegroup: Reports
+    - settings:
+        filegroups:
+          Reports: {}
+        files:
+          Lab_reports:
+            type: data
+            physical_name: 'D:\SQLData\Lab_reports.ndf'
+            filegroup: Reports
+            size: 128MB
+            max_size: 4GB
+            growth: 64MB
+          Lab_log:
+            type: log
+            growth: '10%'
+        default_filegroup: Reports
 ```
+
+`manage` в режиме проверки возвращает `result: true`, `status: planned` и
+непустой `plan` только при отличиях. `changes` содержит лишь подтверждённые
+изменения. Ключи `files` и `filegroups` индексируются точными именами;
+для добавления `old` равен null, для удаления `new` равен null.
+`allow_remove` передавайте отдельно от `settings`.
 
 Пример предполагает существующие БД `Lab` и журнал `Lab_log`. Для нового
 журнала нужны `type: log`, новый `physical_name` с `.ldf` и `size`, без
@@ -85,7 +92,7 @@ Server 2017+ (`EngineEdition` 2, 3, 4), обычные группы ROWS и жу
 после сверки с `sys.dm_db_file_space_usage` и `sys.allocation_units`.
 Для удаления файла данных или группы нужен `VIEW DEFINITION` БД. Для журнала
 требуется подтверждение неактивности всех VLF. После удаления хотя бы один журнал
-и хотя бы один файл данных группы по умолчанию должны оставаться в состоянии
+и все файлы данных непустой группы по умолчанию должны оставаться в состоянии
 `ONLINE` и быть доступны для записи. Модуль не опустошает файлы и не удаляет
 первичный файл данных или последний журнал. Сам сервер может дополнительно запретить удаление.
 После проверки отсутствия файла отдельным применением укажите
@@ -93,3 +100,17 @@ Server 2017+ (`EngineEdition` 2, 3, 4), обычные группы ROWS и жу
 удалить PRIMARY, группу по умолчанию, группу с файлами или ссылками объектов.
 Пропуск ресурса не означает удаления. Удаление файла средствами SQL Server
 может удалить и физический файл: заранее проверьте резервную копию.
+
+## Повтор после автоувеличения
+
+`size` задаёт точный размер: меньший размер по-прежнему отклоняется.
+Вместо него можно задать `min_size: 8MB` в тех же единицах. Если файл уже
+больше, модуль не меняет размер, но может исправить `growth`. Задавать обе
+границы одновременно нельзя. `item.settings` возвращает такой patch по
+точным логическим именам без путей и удаления; передайте непустой `settings`
+как `settings=item["settings"]` в `manage` с тем же именем БД и `test=True`. Не передавайте
+вместе с ним исходный `files`. Файлы FILESTREAM и непредставимые размеры
+не экспортируются. Выбор `default_filegroup` относится только к FG; независимый
+FD остаётся видимым в `filegroups`. Все файлы целевой FG должны быть ONLINE
+и доступны для записи, включая носитель. Не задавайте другую группу через
+`database_options`. При `uncertain: true` проверьте каталог до повтора.

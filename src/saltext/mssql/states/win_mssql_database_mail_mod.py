@@ -1,6 +1,6 @@
 """Manage a Database Mail account, profile and association."""
 
-from saltext.mssql.utils._instance_state import apply as _apply
+from saltext.mssql.utils import _operation
 
 __virtualname__ = "win_mssql_database_mail"
 _FUNCTION = "win_mssql_database_mail.manage"
@@ -12,12 +12,20 @@ def __virtual__():
     return __virtualname__
 
 
+def _apply(label, **kwargs):
+    test = __opts__.get("test", False)
+    try:
+        if type(test) is not bool:
+            raise ValueError
+        reply = __salt__[_FUNCTION](test=test, confirm=not test, **kwargs)
+    except Exception:
+        reply = _operation.outcome("failed", "Operation failed; inspect before retrying")
+    return _operation.state(label, reply, test)
+
+
 def managed(
-    name, profile_name, email_address, mail_server_name, instance_name="MSSQLSERVER",
-    display_name=None, reply_to_address=None, description=None, tcp_port=None,
-    use_default_credentials=None, enable_ssl=None, logging_level=None,
+    name, profile_name, settings, instance_name="MSSQLSERVER",
     username=None, password=None, update_password=False,
-    public_profile=None, default_profile=None,
 ):
     """
     Manage a mail account and profile without sending mail.
@@ -25,6 +33,9 @@ def managed(
     Test mode previews changes. A matching pair returns success with no changes.
     For SMTP authentication supply username and password together over SSL.
     Set update_password=True only for deliberate rotation, then reset it.
+    Use account_description and profile_description independently, or description
+    for both. Rotation reports planned or submitted, never password equality.
+
     Public access requires public_profile=True; default_profile=True never
     replaces another public default. Shared pairs cannot opt in.
 
@@ -33,18 +44,14 @@ def managed(
         Ops:
           win_mssql_database_mail.managed:
             - profile_name: Alerts
-            - email_address: ops@example.org
-            - mail_server_name: smtp.example.org
-            - enable_ssl: true
+            - settings:
+                email_address: ops@example.org
+                mail_server_name: smtp.example.org
+                enable_ssl: true
     """
-    return _apply(
-        name, __salt__[_FUNCTION], __opts__, name=name, profile_name=profile_name,
-        email_address=email_address, mail_server_name=mail_server_name, instance_name=instance_name,
-        display_name=display_name, reply_to_address=reply_to_address, description=description,
-        tcp_port=tcp_port, use_default_credentials=use_default_credentials, enable_ssl=enable_ssl,
-        logging_level=logging_level, username=username, password=password,
-        update_password=update_password, public_profile=public_profile, default_profile=default_profile,
-    )
+    return _apply(name, name=name, profile_name=profile_name, settings=settings,
+                  instance_name=instance_name, username=username, password=password,
+                  update_password=update_password)
 
 
 def absent(name, profile_name, instance_name="MSSQLSERVER", allow_drop=False):
@@ -62,6 +69,6 @@ def absent(name, profile_name, instance_name="MSSQLSERVER", allow_drop=False):
             - allow_drop: true
     """
     return _apply(
-        name, __salt__[_FUNCTION], __opts__, name=name, profile_name=profile_name,
+        name, name=name, profile_name=profile_name,
         instance_name=instance_name, ensure="absent", allow_drop=allow_drop,
     )

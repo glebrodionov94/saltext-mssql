@@ -12,22 +12,20 @@ def __virtual__():
     return __virtualname__
 
 
-def present(name, login_type=None, password_profile=None, instance_name="MSSQLSERVER",
-            default_database=None, check_policy=None, check_expiration=None):
+def present(name, settings={}, instance_name="MSSQLSERVER", password_profile=None):
     """Manage explicit fields only. Preview shows drift; repeats leave passwords alone.
 
     .. code-block:: yaml
 
         app:
           win_mssql_login.present:
-            - login_type: sql
+            - settings:
+                login_type: sql
+                default_database: Lab
             - password_profile: app
-            - default_database: Lab
     """
     return _security.state(__salt__, __opts__, name, "login", instance_name,
-                           login_type=login_type, password_profile=password_profile,
-                           default_database=default_database, check_policy=check_policy,
-                           check_expiration=check_expiration)
+                           settings=settings, password_profile=password_profile)
 
 
 def absent(name, instance_name="MSSQLSERVER", allow_drop=False):
@@ -40,7 +38,7 @@ def absent(name, instance_name="MSSQLSERVER", allow_drop=False):
             - allow_drop: true
     """
     return _security.state(__salt__, __opts__, name, "login", instance_name,
-                           absent=True, allow_drop=allow_drop)
+                           action="absent", allow_drop=allow_drop)
 
 
 def enabled(name, instance_name="MSSQLSERVER"):
@@ -51,7 +49,7 @@ def enabled(name, instance_name="MSSQLSERVER"):
         app:
           win_mssql_login.enabled: []
     """
-    return _security.state(__salt__, __opts__, name, "login", instance_name, enabled=True)
+    return _security.state(__salt__, __opts__, name, "login", instance_name, action="enabled")
 
 
 def disabled(name, instance_name="MSSQLSERVER"):
@@ -62,4 +60,4 @@ def disabled(name, instance_name="MSSQLSERVER"):
         app:
           win_mssql_login.disabled: []
     """
-    return _security.state(__salt__, __opts__, name, "login", instance_name, enabled=False)
+    return _security.state(__salt__, __opts__, name, "login", instance_name, action="disabled")

@@ -1,48 +1,43 @@
 """Idempotent state for local SQL Server Windows service status."""
 from __future__ import annotations
 
+from saltext.mssql.utils._instance_operation import apply as _apply
+
 __virtualname__ = "win_mssql_service"
 
 def __virtual__():
-    if "win_mssql_windows.service_status" not in __salt__:
-        return False, "The win_mssql_windows execution module is not available"
+    if "win_mssql_instance.manage_service" not in __salt__:
+        return False, "The win_mssql_instance execution module is not available"
     return __virtualname__
 
-def running(name="MSSQLSERVER", timeout=60):
-    return _set_state(name, "running", timeout)
 
-def stopped(name="MSSQLSERVER", timeout=60, allow_stop=False):
-    if allow_stop is not True:
-        return {
-            "name": name, "result": False, "changes": {},
-            "comment": "Stopping SQL Server is disruptive. Set allow_stop=True explicitly.",
-        }
-    return _set_state(name, "stopped", timeout)
+def running(name="MSSQLSERVER", timeout=60, instance_name=None):
+    """Start the explicit instance_name. Name is a label, timeout is seconds (minimum 5).
 
-def _set_state(instance_name, desired, timeout):
-    ret = {"name": instance_name, "result": True, "changes": {}, "comment": ""}
-    try:
-        current = __salt__["win_mssql_windows.service_status"](instance_name)
-        if not current.get("result"):
-            ret.update(result=False, comment=current.get("error", "Unable to inspect SQL Server service"))
-            return ret
-        old = current.get("state")
-        if old == desired:
-            ret["comment"] = f"SQL Server service is already {desired}"
-            return ret
-        changes = {"state": {"old": old, "new": desired}}
-        if __opts__.get("test"):
-            ret.update(result=None, changes=changes, comment=f"SQL Server service would be {desired}")
-            return ret
-        action = "start" if desired == "running" else "stop"
-        result = __salt__["win_mssql_windows.service_control"](
-            instance_name, action=action, confirm=True, timeout=timeout
-        )
-        if not result.get("result"):
-            ret.update(result=False, comment=result.get("error", "SQL Server service control failed"))
-            return ret
-        ret.update(changes=changes, comment=f"SQL Server service is now {desired}")
-        return ret
-    except Exception as exc:
-        ret.update(result=False, comment=str(exc))
-        return ret
+    Preview never starts a service. An already running service returns no changes.
+
+    .. code-block:: yaml
+
+        engine_ready:
+          win_mssql_service.running:
+            - instance_name: REPORTS
+    """
+    return _apply(name, __salt__["win_mssql_instance.manage_service"], __opts__,
+                  instance_name=instance_name, runtime_state="running", timeout=timeout)
+
+
+def stopped(name="MSSQLSERVER", timeout=60, allow_stop=False, instance_name=None):
+    """Stop the explicit instance_name only with explicit consent, even for preview.
+
+    Name is a label, timeout is seconds (minimum 5). Preview never stops a
+    service. An already stopped service returns no changes.
+
+    .. code-block:: yaml
+
+        maintenance_window:
+          win_mssql_service.stopped:
+            - instance_name: REPORTS
+            - allow_stop: true
+    """
+    return _apply(name, __salt__["win_mssql_instance.manage_service"], __opts__,
+                  instance_name=instance_name, runtime_state="stopped", timeout=timeout, allow_stop=allow_stop)

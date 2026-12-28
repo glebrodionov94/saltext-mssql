@@ -13,6 +13,7 @@ from saltext.mssql.utils import _preflight
 from saltext.mssql.utils import _availability
 from saltext.mssql.utils import _ha
 from saltext.mssql.utils import _ha_service
+from saltext.mssql.utils import _health
 from saltext.mssql.utils import _connection
 from saltext.mssql.utils._connection import connect
 from saltext.mssql.utils._discovery import snapshot as _snapshot, s3_capability as _s3_capability
@@ -108,7 +109,19 @@ def ping(instance_name="MSSQLSERVER", timeout=5):
                 "latency_ms": round((time.perf_counter() - started) * 1000, 2),
                 "checked_at": row.get("checked_at")}
     except Exception as exc:
-        result = _error(exc)
+        result = {"result": False, "error": "SQL connectivity probe failed",
+                  "error_type": type(exc).__name__}
+        if isinstance(exc, (_odbc.ODBCError, _connection.InvalidProfile)) and exc.args:
+            for message in ("ODBC statement failed", "ODBC connection failed",
+                            "Pillar compilation failed",
+                            "SQL Authentication requires resolved credentials in protected Pillar."):
+                if type(exc.args[-1]) is str and exc.args[-1] == message:
+                    result["error"] = message
+                    break
+        missing = "Required Microsoft ODBC Driver 18 or 17 not found"
+        if type(exc) is RuntimeError and exc.args == (missing,):
+            result["error"] = missing
+        log.warning("win_mssql ping: %s", result["error"])
         if isinstance(exc, _odbc.ODBCError) and len(exc.args) == 2:
             if exc.args[0] in ("HYT00", "HYT01", "S1T00", "HY008", "08001"):
                 result["sqlstate"] = exc.args[0]
@@ -180,7 +193,7 @@ def _server_info(instance_name, pillar, drivers=None):
 _DATABASE_COLUMNS = """
     d.name, d.state_desc AS state, d.recovery_model_desc AS recovery_model,
     d.compatibility_level, d.collation_name, d.user_access_desc AS user_access,
-    d.is_read_only, d.create_date, d.database_id,
+    d.is_read_only, d.create_date, d.database_id, CAST(r.database_guid AS varchar(36)) AS database_guid,
     CASE WHEN d.owner_sid IS NOT NULL THEN SUSER_SNAME(d.owner_sid) END AS owner
 """
 _FILE_FIELDS = ("logical_name", "file_type", "physical_name", "size_mb", "growth", "is_percent_growth")
@@ -188,7 +201,7 @@ _FILE_FIELDS = ("logical_name", "file_type", "physical_name", "size_mb", "growth
 
 _DATABASE_FIELDS = {
     "name", "state", "recovery_model", "compatibility_level", "collation_name", "user_access",
-    "is_read_only", "create_date", "database_id", "owner",
+    "is_read_only", "create_date", "database_id", "database_guid", "owner",
 }
 
 
@@ -220,6 +233,7 @@ def _database_rows(instance_name, name, files, system, options, size, backup):
                          OR HAS_PERMS_BY_NAME('master', 'DATABASE', 'CREATE DATABASE') = 1
                          THEN 1 ELSE 0 END AS can_confirm_absence"""
         expected.add("can_confirm_absence")
+    source += " LEFT JOIN sys.database_recovery_status AS r ON r.database_id = d.database_id"
     if options:
         columns += "".join(f", d.{field} AS {key}" for key, field in _INVENTORY_OPTIONS.items())
         expected.update(_INVENTORY_OPTIONS)
@@ -228,7 +242,7 @@ def _database_rows(instance_name, name, files, system, options, size, backup):
         columns += """, r.database_guid AS inventory_guid,
                       h.full_finish, h.differential_finish, h.log_finish"""
         expected.update(("inventory_guid", *_BACKUP_FIELDS))
-        source += """ LEFT JOIN sys.database_recovery_status AS r ON r.database_id = d.database_id
+        source += """
             LEFT JOIN (
                 SELECT database_guid,
                        MAX(CASE WHEN type = 'D' THEN backup_finish_date END) AS full_finish,
@@ -325,7 +339,10 @@ def _database_details(instance_name, files, name=None, *, system=True, options=F
                         raise ValueError
                     databases[-1]["files"].append(file_data)
                 last_file = file_id
+    from saltext.mssql.utils._database import settings
+
     for item in databases:
+        item["settings"] = settings(item)
         if options:
             item["options"] = {key: item.pop(key) for key in _INVENTORY_OPTIONS}
         if backup:
@@ -406,7 +423,8 @@ def database_info(name, instance_name="MSSQLSERVER", include_files=True,
 def backup_freshness(database_name=None, instance_name="MSSQLSERVER"):
     """Return one row per visible user database, including those without backups.
 
-    Use local SQL time and exclude copy-only and damaged backups. Requires
+    Use local SQL time, match by GUID across renames and exclude snapshot,
+    copy-only and damaged backups. Requires
     visibility into database recovery metadata and msdb backup history.
 
     CLI Example:
@@ -417,28 +435,8 @@ def backup_freshness(database_name=None, instance_name="MSSQLSERVER"):
     """
     if database_name is not None and (not isinstance(database_name, str) or not database_name.strip()):
         return {"result": False, "error": "Expected a non-empty database name"}
-    clause = " AND d.name = ?" if database_name is not None else ""
-    sql = """
-        SELECT d.name AS database_name, d.recovery_model_desc AS recovery_model,
-               CASE WHEN d.state_desc = 'ONLINE' AND r.database_guid IS NULL
-                    THEN 'UNKNOWN' ELSE d.state_desc END AS state,
-               h.full_finish, h.log_finish,
-               DATEDIFF_BIG(second, h.full_finish, GETDATE()) AS full_age,
-               DATEDIFF_BIG(second, h.log_finish, GETDATE()) AS log_age
-        FROM sys.databases AS d
-        LEFT JOIN sys.database_recovery_status AS r ON r.database_id = d.database_id
-        OUTER APPLY (
-            SELECT MAX(CASE WHEN b.type = 'D' THEN b.backup_finish_date END) AS full_finish,
-                   MAX(CASE WHEN b.type = 'L' THEN b.backup_finish_date END) AS log_finish
-            FROM msdb.dbo.backupset AS b
-            WHERE b.database_guid = r.database_guid AND b.database_name = d.name
-              AND b.type IN ('D', 'L') AND b.backup_finish_date IS NOT NULL
-              AND b.is_copy_only = 0 AND b.is_damaged = 0
-        ) AS h
-        WHERE d.database_id > 4 AND d.source_database_id IS NULL
-    """ + clause + " ORDER BY d.name"
     try:
-        params = () if database_name is None else (database_name,)
+        sql, params = _health.backup_freshness_query(database_name)
         rows = _query(sql, params, instance_name=instance_name)["rows"]
         return {"result": True, "instance_name": instance_name, "databases": rows}
     except Exception:
@@ -447,7 +445,8 @@ def backup_freshness(database_name=None, instance_name="MSSQLSERVER"):
 
 def backup_history(database_name=None, instance_name="MSSQLSERVER", limit=100):
     """
-    Read recent backup history from msdb.
+    Read 1..5000 joined media rows from msdb, not distinct backup sets.
+    Device paths and URLs are withheld.
 
     CLI Example:
 
@@ -455,24 +454,31 @@ def backup_history(database_name=None, instance_name="MSSQLSERVER", limit=100):
 
         salt-call --local win_mssql.backup_history limit=10
     """
-    limit = max(1, min(int(limit), 5000))
+    if type(limit) is not int or not 1 <= limit <= 5000:
+        return {"result": False, "error": "limit must be an integer from 1 to 5000"}
+    if database_name is not None and (not isinstance(database_name, str) or not database_name.strip()):
+        return {"result": False, "error": "Expected a non-empty database name"}
     sql = f"""
         SELECT TOP ({limit}) bs.database_name,
                CASE bs.type WHEN 'D' THEN 'Full' WHEN 'I' THEN 'Differential'
                             WHEN 'L' THEN 'Log' ELSE bs.type END AS backup_type,
                bs.backup_start_date, bs.backup_finish_date, bs.backup_size,
                bs.compressed_backup_size, bs.is_copy_only, bs.has_backup_checksums,
-               bmf.physical_device_name
+               bmf.family_sequence_number, bmf.device_type
         FROM msdb.dbo.backupset AS bs
         LEFT JOIN msdb.dbo.backupmediafamily AS bmf ON bs.media_set_id = bmf.media_set_id
         WHERE (? IS NULL OR bs.database_name = ?)
-        ORDER BY bs.backup_finish_date DESC
+        ORDER BY bs.backup_finish_date DESC, bs.backup_set_id DESC, bmf.mirror, bmf.family_sequence_number
     """
     try:
         rows = _query(sql, (database_name, database_name), instance_name=instance_name, database="msdb")["rows"]
-        return {"result": True, "instance_name": instance_name, "backups": rows}
-    except Exception as exc:
-        return _error(exc)
+        fields = ("database_name", "backup_type", "backup_start_date", "backup_finish_date",
+                  "backup_size", "compressed_backup_size", "is_copy_only", "has_backup_checksums",
+                  "family_sequence_number", "device_type")
+        backups = [{key: row[key] for key in fields if key in row} for row in rows]
+        return {"result": True, "instance_name": instance_name, "backups": backups}
+    except Exception:
+        return {"result": False, "error": "Backup history unavailable"}
 
 def ag_status(instance_name="MSSQLSERVER"):
     """
@@ -510,10 +516,11 @@ def _reader_connect(instance, timeout, database):
 
 
 def query(statement, parameters=None, instance_name="MSSQLSERVER", database="master", timeout=5,
-          statement_timeout=30):
+          statement_timeout=30, typed=False):
     """Run a restricted SELECT as the database user saltext_mssql_reader.
 
     Return result, columns, rows and rowcount, or a sanitized error and error_type.
+    typed=True wraps cells as type/value, preserving decimal strings and binary hex.
     No fallback to the login. Use ? markers and a list of scalar parameters.
     timeout bounds login, statement_timeout bounds each ODBC statement in seconds.
 
@@ -524,7 +531,7 @@ def query(statement, parameters=None, instance_name="MSSQLSERVER", database="mas
         salt-call --local win_mssql.query statement="SELECT DB_NAME() AS db" database=Reports
     """
     return _guard.run(_reader_connect, statement, parameters, instance_name, database,
-                      timeout, statement_timeout, read=True)
+                      timeout, statement_timeout, read=True, typed=typed)
 
 
 def execute(statement, parameters=None, instance_name="MSSQLSERVER", database="master",
@@ -610,7 +617,8 @@ def inventory(max_workers=4):
 
 def always_on(instance_name="MSSQLSERVER", enabled=None, allow_disable=False, confirm=False, test=False):
     """
-    Inspect or configure the local Always On setting without restarting SQL Server.
+    Inspect or configure Always On without restarting SQL Server.
+    restart_required_after compares the desired setting with current SQL runtime.
 
     CLI Example:
 
@@ -618,48 +626,57 @@ def always_on(instance_name="MSSQLSERVER", enabled=None, allow_disable=False, co
 
         salt-call --local win_mssql.always_on enabled=True test=True
     """
+    from saltext.mssql.utils import _operation
+
+    attempted = False
     try:
+        if type(allow_disable) is not bool or type(confirm) is not bool:
+            raise _ha.Refusal("allow_disable and confirm must be booleans")
         if enabled is not None and type(enabled) is not bool:
-            raise ValueError("enabled must be a boolean")
+            raise _ha.Refusal("enabled must be a boolean")
         if type(test) is not bool or (enabled is not None and not test and confirm is not True):
-            raise ValueError("Use test=True or confirm=True")
+            raise _ha.Refusal("Use test=True or confirm=True")
         with closing(connect(instance_name, __pillar__, 10, "master")) as conn:
             caps = _ha.capabilities(conn, "always_on")
             local = caps["instance_name"]
             if instance_name.casefold() != local.casefold():
-                raise RuntimeError("The SQL instance does not match the requested WMI instance")
+                raise _ha.Refusal("The SQL instance does not match the requested WMI instance")
             status = _ha_service.setting(local)
             before, active = status["configured"], bool(caps["hadr"])
             changes = {}
             if enabled is not None and enabled != before:
                 if not status["admin"]:
-                    raise PermissionError("Local Administrator rights are required")
+                    raise _ha.Refusal("Local Administrator rights are required")
                 if enabled and not status["cluster"]:
-                    raise ValueError("Start the local WSFC service before enabling Always On")
+                    raise _ha.Refusal("Start the local WSFC service before enabling Always On")
                 if not enabled:
                     if allow_disable is not True:
-                        raise ValueError("Disabling Always On requires allow_disable=True")
-                    if _ha.one(conn, "SELECT TOP (1) name FROM sys.availability_groups"):
-                        raise ValueError("Refusing to disable Always On while groups are hosted here")
+                        raise _ha.Refusal("Disabling Always On requires allow_disable=True")
+                    if _ha.one(conn, "SELECT TOP (1) name FROM sys.availability_groups", required=("name",)):
+                        raise _ha.Refusal("Refusing to disable Always On while groups are hosted here")
                 changes["configured"] = {"old": before, "new": enabled}
                 if not test:
+                    attempted = True
                     status = _ha_service.setting(local, enabled)
                     if status["configured"] != enabled:
-                        raise RuntimeError("The WMI setting did not converge")
+                        raise _ha.Refusal("The WMI setting did not converge")
             pending = status["configured"] != active
             comment = "SQL Server restart required" if pending else "Always On configuration verified"
             if test and changes:
                 comment = "Would change the local Always On configuration without a restart"
-            return {
-                "result": None if test and changes else True,
-                "configured": status["configured"],
-                "active": active,
-                "restart_required": pending,
-                "changes": changes,
-                "comment": comment,
-            }
+            facts = dict(configured=status["configured"], active=active, restart_required=pending,
+                         restart_required_after=pending if enabled is None else enabled != active)
+            if enabled is None:
+                return dict(result=True, exists=True, item=dict(id={}, scope=dict(instance_name=local),
+                            settings=dict(enabled=status["configured"]), state=facts))
+            mode = "noop" if not changes else "planned" if test else "applied"
+            return _operation.outcome(mode, comment, changes, **facts)
     except Exception as exc:
-        return {"result": False, "changes": {}, "error": str(exc)}
+        if enabled is None:
+            return dict(result=False, error=_ha.message(exc))
+        return _operation.outcome("uncertain" if attempted else "failed", _ha.message(exc),
+                                  code="unknown_outcome" if attempted else "preflight_failed",
+                                  stage="apply" if attempted else "preflight")
 
 
 def wait_for_ag(name, instance_name="MSSQLSERVER", role=None, retry_count=30, retry_interval=5):
@@ -692,4 +709,4 @@ def wait_for_ag(name, instance_name="MSSQLSERVER", role=None, retry_count=30, re
                     time.sleep(retry_interval)
         return {"result": False, "attempts": retry_count, "error": "Availability group wait timed out"}
     except Exception as exc:
-        return {"result": False, "error": str(exc)}
+        return {"result": False, "error": _ha.message(exc)}

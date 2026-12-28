@@ -1,5 +1,8 @@
 """Beacon for stale or missing native SQL Server backups."""
 from __future__ import annotations
+import re
+from datetime import datetime
+
 from saltext.mssql.utils import _monitoring
 from saltext.mssql.utils._platform import is_windows
 
@@ -44,6 +47,11 @@ def _check_rows(rows, database):
                 continue
             if type(age) is not int or age < 0:
                 raise ValueError("Invalid backup age")
+            if not isinstance(finish, str) or not re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?)?", finish
+            ):
+                raise ValueError("Invalid backup finish")
+            datetime.fromisoformat(finish)
 
 
 def _transition(events, options, database, kind, status, **details):
@@ -72,9 +80,9 @@ def beacon(config):
     database = options.get("database_name")
     events = []
     try:
-        result = __salt__["win_mssql.backup_freshness"](
-            database_name=database, instance_name=instance
-        )
+        ready, result = _monitoring.read_sample("backup", options, __context__, __salt__)
+        if not ready:
+            return []
         rows = result.get("databases")
         if result.get("result") is not True:
             raise ValueError("History unavailable")

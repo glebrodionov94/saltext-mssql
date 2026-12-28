@@ -1,0 +1,1 @@
+Migrate Reporting Services to scoped inventory items, explicit web, catalog timeout and identity settings, and operation statuses separating plans from verified changes. Preserve activation advice and readback evidence on partial or uncertain writes.

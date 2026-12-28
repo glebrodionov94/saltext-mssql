@@ -146,9 +146,11 @@ def _current(options):
         row = by_name[name]
         low = _integer("minimum", row.get("minimum"))
         high = _integer("maximum", row.get("maximum"), low)
+        unlimited = (key == "max_memory_mb" and row.get("value") == 0
+                     and row.get("value_in_use") == 2147483647)
         current[key] = {
             "name": name,
-            "value": _integer("value", row.get("value"), low, high),
+            "value": _integer("value", row.get("value"), 0 if unlimited else low, high),
             "value_in_use": _integer("value_in_use", row.get("value_in_use"), low, high),
             "minimum": low,
             "maximum": high,
@@ -222,3 +224,19 @@ def plan(host, nodes, options, policy=Policy()):
             if value != current[key]["value"]
         },
     }
+
+
+
+def verified(snapshot, instance, policy=Policy(), *, maxdop=False):
+    """Replay the exact request against one observation, not a second SQL read."""
+    if (snapshot["result"] is not True or "reason" in snapshot or "error" in snapshot
+            or snapshot["instance_name"].casefold() != instance.casefold()):
+        raise Refusal("Invalid sizing response")
+    evidence = snapshot["evidence"]
+    expected = plan(evidence, evidence["nodes"], list(snapshot["current"].values()), policy)
+    if maxdop and evidence["major_version"] < 15:
+        raise Unsupported("Automatic MAXDOP requires SQL Server 2019 or later")
+    if (any(snapshot[k] != v for k, v in expected.items())
+            or any(type(v) is not int for v in snapshot["recommended"].values())):
+        raise Refusal("Inconsistent sizing response")
+    return expected

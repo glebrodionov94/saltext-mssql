@@ -1,0 +1,1 @@
+Network and Windows protocol inventory now separates observed state from reusable settings. TCP/IP accepts a settings mapping. Registry and SCM operations distinguish plans, verified changes and uncertain writes.

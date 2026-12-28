@@ -42,7 +42,7 @@ def test_pending_single_read(monkeypatch):
 def test_unknown_is_not_a_restart(monkeypatch):
     rows = [_row("a", None, 1, False), _row("b", 1, 0, None), _row("c", 1, None, True)]
     reader = Mock(return_value={"result": True, "options": rows})
-    monkeypatch.setattr(cfg, "options", reader)
+    monkeypatch.setattr(cfg, "_options", reader)
     result = cfg.pending()
     reader.assert_called_once_with("MSSQLSERVER")
     assert result["unknown"] == {
@@ -56,7 +56,7 @@ def test_unknown_is_not_a_restart(monkeypatch):
 @pytest.mark.parametrize("rows", [[], [{}], [_row("x", "secret", 1, True)],
                                   [_row("x", 0, 1, True), _row("X", 0, 1, False)]])
 def test_invalid_snapshot(monkeypatch, rows):
-    monkeypatch.setattr(cfg, "options", Mock(return_value={"result": True, "options": rows}))
+    monkeypatch.setattr(cfg, "_options", Mock(return_value={"result": True, "options": rows}))
     assert cfg.pending() == {"result": False, "error": "Cannot read SQL Server configuration"}
 
 

@@ -2,6 +2,7 @@
 
 from contextlib import closing
 
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils import _replication as _rep
 from saltext.mssql.utils._connection import connect
 from saltext.mssql.utils import _connection
@@ -31,6 +32,7 @@ def info(instance_name="MSSQLSERVER", database="distribution"):
     """
     Return credential-free metadata for the local Distributor.
     Component probe failures return result=False, status and a sanitized error.
+    item.settings is populated only for a reusable local Publisher configuration.
 
     CLI Example:
 
@@ -41,7 +43,19 @@ def info(instance_name="MSSQLSERVER", database="distribution"):
     try:
         _rep.validate(database, None, "absent", True)
         with closing(connect(instance_name, __pillar__, 15, "master")) as conn:
-            return {"result": True, **_rep.snapshot(conn, _rep.check(conn), database)}
+            current = _rep.snapshot(conn, _rep.check(conn), database)
+            if not current["distributor"]:
+                return dict(result=True, exists=False, item=None, metadata=current)
+            item = dict(id={}, scope=dict(instance_name=instance_name), state=current, settings={})
+            if current["publisher"] and current["trusted"] and not current["shared"]:
+                try:
+                    directory = _rep.validate(current["database"], current["working_directory"],
+                                              "present", False)
+                except (ValueError, OSError):
+                    pass
+                else:
+                    item["settings"] = dict(database=current["database"], working_directory=directory)
+            return dict(result=True, exists=True, item=item)
     except Exception as exc:
         return {"result": False, **_failure(exc)}
 
@@ -88,7 +102,7 @@ def manage(
     """
     Reconcile a dedicated local Distributor. Removal drops the distribution database.
     Component probe failures stop both preview and apply with result=False and a
-    diagnostic status. Inspect completed procedures before retrying a failed write.
+    diagnostic_status. Inspect progress.verified and progress.attempted before retrying.
 
     CLI Example:
 
@@ -96,7 +110,10 @@ def manage(
 
         salt-call --local win_mssql_replication.manage working_directory=C:/ReplData test=True
     """
-    completed = []
+    progress = dict(planned=[], attempted=[], completed=[], verified=[])
+    completed = progress["completed"]
+    confirmed = {}
+    stage = "preflight"
     try:
         if not all(isinstance(flag, bool) for flag in (test, confirm, allow_drop)):
             raise _rep.ReplicationError("test, confirm and allow_drop must be booleans")
@@ -116,26 +133,35 @@ def manage(
             current = _rep.snapshot(conn, server, database)
             steps = _rep.plan(current, database, path, ensure)
             if not steps:
-                return {"result": True, "changes": {}, "comment": "Local distribution already matches"}
+                return _operation.outcome("noop", "Local distribution already matches")
             password = None
             if steps[0][0] == "adddistributor" and admin_link_profile is not None:
                 password = _secret(admin_link_profile)
-            changes = {"procedures": ["sp_" + action for action, _ in steps]}
-            if path:
-                changes["working_directory"] = path
-            changes["distribution_database"] = database
+            initial = current
+            present = ensure == "present"
+            target = dict(distributor=present, database=database if present else None,
+                          publisher=present, working_directory=path)
+            progress.update(identity=dict(instance_name=instance_name, database=database),
+                            planned=["sp_" + action for action, _ in steps],
+                            delta={key: dict(old=current[key], new=value) for key, value in target.items()
+                                   if current[key] != value})
             if test:
-                return {"result": None, "changes": changes, "comment": "Would change local distribution"}
+                return _operation.outcome("planned", "Would change local distribution",
+                                          progress["delta"], progress=progress)
             for index, (action, params) in enumerate(steps):
                 # Replication procedures commit independently. Never replay a completed procedure.
+                stage = "guard"
                 before = _rep.snapshot(conn, server, database)
                 if _rep.plan(before, database, path, ensure) != steps[index:] or before != current:
                     raise _rep.ReplicationError("Distribution configuration changed during planning")
                 if action in ("adddistpublisher", "changedistpublisher"):
                     _rep.validate(database, path, ensure, allow_drop)
+                stage = "apply"
+                progress["attempted"].append("sp_" + action)
                 _execute(conn, action, params, password)
                 password = None
                 completed.append("sp_" + action)
+                stage = "readback"
                 current = _rep.snapshot(conn, server, database)
                 if action == "dropdistributiondb" and current["database_collision"]:
                     raise _rep.ReplicationError("A database still occupies the distribution name")
@@ -145,10 +171,19 @@ def manage(
                     raise _rep.ReplicationError("Distribution database identity changed")
                 if _rep.plan(current, database, path, ensure) != steps[index + 1:]:
                     raise _rep.ReplicationError("Unexpected distribution state after " + completed[-1])
-            return {"result": True, "changes": changes, "comment": "Verified local distribution"}
+                progress["verified"].append(completed[-1])
+                confirmed = {key: dict(old=initial[key], new=current[key]) for key in target
+                             if current[key] != initial[key]}
+            return _operation.outcome("applied", "Verified local distribution", confirmed,
+                                      progress=progress)
     except Exception as exc:
-        return {"result": False, "changes": {"completed": completed} if completed else {},
-                **_failure(exc)}
+        diagnostic = _failure(exc)
+        status = "partial" if confirmed else "uncertain" if progress["attempted"] else "failed"
+        return _operation.outcome(status, diagnostic["error"], confirmed, progress=progress,
+                                  diagnostic_status=diagnostic.get("status"),
+                                  code=diagnostic.get("status") or (
+                                      "unknown_outcome" if progress["attempted"] else "preflight_failed"),
+                                  stage=stage)
 
 
 def report(instance_name="MSSQLSERVER"):

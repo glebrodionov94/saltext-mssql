@@ -12,8 +12,7 @@ def __virtual__():
     return __virtualname__
 
 
-def present(name, database, owner=None, instance_name="MSSQLSERVER", members=None,
-            remove_members=None, allow_remove=False, exact=False):
+def present(name, database, settings={}, instance_name="MSSQLSERVER", allow_remove=False, exact=False):
     """Manage owner and named direct members. Preview lists drift; repeats are no-ops.
 
     By default, unlisted members are unchanged. For user-defined roles only,
@@ -26,10 +25,11 @@ def present(name, database, owner=None, instance_name="MSSQLSERVER", members=Non
         team:
           win_mssql_database_role.present:
             - database: Lab
-            - members: [app]
+            - settings:
+                members: [app]
     """
     return _security.state(__salt__, __opts__, name, "database_role", instance_name, database,
-                           owner=owner, members=members, remove_members=remove_members,
+                           settings=settings,
                            allow_remove=allow_remove, exact=exact)
 
 
@@ -44,7 +44,7 @@ def member_present(name, member, database, instance_name="MSSQLSERVER"):
             - member: app
     """
     return _security.state(__salt__, __opts__, name, "database_role", instance_name, database,
-                           membership_only=True, members=[member])
+                           action="membership", settings={"members": [member]})
 
 
 def member_absent(name, member, database, instance_name="MSSQLSERVER", allow_remove=False):
@@ -59,7 +59,7 @@ def member_absent(name, member, database, instance_name="MSSQLSERVER", allow_rem
             - allow_remove: true
     """
     return _security.state(__salt__, __opts__, name, "database_role", instance_name, database,
-                           membership_only=True, remove_members=[member], allow_remove=allow_remove)
+                           action="membership", settings={"remove_members": [member]}, allow_remove=allow_remove)
 
 
 def absent(name, database, instance_name="MSSQLSERVER", allow_drop=False):
@@ -73,4 +73,4 @@ def absent(name, database, instance_name="MSSQLSERVER", allow_drop=False):
             - allow_drop: true
     """
     return _security.state(__salt__, __opts__, name, "database_role", instance_name, database,
-                           absent=True, allow_drop=allow_drop)
+                           action="absent", allow_drop=allow_drop)

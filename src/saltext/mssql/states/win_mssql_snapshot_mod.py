@@ -1,5 +1,7 @@
 """Manage native snapshots and snapshot isolation independently."""
 
+from saltext.mssql.utils import _operation
+
 __virtualname__ = "win_mssql_snapshot"
 
 
@@ -39,16 +41,30 @@ def isolation(name, enabled, instance_name="MSSQLSERVER"):
 
 def _manage(action, name, instance_name, **kwargs):
     test = __opts__.get("test", False)
-    report = __salt__[f"win_mssql_snapshot.{action}"](
-        name=name, instance_name=instance_name, test=test, confirm=test is False, **kwargs
-    )
-    changes = report.get("changes", {})
-    ok = report.get("result") is True
-    if not ok:
-        comment = report.get("error", "Snapshot operation failed")
-    elif not changes:
-        comment = "Already in the requested state"
-    else:
-        comment = "Snapshot change planned" if test else "Snapshot change verified"
-    return {"name": name, "result": None if ok and changes and test else ok,
-            "changes": changes, "comment": comment}
+    failed = {"name": name, "result": False, "changes": {},
+              "comment": "Snapshot operation failed; verify catalog and readback before retrying"}
+    if type(test) is not bool:
+        return failed
+    try:
+        report = __salt__[f"win_mssql_snapshot.{action}"](
+            name=name, instance_name=instance_name, test=test, confirm=not test, **kwargs
+        )
+        result = _operation.state(name, report, test)
+        if result["result"] is False or "error" in report:
+            return failed
+        changes = result["changes"]
+        if changes and action == "isolation":
+            enabled = kwargs["enabled"]
+            if (set(changes) != {"enabled"}
+                    or set(changes["enabled"]) != {"old", "new"}
+                    or changes["enabled"]["new"] is not enabled
+                    or changes["enabled"]["old"] is not (not enabled)):
+                return failed
+        elif changes:
+            paths = {k: v.replace("/", "\\") for k, v in kwargs["files"].items()}
+            created = {"name": name, "source": kwargs["source"], "files": paths}
+            if changes != {"snapshot": {"old": None, "new": created}}:
+                return failed
+    except Exception:
+        return failed
+    return result

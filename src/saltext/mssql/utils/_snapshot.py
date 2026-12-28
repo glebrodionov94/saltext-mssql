@@ -148,7 +148,7 @@ def plan(data, action, **args):
         current = db["snapshot_isolation_state"]
         if current == enabled:
             return {}, None
-        changes = {"allow_snapshot_isolation": {"old": bool(current), "new": enabled}}
+        changes = {"enabled": {"old": bool(current), "new": enabled}}
         option = "ON" if enabled else "OFF"
         ddl = f"ALTER DATABASE {ident(db['name'])} SET ALLOW_SNAPSHOT_ISOLATION {option}"
         return changes, _guard(db, ddl)
@@ -217,5 +217,6 @@ def _create(data, name, files):
         check_path(path)
         clauses.append(f"(NAME = {_literal(logical)}, FILENAME = {_literal(path)})")
     ddl = f"CREATE DATABASE {ident(name)} ON {', '.join(clauses)} AS SNAPSHOT OF {ident(db['name'])}"
-    changes = {"created": {"name": name, "source": db["name"], "files": paths}}
+    created = {"name": name, "source": db["name"], "files": paths}
+    changes = {"snapshot": {"old": None, "new": created}}
     return changes, _guard(db, ddl, _file_guard(name, source))

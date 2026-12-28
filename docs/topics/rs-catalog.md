@@ -8,7 +8,7 @@ PowerShell и WMI. Модуль не открывает соединений SQL
 
 ```powershell
 salt-call --local win_mssql_rs_catalog.info name=SSRS
-salt-call --local win_mssql_rs_catalog.plan name=SSRS action=timeouts logon_timeout=30 query_timeout=120
+salt-call --local win_mssql_rs_catalog.plan name=SSRS action=timeouts 'settings={"logon_timeout":30,"query_timeout":120}'
 salt-call --local win_mssql_rs_catalog.plan name=SSRS action=rights
 salt-call --local win_mssql_rs_catalog.plan name=SSRS action=initialize
 salt-call --local win_mssql_rs_catalog.plan name=SSRS action=upgrade
@@ -27,7 +27,10 @@ salt-call --local win_mssql_rs_catalog.plan name=PBIRS action=create instance_na
 не гарантия соответствия версии продукта. Редакция и лицензия не определяются;
 ни одна комбинация версии и редакции здесь не квалифицирована для записи.
 
-`info` возвращает `catalog` и `advertised_methods`. `installation` означает
+`info` возвращает `item.state` и `item.metadata.advertised_methods`. Непустую
+`item.settings` передавайте как `settings` в `plan action=timeouts` или
+`manage_timeouts`. При совпадении Execution вернёт `status: noop`; при дрейфе
+в режиме `test=True` — `status: planned`, `plan` и `changes: {}`. `installation` означает
 только наличие непустого `InstallationID`; сам ID не выводится. `initialized`
 берётся из `IsInitialized`. `database` и `instance_name` описывают локальную
 привязку, а не существование базы. Сервер должен совпасть с коротким именем
@@ -64,13 +67,15 @@ salt-call --local win_mssql_rs_catalog.plan name=PBIRS action=create instance_na
 ## Изменение таймаутов
 
 ```powershell
-salt-call --local win_mssql_rs_catalog.manage_timeouts name=SSRS query_timeout=60 test=True
+salt-call --local win_mssql_rs_catalog.manage_timeouts name=SSRS 'settings={"query_timeout":60}' test=True
 ```
 
 ```yaml
-SSRS:
+report_catalog_limits:
   win_mssql_rs_catalog.timeouts:
-    - query_timeout: 60
+    - name: SSRS
+    - settings:
+        query_timeout: 60
     - confirm: true
 ```
 
@@ -81,7 +86,7 @@ SSRS:
 устанавливается (для входа это бесконечное ожидание). Оба текущих значения
 должны быть в диапазоне 0…2147483647. Пропущенное свойство не меняется.
 
-В отличие от `plan`, нужны инициализация, локальная привязка от имени службы,
+Для `plan action=timeouts` и `manage_timeouts` нужны инициализация, локальная привязка от имени службы,
 подходящие сигнатуры всех требуемых методов, для записи — права Execute Methods
 в пространстве WMI и разрешение провайдера на изменение конфигурации. До записи
 проверьте редакцию и сборку, права Minion, ограничения нагрузки, необходимость

@@ -1,0 +1,1 @@
+Use structured operation results and reusable inventory items for SQL Agent and Database Mail. Pass Database Mail properties in `settings` separately from SMTP credentials. Inspect `plan` for previews and `changes` for confirmed operations, including restricted markers and trusted SQL files.

@@ -39,7 +39,7 @@ def test_catalog_sizes_and_units(catalog):
     connect.return_value.close.assert_called_once()
     assert json.loads(json.dumps(result, allow_nan=False)) == result
     assert result["result"] is True
-    data, log = result["files"]
+    data, log = result["item"]["state"]["files"]
     assert data == {
         "file_id": 1, "name": "tempdev", "type": "data", "path": "D:/temp.mdf",
         "configured_size_mb": 1, "current_size_mb": 2, "growth_mb": 0.5,
@@ -47,7 +47,7 @@ def test_catalog_sizes_and_units(catalog):
     }
     assert log["growth_percent"] == 10 and log["growth_mb"] is None
     assert log["max_size_mb"] == 4 and log["used_mb"] is None
-    assert result["totals"] == {
+    assert result["item"]["state"]["totals"] == {
         "configured_size_mb": 3, "current_size_mb": 4.5, "data_used_mb": 0.75,
         "data_size_mb": 2, "log_size_mb": 2.5,
     }
@@ -83,6 +83,6 @@ def test_unknown_usage_does_not_undercount(catalog):
     )
     result = mod.info()
     cursor.execute.assert_called_once()
-    assert result["totals"]["data_used_mb"] is None
-    assert result["totals"]["data_size_mb"] == 3
-    assert result["files"][2]["max_size_mb"] == result["files"][2]["growth_mb"] == 0
+    assert result["item"]["state"]["totals"]["data_used_mb"] is None
+    assert result["item"]["state"]["totals"]["data_size_mb"] == 3
+    assert result["item"]["state"]["files"][2]["max_size_mb"] == result["item"]["state"]["files"][2]["growth_mb"] == 0

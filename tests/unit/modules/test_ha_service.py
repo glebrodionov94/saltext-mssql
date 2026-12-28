@@ -116,7 +116,7 @@ def test_invalid_observation_cannot_authorize_write(provider, reply):
     provider.side_effect = [
         _response(reply), _response(b'{"configured":true,"admin":true,"cluster":true}'),
     ]
-    result = service.managed("lab")
+    result = service.managed("activation", instance_name="lab")
     assert result["result"] is False and result["changes"] == {}
     provider.assert_called_once()
 
@@ -130,7 +130,7 @@ def test_uncertain_write_requires_inspection_not_replay(provider, reply):
     provider.side_effect = [
         _response(b'{"configured":false,"admin":true,"cluster":true}'), reply,
     ]
-    result = service.managed("lab")
+    result = service.managed("activation", instance_name="lab")
     assert result["result"] is False and result["changes"] == {}
     assert "Inspect" in result["comment"] and "private" not in result["comment"]
     assert [call.kwargs["env"]["SALTEXT_HADR_CHANGE"] for call in provider.call_args_list] == [

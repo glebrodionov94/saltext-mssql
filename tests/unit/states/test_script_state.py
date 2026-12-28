@@ -37,7 +37,10 @@ def test_preview_and_noop(state, test, changed, expected):
     module, apply = state
     module.__opts__["test"] = test
     changes = {"compliant": {"old": False, "new": True}} if changed else {}
-    apply.return_value = {"result": True, "changes": changes}
+    apply.return_value = dict(result=True, comment="marker", changes={} if test and changed else changes,
+                              status=("planned" if test else "applied") if changed else "noop")
+    if changed and test:
+        apply.return_value["plan"] = changes
     result = module.applied("marker", confirm=not test, **OPTIONS)
     assert result["name"] == "marker" and result["result"] is expected
     assert result["changes"] == changes and result["comment"]
@@ -54,12 +57,14 @@ def test_explicit_consent_required(state, options):
 
 def test_failure_sanitized(state):
     module, apply = state
-    apply.side_effect = [RuntimeError("sentinel"), {"result": False, "error": "sentinel",
-                         "error_type": "VerificationError", "changes": {"set_executed": True}}]
-    for expected in [{}, {"set_executed": True}]:
+    apply.side_effect = [RuntimeError("sentinel"), dict(result=False, status="uncertain", comment="sentinel",
+                         error=dict(code="VerificationError"), changes={}, set_executed=True)]
+    for index in range(2):
         result = module.applied("marker", **OPTIONS, confirm=True)
         assert result["result"] is False and "sentinel" not in str(result)
-        assert result["changes"] == expected
+        assert result["changes"] == {}
+        if index:
+            assert "uncertain" in result["comment"]
 
 
 @pytest.mark.parametrize("changes", [
@@ -71,7 +76,10 @@ def test_failure_sanitized(state):
 def test_invalid_changes_never_reach_state_output(state, changes, preview):
     module, apply = state
     module.__opts__["test"] = preview
-    apply.return_value = {"result": True, "changes": changes}
+    apply.return_value = dict(result=True, status="planned" if preview else "applied",
+                              changes={} if preview else changes, comment="sentinel")
+    if preview:
+        apply.return_value["plan"] = changes
     result = module.applied("marker", confirm=True, **OPTIONS)
     assert result["result"] is False and result["changes"] == {}
     assert "sentinel" not in repr(result)
@@ -95,3 +103,12 @@ def test_verification_failure_requires_explicit_evidence(state, result, changes)
     ret = module.applied("marker", confirm=True, **OPTIONS)
     assert ret["result"] is False and ret["changes"] == {}
     assert "completed" not in ret["comment"]
+
+
+def test_rolled_back_statement_does_not_trigger_onchanges(state):
+    module, apply = state
+    apply.return_value = dict(result=False, status="failed", comment="sentinel", set_executed=True,
+                              error=dict(code="VerificationError"), changes={})
+    result = module.applied("marker", confirm=True, **OPTIONS)
+    assert result["result"] is False and result["changes"] == {}
+    assert "rollback" in result["comment"]

@@ -59,3 +59,35 @@ def test_ping_projection(output):
     assert row["instance_name"] == "DEV"
     assert row["success"] is False
     assert "SECRET" not in str(row)
+
+
+@pytest.mark.parametrize("container", ["data", "return", "children", "minion-01"])
+def test_wrapper_cannot_mask_failure(output, container):
+    wrapped = {"result": True, container: [{"task": {"result": False,
+               "changes": {"result": False, "password": "SECRET"}}}]}
+    audit.returner({"fun": "state.orchestrate", "return": wrapped})
+    row = json.loads(output.read_text())
+    assert row["success"] is False and row["failed_states"] == 1
+    assert "SECRET" not in output.read_text()
+
+
+def test_leaf_changes_are_not_state_returns(output):
+    leaf = {"name": "task", "result": True, "changes": {"result": False}, "comment": "ok"}
+    audit.returner({"fun": "state.apply", "return": {"task": leaf}})
+    row = json.loads(output.read_text())
+    assert row["success"] is True and row["failed_states"] == 0
+
+
+@pytest.mark.parametrize("fun", ["win_mssql.ping", "win_mssql.server_info"])
+@pytest.mark.parametrize("payload", [None, "SECRET", {}])
+def test_missing_instance_name(output, fun, payload):
+    audit.returner({"fun": fun, "return": payload})
+    row = json.loads(output.read_text())
+    assert row["instance_name"] is None and row["success"] is False
+
+
+def test_complete_state_leaf_excludes_extra_metadata(output):
+    leaf = {"name": "job", "result": True, "changes": {}, "comment": "ok",
+            "diagnostics": {"result": False}}
+    audit.returner({"fun": "state.single", "return": {"task": leaf}})
+    assert json.loads(output.read_text())["success"] is True

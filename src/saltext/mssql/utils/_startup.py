@@ -55,52 +55,68 @@ def parameters(service, old=None, new=None):
     return data["parameters"]
 
 
+class Refusal(ValueError):
+    """Safe trace-flag request diagnostic."""
+
+
 def _flag(item):
     value = item.strip()
-    if re.fullmatch(r"-T[0-9]+", value):
+    if re.fullmatch(r"-T[1-9][0-9]{0,9}", value) and int(value[2:]) <= 2147483647:
         return int(value[2:])
     if value.startswith(("-T", "/T")):
-        raise ValueError("Unsupported trace flag syntax in startup parameters")
+        raise Refusal("Unsupported trace flag syntax in startup parameters")
     return None
 
 
 def flags(raw):
-    return sorted({n for item in raw.split(";") if (n := _flag(item)) is not None})
+    values = [n for item in raw.split(";") if (n := _flag(item)) is not None]
+    return sorted(_numbers(values)) if values else []
 
 
 def _numbers(values):
     if not isinstance(values, (tuple, list)) or not values:
-        raise ValueError("Specify a nonempty list of trace flags")
+        raise Refusal("Specify a nonempty list of trace flags")
     if any(type(n) is not int or not 1 <= n <= 2147483647 for n in values):
-        raise ValueError("Trace flags must be positive integers")
+        raise Refusal("Trace flags must be positive integers")
+    if len(set(values)) != len(values):
+        raise Refusal("Duplicate startup flag")
     return set(values)
 
 
-def plan(raw, exact, include, exclude, clear_all, allow_remove):
+def validate(exact, include, exclude, clear_all, allow_remove):
+    if type(allow_remove) is not bool:
+        raise Refusal("allow_remove must be a boolean")
     if type(clear_all) is not bool:
-        raise ValueError("clear_all must be a boolean")
+        raise Refusal("clear_all must be a boolean")
     if sum((exact is not None, include is not None or exclude is not None, clear_all)) != 1:
-        raise ValueError("Choose exactly one mode: flags, include/exclude, or clear_all")
+        raise Refusal("Choose exactly one mode: flags, include/exclude, or clear_all")
+    if exact is not None:
+        _numbers(exact)
+    elif not clear_all:
+        add = _numbers(include) if include is not None else set()
+        remove = _numbers(exclude) if exclude is not None else set()
+        if add & remove:
+            raise Refusal("A flag cannot be included and excluded together")
+
+
+def plan(raw, exact, include, exclude, clear_all, allow_remove):
+    validate(exact, include, exclude, clear_all, allow_remove)
     old = set(flags(raw))
     if clear_all:
         new = set()
     elif exact is not None:
-        new = _numbers(exact)
+        new = set(exact)
     else:
-        add = _numbers(include) if include is not None else set()
-        remove = _numbers(exclude) if exclude is not None else set()
-        if add & remove:
-            raise ValueError("A flag cannot be included and excluded together")
-        new = (old | add) - remove
+        new = (old | set(include or [])) - set(exclude or [])
     if old == new:
         return raw, {}
     if old - new and allow_remove is not True:
-        raise ValueError("Removing startup flags requires allow_remove=True")
+        raise Refusal("Removing startup flags requires allow_remove=True")
     items = raw.split(";")
     if not all(any(item.strip().startswith(key) for item in items) for key in ("-d", "-e", "-l")):
-        raise ValueError("Cannot verify the master database, error log and master log arguments")
+        raise Refusal("Cannot verify the master database, error log and master log arguments")
     if any(item.count('"') % 2 for item in items):
-        raise ValueError("Ambiguous quoted startup parameter")
+        raise Refusal("Ambiguous quoted startup parameter")
     kept = [item for item in items if _flag(item) not in old - new]
     index = len(kept)
     while index and not kept[index - 1].strip():

@@ -2,8 +2,15 @@
 
 ```bash
 salt-call --local win_mssql_audit.inventory instance_name=MSSQLSERVER
-salt-call --local win_mssql_audit.manage name=Trail target=C:/Audit test=True
+salt-call --local win_mssql_audit.manage name=Trail settings='{"target":"C:/Audit"}' test=True
 ```
+
+`inventory.items` separates `id` (name and scope kind), `scope` (instance and
+optional database), `state` (observed catalog data) and `settings`. Pass the
+latter as one mapping to `manage` with the same selectors. Inventory-only
+objects have empty settings; never use their actions for replacement.
+On an existing managed resource omitted fields are preserved. Creation defaults
+`enabled` to true. Use explicit `enabled: true` to activate a disabled audit.
 
 Identify items by `(instance_name, scope, database, name)` with exact catalog
 spelling. `audit` and `server` use a null database. `database` specifications
@@ -23,14 +30,16 @@ destinations are inventory only. No directories or event-log settings are change
 ```yaml
 Trail:
   win_mssql_audit.managed:
-    - target: 'C:/Audit'
-    - enabled: true
+    - settings:
+        target: 'C:/Audit'
+        enabled: true
 
 LoginEvents:
   win_mssql_audit.managed:
     - scope: server
-    - target: Trail
-    - actions: [FAILED_LOGIN_GROUP, SUCCESSFUL_LOGIN_GROUP]
+    - settings:
+        target: Trail
+        actions: [FAILED_LOGIN_GROUP, SUCCESSFUL_LOGIN_GROUP]
     - require:
       - win_mssql_audit: Trail
 
@@ -38,13 +47,24 @@ SalesChanges:
   win_mssql_audit.managed:
     - scope: database
     - database: Sales
-    - target: Trail
-    - actions: [DATABASE_OBJECT_CHANGE_GROUP]
+    - settings:
+        target: Trail
+        actions: [DATABASE_OBJECT_CHANGE_GROUP]
     - require:
       - win_mssql_audit: Trail
 ```
 
-`present` creates missing resources but preserves existing settings. `managed`
+`present` creates missing resources but preserves existing settings. Even on
+an existing object it validates the shape of explicit targets and action lists.
+Omitting creation fields is valid for an existing object; `actions: []` is not.
+Execution preview reports proposed old/new values in `plan` with `result: true`,
+`status: planned` and empty `changes`. The state shows the same plan under
+`changes` and returns `result: null`. A match is `noop`; `applied` and `partial`
+report only verified changes. An `uncertain` result requires investigation. Compare `planned`,
+`attempted`, `completed` and `verified` in `progress`: only `verified` includes
+successful catalog readback. On `error.code: unknown_outcome` inspect the
+actual resource before retrying. No filter expression is included.
+ `managed`
 compares the directory or audit reference, enabled flag and unordered group set.
 Database groups: `DATABASE_OBJECT_ACCESS_GROUP`, `DATABASE_OBJECT_CHANGE_GROUP`,
 `DATABASE_PRINCIPAL_CHANGE_GROUP`, `SCHEMA_OBJECT_ACCESS_GROUP`,
@@ -66,8 +86,8 @@ read, replacement or unexpected change stops subsequent steps. These checks do
 not lock the resource: another writer could still change it between a read and
 DDL. Keep exclusive access throughout the operation.
 
-Inspect `changes.completed` (statements that returned without error, not proof
-of the final state), `changes.enabled`
+Inspect `progress.completed` (statements that returned without error, not proof
+of the final state), `enabled`
 (null if absent or unknown) and inventory before recovery. DDL is not atomic;
 there is no automatic replay or rollback. Startup verification requires STARTED.
 
@@ -80,7 +100,7 @@ as `target`. The parent may be stopped. This mode never creates, rebinds,
 disables or enables anything. `allow_change` cannot override those checks.
 
 ```bash
-salt-call --local win_mssql_audit.manage name=LoginEvents scope=server target=Trail enabled=False add_groups='[LOGOUT_GROUP]' test=True
+salt-call --local win_mssql_audit.manage name=LoginEvents scope=server settings='{"target":"Trail","enabled":false}' add_groups='[LOGOUT_GROUP]' test=True
 ```
 
 ```yaml
@@ -88,8 +108,9 @@ SalesChanges:
   win_mssql_audit.managed:
     - scope: database
     - database: Sales
-    - target: Trail
-    - enabled: false
+    - settings:
+        target: Trail
+        enabled: false
     - add_groups: [DATABASE_PRINCIPAL_CHANGE_GROUP]
     - remove_groups: [DATABASE_OBJECT_CHANGE_GROUP]
     - allow_remove: true
@@ -99,7 +120,7 @@ Each supplied list must be nonempty and use supported groups for its scope.
 Overlapping lists, removing the last group and specifications with individual
 actions are refused. Even preview requires literal `allow_remove: true` for
 `remove_groups`. Unmentioned groups, including inventory-only groups, stay in
-place. Preview reports only effective additions and removals. Execution requires
+place. See `group_edits` for effective additions and removals. Execution requires
 `confirm=True` outside preview; states handle this automatically. One ALTER is
 followed by verification of the full group set, disabled state and audit GUID.
 An unchanged repeat returns empty changes. Use exclusive administration; stop

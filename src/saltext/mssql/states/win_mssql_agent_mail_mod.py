@@ -1,6 +1,6 @@
 """Manage SQL Server Agent mail settings without restarting the service."""
 
-from saltext.mssql.utils._instance_state import apply as _apply
+from saltext.mssql.utils import _operation
 
 __virtualname__ = "win_mssql_agent_mail"
 _FUNCTION = "win_mssql_agent_mail.manage"
@@ -27,6 +27,19 @@ def managed(name, enabled=True, profile_name=None, instance_name="MSSQLSERVER",
             - profile_name: Ops
             - instance_name: MSSQLSERVER
     """
-    return _apply(name, __salt__[_FUNCTION], __opts__, enabled=enabled,
-                  profile_name=profile_name, instance_name=instance_name,
-                  save_in_sent_folder=save_in_sent_folder)
+    test = __opts__.get("test", False)
+    try:
+        if type(test) is not bool:
+            raise ValueError
+        reply = __salt__[_FUNCTION](enabled=enabled, profile_name=profile_name,
+                                    instance_name=instance_name, save_in_sent_folder=save_in_sent_folder,
+                                    test=test, confirm=not test)
+    except Exception:
+        reply = _operation.outcome("failed", "Agent mail operation failed; inspect before retrying")
+    ret = _operation.state(name, reply, test)
+    if isinstance(reply, dict):
+        if type(reply.get("restart_required")) is bool:
+            ret["restart_required"] = reply["restart_required"]
+        if reply.get("activation") in ("unknown", "restart_required", "restart_after_apply", "inspect"):
+            ret["activation"] = reply["activation"]
+    return ret

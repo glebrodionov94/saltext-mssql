@@ -7,6 +7,23 @@ or a service automatically.
 
 ## Local replication distribution
 
+For a dedicated trusted Publisher with a validated local path, pass the
+`item.settings` returned by `info` as named arguments to `manage` on the same
+instance. No profile or password is exported. A missing SQL result set does
+not prove an empty catalog. In `report`, malformed agent timestamps or status
+fields invalidate that section: inspect `status: partial` and `issues` even
+when `result` is true. Other sections remain available.
+
+The instance has at most one local Distributor. Inspect `item.state` on success;
+`exists: false` means no Distributor (`item: null`, local checks in `metadata`).
+The database and working directory stay flat because they are the only reusable
+settings. The state ID is a label, not an instance selector. Execution preview
+returns `status: planned`, `result: true`, `changes: {}` and an old/new `plan`;
+a match is `noop`. Only verified changes appear under `changes` on apply.
+Compare `progress.planned`, `attempted`, `completed` and `verified` by
+procedure name. Only `verified` includes the metadata check; do not replay
+an attempted procedure automatically after a failure.
+
 This initial port of SqlReplication manages a single dedicated local
 Distributor, its distribution database and the local Publisher registration.
 Publications, articles, subscriptions and remote Distributors are outside scope.
@@ -22,7 +39,7 @@ checks path components again before registering or changing the Publisher.
 Keep the directory and its parents under trusted administrative control.
 
 If the component check fails, `info` and `manage` return `result: false`
-with a `status` and a sanitized `error`. Both `present` and `absent` put the
+with `status` on read, `diagnostic_status` on management, and a sanitized `error`. Both `present` and `absent` put the
 same category at the start of the state comment, even in preview. No change
 is planned or attempted after a failed check.
 
@@ -35,7 +52,7 @@ is planned or attempted after a failed check.
 A missing feature is not an unconfigured Distributor. Use `report` for partial
 observations. Only the component probe can establish `missing_components`;
 a failed catalog read or procedure cannot. On a procedure error, inspect the
-named procedure and any `changes.completed` before retrying. Provider messages
+named procedure and any `progress.completed` before retrying. Provider messages
 and SQL arguments are not part of these diagnostics.
 
 Use literal booleans for `test`, `confirm` and `allow_drop`. Omit both
@@ -45,7 +62,7 @@ must be a nonblank name without surrounding whitespace or control characters.
 ```yaml
 erp_distribution:
   win_mssql_replication.present:
-    - name: ERP
+    - instance_name: ERP
     - database: distribution
     - working_directory: 'D:\Replication\Snapshots'
 ```
@@ -72,7 +89,7 @@ remote or shared distribution and SQL-authenticated Publisher registrations.
 The native procedures commit independently. When a later step fails, the
 result lists completed procedures. Inspect the topology before retrying.
 A fresh plan starts from the actual metadata. The module never uses a forced
-dependency bypass. `info` includes `database_id` and `database_created`;
+dependency bypass. `item.state` includes `database_id` and `database_created`;
 a change to either before a write or across a Publisher change stops the plan.
 Use exclusive administration: the checks cannot prevent concurrent changes
 inside a procedure. A failed operation may have committed; the completed list
@@ -111,7 +128,12 @@ rights. This setup state installs a missing report server only. It never
 installs the SQL Server Database Engine, upgrades editions, repairs or removes
 an installation.
 
-Stage the corresponding Microsoft executable on a fixed local drive. Use the
+Stage the executable on a local fixed volume, in a dedicated directory.
+Use SYSTEM, Administrators or TrustedInstaller ownership throughout the path.
+Do not grant other principals write or deletion rights to the directory,
+its non-root ancestors or the installer. Reparse points and substituted drives
+are refused. Setup rechecks the protected path and pinned digest immediately
+before launch while holding a read lock. Use the
 original filename, SQLServerReportingServices.exe or PowerBIReportServer.exe.
 Replace the placeholder with a SHA-256 digest obtained from a trusted source.
 The provider verifies the file hash, product metadata and Microsoft
@@ -143,19 +165,23 @@ loopback HTTP endpoints for a lab.
 local_reporting_web:
   win_mssql_reporting.managed:
     - name: SSRS
-    - report_server_directory: ReportServer
-    - reports_directory: Reports
-    - report_server_urls:
-      - 'http://localhost:8080'
-    - reports_urls:
-      - 'http://localhost:8080'
+    - settings:
+        report_server_directory: ReportServer
+        reports_directory: Reports
+        report_server_urls:
+          - 'http://localhost:8080'
+        reports_urls:
+          - 'http://localhost:8080'
 ```
 
 Reservations are additive. Existing URLs are preserved. Wildcard hosts
 require `allow_wildcard: true`. Renaming a virtual directory with existing
 reservations requires separate maintenance. For HTTPS, provision the
 certificate and bindings for both applications first. The state checks the
-application and port before enabling enforcement. Independently validate the
+application, port, exact static IP and certificate eligibility before enabling
+enforcement. DNS and wildcard HTTPS reservations cannot establish a matching
+IP here. Replace the documentation address below with a local static address.
+Independently validate the
 certificate, hostnames and end-to-end connectivity. Disabling enforcement
 requires `allow_disable: true`.
 
@@ -163,13 +189,14 @@ requires `allow_disable: true`.
 secure_reporting_web:
   win_mssql_reporting.managed:
     - name: PBIRS
-    - report_server_directory: ReportServer
-    - reports_directory: Reports
-    - report_server_urls:
-      - 'https://reports.example.org:443'
-    - reports_urls:
-      - 'https://reports.example.org:443'
-    - use_ssl: true
+    - settings:
+        report_server_directory: ReportServer
+        reports_directory: Reports
+        report_server_urls:
+          - 'https://192.0.2.1:443'
+        reports_urls:
+          - 'https://192.0.2.1:443'
+        use_ssl: true
 ```
 
 ## Fresh local catalog
@@ -178,7 +205,10 @@ Use this stage for a new report server with no catalog connection. Provide
 a local standalone SQL Server Standard or Enterprise engine, including a
 compatible Developer edition, and SQL sysadmin permissions. Confirm exact
 compatibility with the report server release. The service identity must
-already be configured.
+already be configured. As in `win_mssql_rs_catalog.plan`, use an ASCII letter
+or underscore first, followed by letters, digits or underscores (also `$` for
+an instance). Limits: database 100 characters, instance 16. System names and
+`distribution` are refused.
 
 ```yaml
 report_catalog:
@@ -200,13 +230,57 @@ Catalog batches and WMI operations commit independently. A failure can leave
 a partially configured server. Review completed steps and recover the affected
 databases before retrying. No automatic cleanup drops a partially created catalog.
 Schedule a controlled report service restart after configuration. Check
-`configuration.initialized` and verify the portal after restart. A verified
+`item.state.configuration.initialized` and verify the portal after restart. A verified
 binding alone does not establish service readiness.
 
 ```powershell
 salt-call --local win_mssql_reporting.info SSRS
 salt-call --local win_mssql_reporting.info SSRS configuration=True
 ```
+
+## Interpreting Reporting Services results
+
+Use `item.id.name` (SSRS or PBIRS) on the same Minion. Local products have
+`scope: {}`. An absent installation returns `exists: false, item: null`;
+a failed read does not prove absence. Keep the native observations under
+`item.state` separate from the nonempty `item.settings` mapping passed as
+one `settings` argument. Omit unmanaged fields. Nulls, unknown keys and
+empty requests are refused. For example, take `item.settings` from
+`win_mssql_reporting.info` with `configuration=True` and compare it with
+`win_mssql_reporting.manage` using `test=True`. With unchanged inputs this
+returns `result: true`, `status: noop`, `changes: {}`. The equivalent web projection from
+`win_mssql_rs_web.info` also excludes empty directories, empty URL sets,
+consent and `secure_connection_level` (an integer, not a Boolean policy).
+`win_mssql_rs_identity.info` projects matching service names, a nonempty
+unattended account and only an enabled, complete SMTP pair for `plan`.
+`win_mssql_rs_catalog.info` projects positive writable seconds for
+`manage_timeouts`; review and preview share initialization, identity, range
+and setter signature checks. `win_mssql_rs_ops.diagnostics include_web=True`
+reads `web_enabled` via CIM on a running, initialized installation, not HTTP.
+
+`kind` distinguishes package `checklist`, catalog/key `review`, web/identity
+`comparison` and unattended removal `preview`. The latter uses the same
+narrow snapshot as apply, not SMTP. Early refusals may only contain an error.
+Catalog `script_inputs.DatabaseName` and `ServerVersion` retain native WMI
+spelling. A binding comparison marks HTTP.sys ownership unknown and warns
+about another application's HTTPS reservation on that port. It cannot prove TLS.
+
+Execution previews return `result: true`, `status: planned`, `changes: {}`
+and `plan` with old/new values when drift exists. Only the State maps this
+to `result: null` with the plan in `changes`. Verified writes return `applied`.
+Setup media, edition, license and catalog selectors stay flat: they are
+creation inputs, not update settings. `requested_edition` is not verified.
+Web `operations` lists proposed or verified methods, separate from field deltas.
+
+On setup, web or binding failure, inspect `error.code` and `error.stage`.
+`partial` carries only verified fields in `changes`; `uncertain` indicates
+an unverified outcome. `acknowledged` records method responses or batch counts, not proof of
+registration, binding or permissions. `readback: unknown` means inspect first;
+never automatically retry. Unattended removal also passes its readback through
+the state. `activation.target` distinguishes `windows` from `service`;
+`pending: null` means unknown. `recommended` and `restart_required` advise,
+never trigger a restart. Catalog creation advises already in preview and a
+matching uninitialized binding repeats the advice even without changes.
 
 ## Windows integration checks
 

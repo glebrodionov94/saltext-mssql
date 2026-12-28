@@ -57,6 +57,8 @@ function Invoke-CimMethod($InputObject, $MethodName, $Arguments) {
         assert observed["result"] is False and "sentinel" not in str(observed)
         return
     assert observed["result"] is True, observed
+    assert observed["exists"] and observed["item"]["id"] == {"name": "PBIRS"}
+    observed = observed["item"]["state"]
     assert observed["initialized"] is True
     assert observed["secure_connection_level"] == 1
     assert observed["certificate_hashes"] == [_HASH]
@@ -89,8 +91,8 @@ def test_add_only_binding_plan(current):
 
     args = ("SSRS", _APP, _IP, 443, _HASH.upper())
     result = api.plan_binding(*args)
-    assert result["result"] is None and result["tls_verified"] is None
-    assert result["changes"]["add_binding"] == dict(
+    assert result["status"] == "planned" and result["tls_verified"] is None
+    assert result["plan"]["binding"]["new"] == dict(
         application=_APP, ip_address=_IP, port=443, certificate_hash=_HASH
     )
     binding = dict(length=1, application=[_APP], port=[443], ip_address=[_IP], certificate_hash=[_HASH])
@@ -145,8 +147,8 @@ def test_exact_http_removal_only_with_consent_and_another_reservation(current):
     assert api.plan_url_removal(*args, allow_remove=True)["result"] is False
     current.return_value["reservations"]["url"][0] = "http://localhost:8080"
     plan = api.plan_url_removal(*args, allow_remove=True)
-    assert plan["result"] is None
-    assert plan["changes"] == {"remove_url": {"application": _APP, "url": args[2]}}
+    assert plan["status"] == "planned"
+    assert plan["plan"] == {"reservation": {"old": {"application": _APP, "url": args[2]}, "new": None}}
     current.return_value["reservations"] = dict(length=1, application=[_APP], url=[args[2]])
     assert api.plan_url_removal(*args, allow_remove=True)["result"] is False
     current.return_value["reservations"]["url"] = [_URL]

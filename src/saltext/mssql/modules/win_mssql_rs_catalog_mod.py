@@ -1,5 +1,7 @@
 """Review local report catalog metadata and reconcile catalog timeouts."""
 
+from saltext.mssql.utils import _operation
+from saltext.mssql.utils import _reporting
 from saltext.mssql.utils import _rs_catalog_provider
 from saltext.mssql.utils._platform import is_windows as _is_windows
 
@@ -26,6 +28,8 @@ def __virtual__():
 def info(name="SSRS"):
     """
     Return local catalog settings and advertised methods, not database membership.
+    Read item.state and item.metadata.advertised_methods. Pass nonempty
+    item.settings to manage_timeouts with the same name.
 
     CLI Example:
 
@@ -33,7 +37,23 @@ def info(name="SSRS"):
 
         salt-call --local win_mssql_rs_catalog.info name=SSRS
     """
-    return _rs_catalog_provider.inspect(name, _METHODS)
+    report = _rs_catalog_provider.inspect(name, _METHODS, requested={})
+    if report["result"]:
+        state = report["catalog"]
+        settings = {} if report.pop("blockers") else {
+            key: state[key] for key in _rs_catalog_provider.TIMEOUTS if state[key] > 0
+        }
+        return _reporting.item(state["name"], state, settings,
+                               metadata={"advertised_methods": report["advertised_methods"]})
+    return report
+
+
+def _timeouts(settings):
+    if not isinstance(settings, dict) or not settings or settings.keys() - _rs_catalog_provider.TIMEOUTS.keys():
+        return None
+    if any(type(v) is not int or not 1 <= v < 2**31 for v in settings.values()):
+        return None
+    return {k: settings[k] for k in _rs_catalog_provider.TIMEOUTS if k in settings}
 
 
 def _binding(report, action, database, instance):
@@ -65,7 +85,7 @@ def _binding(report, action, database, instance):
 
 
 def plan(
-    action, name="SSRS", database=None, instance_name=None, logon_timeout=None, query_timeout=None
+    action, name="SSRS", database=None, instance_name=None, settings=None
 ):
     """
     Return a read-only review, proposed differences and unresolved checks.
@@ -79,7 +99,7 @@ def plan(
 
     .. code-block:: bash
 
-        salt-call --local win_mssql_rs_catalog.plan action=timeouts name=SSRS query_timeout=120
+        salt-call --local win_mssql_rs_catalog.plan action=timeouts name=SSRS 'settings={"query_timeout":120}'
     """
     if action not in ("create", "rebind", "rights", "initialize", "upgrade", "timeouts"):
         return _rs_catalog_provider.failure("Select create, rebind, rights, initialize, upgrade or timeouts")
@@ -88,13 +108,10 @@ def plan(
         return _rs_catalog_provider.failure("Provide simple local database and instance names")
     if not binding and (database is not None or instance_name is not None):
         return _rs_catalog_provider.failure("Only create and rebind accept target names")
-    values = {"logon_timeout": logon_timeout, "query_timeout": query_timeout}
-    requested = {key: value for key, value in values.items() if value is not None}
-    if (action == "timeouts") != bool(requested) or any(
-        type(v) is not int or not 1 <= v < 2**31 for v in requested.values()
-    ):
+    requested = _timeouts(settings)
+    if (action == "timeouts" and not requested) or (action != "timeouts" and settings is not None):
         return _rs_catalog_provider.failure("Use positive integer seconds up to 2147483647 only with timeouts")
-    report = _rs_catalog_provider.inspect(name, _METHODS, upgrade=action == "upgrade")
+    report = _rs_catalog_provider.inspect(name, _METHODS, upgrade=action == "upgrade", requested=requested or None)
     if not report["result"]:
         return report
     state = report["catalog"]
@@ -131,27 +148,27 @@ def plan(
     }
     return _rs_catalog_provider.review(
         report, action, [_rs_catalog_provider.TIMEOUTS[key] for key in diff],
-        ["Confirm workload limits and controlled restart requirements"], diff,
+        ["Confirm workload limits and controlled restart requirements"], diff, blockers=report["blockers"],
     )
 
 
-def manage_timeouts(name="SSRS", logon_timeout=None, query_timeout=None, confirm=False, test=False):
+def manage_timeouts(name="SSRS", settings=None, confirm=False, test=False):
     """
     Reconcile local catalog timeout seconds. Return result, changes and comment or error.
 
-    Preview returns None for drift. Writes require confirm=True and an initialized
+    Preview returns drift under plan, not changes. Writes require confirm=True and an initialized
     local service account binding. A failed operation may have partial changes.
 
     CLI Example:
 
     .. code-block:: bash
 
-        salt-call --local win_mssql_rs_catalog.manage_timeouts name=SSRS query_timeout=60 test=True
+        salt-call --local win_mssql_rs_catalog.manage_timeouts name=SSRS 'settings={"query_timeout":60}' test=True
     """
     if type(confirm) is not bool or type(test) is not bool:
-        return _rs_catalog_provider.failure("Use Boolean confirm and test")
-    requested = {"logon_timeout": logon_timeout, "query_timeout": query_timeout}
-    requested = {k: v for k, v in requested.items() if v is not None}
-    if not requested or any(type(v) is not int or not 1 <= v < 2**31 for v in requested.values()):
-        return _rs_catalog_provider.failure("Provide positive integer seconds up to 2147483647")
+        return _operation.outcome("failed", "Use Boolean confirm and test", code="invalid_flags", stage="validation")
+    requested = _timeouts(settings)
+    if not requested:
+        return _operation.outcome("failed", "Provide positive integer seconds up to 2147483647",
+                                  code="invalid_settings", stage="validation")
     return _rs_catalog_provider.reconcile(name, requested, confirm, test)

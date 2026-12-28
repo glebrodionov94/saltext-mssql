@@ -25,6 +25,7 @@ class DatabaseInventoryTests(unittest.TestCase):
             (target, scope, right) == (None, None, "ALTER ANY DATABASE")))
         db.executescript("""
             ATTACH DATABASE ':memory:' AS sys;
+            CREATE TABLE sys.database_recovery_status(database_id, database_guid);
             CREATE TABLE sys.databases(
                 database_id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, state_desc TEXT DEFAULT 'ONLINE',
                 recovery_model_desc TEXT, compatibility_level INTEGER, collation_name TEXT,
@@ -38,9 +39,24 @@ class DatabaseInventoryTests(unittest.TestCase):
         db.executemany("INSERT INTO sys.master_files VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                        ((i, fid, f"f{fid}", kind, f"{i}-{fid}", 128 * fid, 64, 0)
                         for i in range(1, count + 1) for fid, kind in [(2, "LOG"), (1, "ROWS")]))
+        if count >= 5:
+            db.execute("INSERT INTO sys.database_recovery_status VALUES (5, '11111111-2222-3333-4444-555555555555')")
         self.connect.return_value = db
         db.set_trace_callback(self.queries.append)
         return db
+
+    def test_database_settings_round_trip(self):
+        db = self.catalog(5)
+        db.execute("UPDATE sys.databases SET recovery_model_desc='FULL', compatibility_level=150, collation_name='CI'")
+        row = api.database_info("db0005")["database"]
+        self.assertEqual(row["settings"], dict(owner="owner", compatibility_level=150, recovery_model="FULL", collation="CI"))
+        with patch.object(state, "__salt__", {
+            "win_mssql.database_info": lambda *a, **kw: dict(result=True, exists=True, database=row),
+            "win_mssql.server_info": lambda **kw: dict(result=True, server=dict(product_version="15.0")),
+        }, create=True), patch.object(state, "__opts__", {"test": True}, create=True):
+            result = state.present("db0005", settings=row["settings"])
+            self.assertIs(result["result"], True)
+            self.assertEqual(result["changes"], {})
 
     def test_bulk_read_is_one_statement_at_scale(self):
         self.catalog(1000)
@@ -81,7 +97,6 @@ class DatabaseInventoryTests(unittest.TestCase):
     def test_backup_history_grouped_by_identity_before_files(self):
         db = self.catalog()
         db.executescript("""
-            CREATE TABLE sys.database_recovery_status(database_id, database_guid);
             INSERT INTO sys.database_recovery_status VALUES (1, 'current');
             CREATE TABLE backupset(database_guid, type, backup_finish_date, is_copy_only, is_damaged, is_snapshot);
             INSERT INTO backupset VALUES ('old','D','2026-03-01',0,0,0),
@@ -190,7 +205,7 @@ class DatabaseInventoryTests(unittest.TestCase):
         }, create=True))
         self.enterContext(patch.object(state, "__opts__", {"test": True}, create=True))
         self.catalog(5)
-        self.assertTrue(state.present("db0005", owner="owner")["result"])
+        self.assertTrue(state.present("db0005", settings={"owner": "owner"})["result"])
         self.catalog(5)
         self.assertIsNone(state.absent("db0005", allow_drop=True)["result"])
         self.assertEqual(len(self.queries), 2)
@@ -344,5 +359,5 @@ class InstanceInventoryTests(unittest.TestCase):
             discover.return_value = [{"name": "ERP", "instance_id": "MSSQL16.ERP"}]
             result = windows.protocol_info("ERP")
             self.assertTrue(result["result"], result)
-            self.assertEqual(set(result["protocols"]), {"tcp", "named_pipes", "shared_memory"})
+            self.assertEqual(set(result["item"]["state"]["protocols"]), {"tcp", "named_pipes", "shared_memory"})
             discover.assert_called_once()

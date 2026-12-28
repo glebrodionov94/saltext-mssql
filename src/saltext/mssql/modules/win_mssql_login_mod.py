@@ -11,10 +11,11 @@ def __virtual__():
     return __virtualname__
 
 
-def list(instance_name="MSSQLSERVER", include_roles=False):
-    """Return ``result`` and, on success, visible ``logins``.
+def list(instance_name="MSSQLSERVER", include_roles=False, include_settings=False):
+    """Return ``result`` and, on success, visible ``items``.
 
     Set ``include_roles=True`` to include visible direct roles only.
+    ``include_settings=True`` adds present options or None for incomplete metadata.
     An empty list does not prove that no logins exist.
 
     CLI Example:
@@ -24,15 +25,17 @@ def list(instance_name="MSSQLSERVER", include_roles=False):
         salt-call --local win_mssql_login.list instance_name=ERP include_roles=True
     """
     return __salt__["win_mssql_security.login_list"](
-        instance_name=instance_name, include_roles=include_roles
+        instance_name=instance_name, include_roles=include_roles,
+        include_settings=include_settings,
     )
 
 
-def info(name, instance_name="MSSQLSERVER", include_roles=False):
-    """Return ``result`` and, on success, ``exists`` and ``login``.
+def info(name, instance_name="MSSQLSERVER", include_roles=False, include_settings=False):
+    """Return ``result`` and, on success, ``exists`` and ``item``.
 
     Set ``include_roles=True`` to include visible direct roles only.
-    A hidden login may appear absent.
+    ``include_settings=True`` adds present options or None for incomplete metadata.
+    Missing visibility and type conflicts return result=False.
 
     CLI Example:
 
@@ -41,9 +44,9 @@ def info(name, instance_name="MSSQLSERVER", include_roles=False):
         salt-call --local win_mssql_login.info name=AppLogin instance_name=ERP include_roles=True
     """
     reply = __salt__["win_mssql_security.login_info"](
-        name, instance_name=instance_name, include_roles=include_roles
+        name, instance_name=instance_name, include_roles=include_roles,
+        include_settings=include_settings,
     )
-    # The legacy provider looks up any principal, including a same-name role.
-    if reply.get("result") is True and (reply.get("login") or {}).get("login_type") == "SERVER_ROLE":
-        return {"result": True, "exists": False, "login": None}
+    if reply.get("result") is True and (reply.get("item") or {}).get("state", {}).get("login_type") == "SERVER_ROLE":
+        return {"result": False, "error": "Principal type mismatch"}
     return reply

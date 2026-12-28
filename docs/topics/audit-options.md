@@ -10,6 +10,14 @@
 
 ## Проверка и применение
 
+Для предпросмотра передайте `item.settings` из `info` как словарь `settings` в
+`manage` вместе с исходными `name`, `guid`, `instance_name` и `test=True`.
+В `item.state` остаются нулевые ограничения и проверяемый режим `CONTINUE`.
+Отсутствие фильтра не означает команду на удаление: для неё укажите отдельно
+`remove_filter=True`. При изменении сравните `progress.attempted`,
+`progress.completed` и `progress.verified`: только последний список подтверждает
+повторное чтение. Ошибка после попытки ALTER не гарантирует отката.
+
 Исключите параллельное администрирование. Сверьте имя, путь и GUID с
 независимой описью. Подставьте **свой** GUID в примеры ниже. После создания
 GUID менять нельзя: это ключ связи со спецификациями. Смена GUID или имени,
@@ -17,7 +25,7 @@ GUID менять нельзя: это ключ связи со специфик
 
 ```bash
 salt-call --local win_mssql_audit_options.info name=Trail instance_name=MSSQLSERVER
-salt-call --local win_mssql_audit_options.manage name=Trail guid=dae45032-9914-43aa-839f-f4a6d051baff queue_delay=2000 allow_change=True test=True
+salt-call --local win_mssql_audit_options.manage name=Trail guid=dae45032-9914-43aa-839f-f4a6d051baff settings='{"queue_delay":2000}' allow_change=True test=True
 ```
 
 ```yaml
@@ -25,14 +33,16 @@ Trail:
   win_mssql_audit_options.managed:
     - instance_name: MSSQLSERVER
     - guid: dae45032-9914-43aa-839f-f4a6d051baff
-    - queue_delay: 2000
-    - max_size_mb: 128
-    - max_rollover_files: 8
-    - on_failure: CONTINUE
+    - settings:
+        queue_delay: 2000
+        max_size_mb: 128
+        max_rollover_files: 8
+        on_failure: CONTINUE
     - allow_change: true
 ```
 
-В режиме `test=True` Salt возвращает `result: null` и разницу без записи.
+В режиме `test=True` при расхождении `manage` возвращает `status: planned`,
+`result: true`, `changes: {}` и `plan`; состояние Salt возвращает `result: null` и разницу без записи.
 Для изменения нужны `allow_change: true` и применение состояния вне тестового
 режима; при прямом вызове `manage` также требуется `confirm=True`. Это
 одна команда `ALTER SERVER AUDIT`. Непосредственно перед ней модуль снова
@@ -40,7 +50,7 @@ Trail:
 или параметры. После команды выполняется проверка GUID, идентификатора,
 отключённого состояния, пути и всех прочитанных настроек. При совпадении
 записи нет, `result: true`, `changes: {}`. При ошибке после попытки записи
-проверьте аудит вручную: `changes.attempted` не подтверждает успех.
+проверьте аудит вручную: `progress.attempted` не подтверждает успех.
 Автоматического повтора и отката нет. Предварительное чтение и DDL не
 атомарны. Проверка каталога не подтверждает доставку событий.
 

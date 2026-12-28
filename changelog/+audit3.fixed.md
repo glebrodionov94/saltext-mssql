@@ -1,0 +1,1 @@
+Require explicit SQL service instance selectors and report only confirmed transitions. Harden configuration lookup, activation reporting, cleanup failures, memory sizing, automatic MAXDOP (2019+), startup flags and reusable instance settings. Keep service-account SID evidence separate from restart instructions.

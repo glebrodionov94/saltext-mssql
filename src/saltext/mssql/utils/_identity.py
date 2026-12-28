@@ -3,6 +3,7 @@
 import contextlib
 import re
 
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils import _sql
 from saltext.mssql.utils._security import Refusal, ident
 
@@ -25,7 +26,7 @@ def _one(conn, database, sql, params=()):
     return row
 
 
-def inspect_principal(conn, database, name, expected_type, expected_sid,
+def inspect_principal(conn, database, instance_name, name, expected_type, expected_sid,
                       expected_source, expected_language):
     ident(name)
     catalog = "database_principals" if database else "server_principals"
@@ -52,8 +53,21 @@ def inspect_principal(conn, database, name, expected_type, expected_sid,
         raise Refusal("SID mismatch")
     if expected_source is not None and row["source"] != expected_source:
         raise Refusal("Signing source mismatch")
-    return {"result": True, "principal": {"name": name, "database": database, "type": kind,
-            "sid": row["sid"], "source": row["source"], "default_language": row["default_language"]}}
+    settings = None
+    if database is None and kind == "sql" and row["principal_id"] > 1:
+        try:
+            validate_language(name, row["default_language"], row["sid"], True, False)
+        except Refusal:
+            pass
+        else:
+            settings = {"language": row["default_language"]}
+    scope = {"instance_name": instance_name}
+    if database is not None:
+        scope["database"] = database
+    return {"result": True, "exists": True, "item": {
+        "id": {"name": name}, "scope": scope,
+        "state": {"type": kind, "sid": row["sid"], "source": row["source"],
+                  "default_language": row["default_language"]}, "settings": settings}}
 
 
 def impersonation(conn, database, name):
@@ -108,18 +122,16 @@ def _login(conn, name, language, expected_sid):
     return row
 
 
-def manage_language(conn, database, name, language, expected_sid, test):
+def manage_language(conn, name, language, expected_sid, test, progress):
     before = _login(conn, name, language, expected_sid).copy()
     old = before["default_language"]
-    changes = {}
-    result = {"result": True, "changes": changes, "test": test}
     if old == language:
-        return result
+        return _operation.outcome("noop", "Login language already matches")
     if before["can_alter"] != 1:
         raise Refusal("Language changes require ALTER ANY LOGIN")
-    changes["default_language"] = {"old": old, "new": language}
+    changes = {"default_language": {"old": old, "new": language}}
     if test:
-        return result
+        return _operation.outcome("planned", "Login language would change", changes)
 
     # Recheck at the write boundary, not just at plan time. This is not a
     # metadata lock: the operator must exclude concurrent administration.
@@ -136,9 +148,11 @@ def manage_language(conn, database, name, language, expected_sid, test):
     cursor = conn.cursor()
     try:
         with contextlib.closing(cursor):
+            progress["stage"] = "write"
             cursor.execute(statement, params)
             while cursor.nextset():
                 pass
+        progress["stage"] = "readback"
         after = _login(conn, name, language, expected_sid)
     except Exception:
         raise Refusal("Login language change not verified; inspect before retrying") from None
@@ -146,4 +160,5 @@ def manage_language(conn, database, name, language, expected_sid, test):
             or after["create_date"] != before["create_date"]
             or after["default_language"] != language):
         raise Refusal("Login or language verification failed; inspect before retrying")
-    return result
+    progress.update(stage="cleanup", confirmed=changes)
+    return _operation.outcome("applied", "Login language verified", changes)

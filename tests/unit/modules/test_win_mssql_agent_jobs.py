@@ -91,7 +91,7 @@ class AgentFailsafeTests(unittest.TestCase):
         for method, expected in (("None", 0), ("Pager", 2), ("NetSend", 4), ("NotifyAll", 7)):
             self.rows = [_ACCESS, _NONE, _OPERATOR]
             result = agent.manage_failsafe("DBA", notification_method=method, test=True)
-            self.assertEqual(result["changes"]["notification_method"]["new"], expected)
+            self.assertEqual(result["plan"]["notification_method"]["new"], expected)
         self.cursor.execute.assert_not_called()
 
     def test_failsafe_protects_other_operator(self):
@@ -122,3 +122,34 @@ class AgentFailsafeTests(unittest.TestCase):
         self.assertIn("sp_MSsetalertinfo", failsafe.managed("DBA")["comment"])
         self.assertIn("must exist", failsafe.managed("DBA")["comment"])
         self.cursor.execute.assert_not_called()
+
+    def test_failsafe_settings_roundtrip(self):
+        self.rows = [_ACCESS, _DBA, _ACCESS, _DBA, _OPERATOR, _ACCESS,
+                     dict(_DBA, notification_method=3)]
+        settings = agent.failsafe_info()["item"]["settings"]
+        self.assertEqual(settings, {"notification_method": "NotifyEmail"})
+        self.assertEqual(agent.manage_failsafe("DBA", **settings, test=True)["status"], "noop")
+        self.assertIsNone(agent.failsafe_info()["item"]["settings"])
+        self.cursor.execute.assert_not_called()
+
+    def test_validate_method_before_connect(self):
+        for args in (dict(notification_method=3), dict(notification_method="unknown"),
+                     dict(allow_replace=1), dict(ensure="absent", notification_method="Pager")):
+            self.assertIs(agent.manage_failsafe("DBA", test=True, **args)["result"], False)
+        self.connect.assert_not_called()
+
+    def test_missing_operator_without_diff_is_not_a_valid_plan(self):
+        self.rows = [_ACCESS, _DBA, None]
+        result = agent.manage_failsafe("DBA", test=True)
+        self.assertIs(result["result"], False)
+        self.assertEqual(result["pending"], ["operator"])
+        self.cursor.execute.assert_not_called()
+
+    def test_replacement_checks_preserved_mask_and_reports_only_verified_name(self):
+        other = {"name": "Other"}
+        self.rows = [_ACCESS, _DBA, other, _ACCESS, dict(other, notification_method=2), other]
+        reply = agent.manage_failsafe("Other", allow_replace=True, confirm=True)
+        self.assertIs(reply["result"], False)
+        self.assertEqual(reply["status"], "partial")
+        self.assertEqual(reply["changes"], {"name": {"old": "DBA", "new": "Other"}})
+        self.cursor.execute.assert_called_once()

@@ -1,16 +1,18 @@
 """Map SQL permission plans and failures to standard Salt state returns."""
 
+from saltext.mssql.utils import _operation
 
-def permission_state(state_name, salt, opts, **kwargs):
-    """Use exactly the same planner in test and apply modes."""
-    result = {"name": state_name, "result": False, "changes": {}, "comment": ""}
+
+def permission_state(state_name, salt, opts, *, permissions, **kwargs):
+    """Use exactly the same planner for policy and endpoint CONNECT states."""
+    test = opts.get("test", False)
+    if type(test) is not bool:
+        return dict(name=state_name, result=False, changes={}, comment="test must be a boolean")
     try:
-        preview = bool(opts.get("test"))
-        response = salt["win_mssql_permission.manage"](test=preview, confirm=not preview, **kwargs)
-        result["comment"] = response.get("error") or response.get("comment", "")
-        result["result"] = response["result"]
-        if result["result"] is not False:
-            result["changes"] = response["changes"]
-    except Exception as exc:
-        result.update(result=False, comment=str(exc))
-    return result
+        reply = salt["win_mssql_permission.manage"](
+            settings=permissions, test=test, confirm=not test, **kwargs
+        )
+    except Exception:
+        return dict(name=state_name, result=False, changes={},
+                    comment="Permission operation failed; inspect before retrying")
+    return _operation.state(state_name, reply, test)

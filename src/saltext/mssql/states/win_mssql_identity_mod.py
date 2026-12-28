@@ -1,5 +1,7 @@
 """Opt-in identity-specific SQL Server state."""
 
+from saltext.mssql.utils import _operation
+
 __virtualname__ = "win_mssql_identity"
 _MANAGE = "win_mssql_identity.manage_language"
 
@@ -31,13 +33,4 @@ def language(name, language, expected_sid, instance_name="MSSQLSERVER", allow_ch
         return ret
     outcome = __salt__[_MANAGE](name=name, language=language, expected_sid=expected_sid,
                                 instance_name=instance_name, test=test, confirm=not test)
-    if outcome.get("result") is not True:
-        ret["comment"] = outcome.get("error", "Unable to verify login language")
-        return ret
-    ret["changes"] = outcome["changes"]
-    ret["result"] = None if test and ret["changes"] else True
-    if not ret["changes"]:
-        ret["comment"] = "Login language already matches"
-    else:
-        ret["comment"] = "Login language would change" if test else "Login language verified"
-    return ret
+    return _operation.state(name, outcome, test)

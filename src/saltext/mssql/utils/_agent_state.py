@@ -1,4 +1,6 @@
-"""Common Salt return handling for local SQL Agent states."""
+"""Common Salt return handling for backup policy and calendar states."""
+
+from saltext.mssql.utils import _operation
 
 
 def apply_agent_state(state_name, function, opts, ensure, allow_drop=False, **kwargs):
@@ -11,12 +13,15 @@ def apply_agent_state(state_name, function, opts, ensure, allow_drop=False, **kw
         ret["comment"] = "Removing SQL Agent configuration requires allow_drop=True"
         return ret
     try:
-        preview = bool(opts.get("test"))
+        preview = opts.get("test", False)
+        if type(preview) is not bool or type(allow_drop) is not bool:
+            raise ValueError
         response = function(ensure=ensure, confirm=not preview, test=preview, **kwargs)
-        ret["result"] = response["result"]
-        ret["comment"] = response.get("error") or response.get("comment", "")
-        if ret["result"] is not False:
-            ret["changes"] = response["changes"]
-    except Exception as exc:
-        ret.update(result=False, comment=str(exc))
+        if response.get("status") in ("applied", "partial") and response.get("committed") is not True:
+            raise ValueError
+        if response.get("status") == "uncertain" and response.get("changes"):
+            raise ValueError
+        return _operation.state(state_name, response, preview)
+    except Exception:
+        ret.update(result=False, comment="SQL Agent operation failed; inspect before retrying.")
     return ret

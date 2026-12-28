@@ -18,8 +18,8 @@ def test_present_is_idempotent_when_database_matches(monkeypatch):
     }, raising=False)
     monkeypatch.setattr(state, "__opts__", {}, raising=False)
     result = state.present(
-        "ERP", recovery_model="FULL", compatibility_level=160,
-        collation="Latin1_General_100_CI_AS_SC", owner="sa",
+        "ERP", settings=dict(recovery_model="FULL", compatibility_level=160,
+        collation="Latin1_General_100_CI_AS_SC", owner="sa"),
     )
     assert result["result"] is True
     assert result["changes"] == {}

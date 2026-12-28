@@ -43,8 +43,16 @@ def test_bulk_inventory(catalog):
         ("account", "profile", "profileaccount", "principalprofile")]
     assert result["result"] is True and result["enabled"] is False and result["broker"] is True
     assert "hidden" not in repr(result)
+    assert len(result["items"]) == 1
+    assert result["items"][0]["id"] == dict(name="Ops", profile_name="Alerts")
+    assert result["items"][0]["scope"] == dict(instance_name="ERP")
+    assert result["items"][0]["settings"] is None
+    result = result["relationships"]
     assert len(result["accounts"]) == 101
     first, last = result["accounts"][0], result["accounts"][-1]
+    assert first["settings"] is None and first["external_credentials"] is True
+    assert last["settings"]["tcp_port"] == 587
+    assert result["profiles"][0]["settings"] == {"profile_description": ""}
     assert first["port"] == 587 and first["enable_ssl"] is True
     assert first["username_present"] is True and last["username_present"] is False
     assert last["use_default_credentials"] is True
@@ -59,8 +67,8 @@ def test_empty_inventory(catalog):
     answers, _, query = catalog
     for answer in answers[1:]:
         answer["rows"].clear()
-    assert api.list() == dict(result=True, enabled=False, broker=True, accounts=[], profiles=[],
-                              links=[], grants=[])
+    assert api.list() == dict(result=True, enabled=False, broker=True, items=[],
+                              relationships=dict(accounts=[], profiles=[], links=[], grants=[]))
     assert query.call_count == 5
 
 

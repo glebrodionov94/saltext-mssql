@@ -29,9 +29,9 @@ class DatabaseGroupTests(unittest.TestCase):
         for preview in (True, False):
             self.opts["test"] = preview
             for policy in (
-                {"permissions": {"grant": ["SELECT"], "deny": []}},
-                {"exclude": {"grant": ["UPDATE"], "GrantWithGrant": []}},
-                {"permissions": {"grant": []}, "exclude": {"grant": ["UPDATE"]}},
+                {"settings": {"grant": ["SELECT"], "deny": []}},
+                {"exclude": {"grant": ["UPDATE"], "grant_with_grant": []}},
+                {"settings": {"grant": []}, "exclude": {"grant": ["UPDATE"]}},
             ):
                 with self.subTest(preview=preview, policy=policy):
                     result = database.managed("Reports", "ERP", allow_revoke=True, **policy)
@@ -46,10 +46,10 @@ class DatabaseGroupTests(unittest.TestCase):
         included = ({"DELETE": "deny", "SELECT": "grant"}, set())
         exact = ({"SELECT": "grant"}, set())
         for policy, old, new, sql in (
-            ({"permissions": {"grant": ["SELECT"]}}, before, included, "GRANT SELECT TO [Reports]"),
+            ({"settings": {"grant": ["SELECT"]}}, before, included, "GRANT SELECT TO [Reports]"),
             (
                 {
-                    "permissions": {"grant": ["SELECT"], "deny": [], "grant_with_grant": []},
+                    "settings": {"grant": ["SELECT"], "deny": [], "grant_with_grant": []},
                     "exact": True,
                     "allow_revoke": True,
                 },

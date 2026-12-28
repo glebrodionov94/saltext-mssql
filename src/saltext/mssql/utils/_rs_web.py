@@ -2,9 +2,11 @@
 
 import ipaddress
 import re
+from urllib.parse import urlsplit
 
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils import _rs_web_provider as local
-from saltext.mssql.utils._reporting import _url
+from saltext.mssql.utils._reporting import _url, settings
 
 _PROPERTIES = [
     "IsInitialized",
@@ -157,13 +159,10 @@ def inventory(name, *, screen=False):
 
 
 def _preview(name, changes):
-    return {
-        "name": name,
-        "result": None if changes else True,
-        "changes": changes,
-        "tls_verified": None,
-        "comment": "Read-only comparison; no TLS or endpoint probe",
-    }
+    return _operation.outcome(
+        "planned" if changes else "noop", "Read-only comparison; no TLS or endpoint probe",
+        changes, name=name, kind="comparison", tls_verified=None,
+    )
 
 
 def _overlaps(address, other):
@@ -212,7 +211,13 @@ def binding(name, application, ip_address, port, certificate_hash):
     state, wanted, endpoints = _binding_target(name, application, ip_address, port, certificate_hash)
     if endpoints and endpoints != [wanted]:
         raise local.Refusal("Conflicting or shared binding; no replacement planned")
-    return _preview(state["name"], {} if endpoints else {"add_binding": wanted})
+    result = _preview(state["name"], {} if endpoints else {"binding": {"old": None, "new": wanted}})
+    result.update(http_sys_ownership_verified=None, warnings=[])
+    try:
+        _check_sharing(state, application, port)
+    except local.Refusal as exc:
+        result["warnings"].append(str(exc))
+    return result
 
 
 def _check_sharing(state, application, port):
@@ -232,7 +237,7 @@ def binding_removal(name, application, ip_address, port, certificate_hash, allow
     if endpoints != [wanted]:
         raise local.Refusal("Require one exact, existing, unshared binding")
     _check_sharing(state, application, port)
-    return _preview(state["name"], {"remove_binding": wanted})
+    return _preview(state["name"], {"binding": {"old": wanted, "new": None}})
 
 
 def removal(name, application, url, allow_remove):
@@ -253,7 +258,9 @@ def removal(name, application, url, allow_remove):
         raise local.Refusal("Check initialization, directory and reservation uniqueness")
     if not any(u != target and u.startswith("http://") for u in urls):
         raise local.Refusal("Refusing removal of the last HTTP reservation for this application")
-    return _preview(state["name"], {"remove_url": {"application": app, "url": target}})
+    return _preview(state["name"], {
+        "reservation": {"old": {"application": app, "url": target}, "new": None},
+    })
 
 
 def _screen(data):
@@ -313,9 +320,41 @@ def binding_replacement(
     if endpoints == [previous]:
         if old not in certs or not certs[old]["has_private_key"]:
             raise local.Refusal("Require the old WMI certificate with a private key in LocalMachine/My")
-        changes["replace_binding"] = {"old": previous, "new": wanted}
+        changes["binding"] = {"old": previous, "new": wanted}
     return {
         **_preview(state["name"], changes),
         "http_sys_ownership_verified": None,
         "comment": "Review only; check all HTTP.sys consumers and effective TLS separately",
     }
+
+
+def web_settings(state):
+    fields = {}
+    for app, prefix in zip(_APPS, ("report_server", "reports")):
+        fields[prefix + "_directory"] = state["directories"][app]
+        fields[prefix + "_urls"] = [r["url"] for r in state["reservations"] if r["application"] == app]
+    return settings(fields)
+
+
+def check_enforcement(name, web_urls, portal_urls):
+    """Require exact static endpoints and screened certificates, not port-only matches."""
+    state = inventory(name, screen=True)
+    candidates = {c["certificate_hash"] for c in state["certificates"] if c["candidate"]}
+    for app, urls in zip(_APPS, (web_urls, portal_urls)):
+        secure = {_url(url) for url in urls if _url(url).startswith("https:")}
+        if not secure:
+            raise local.Refusal("Require HTTPS reservations on both applications")
+        for url in secure:
+            parsed = urlsplit(url)
+            address = ipaddress.ip_address(parsed.hostname)
+            if (address.is_unspecified or address.is_multicast or address.is_link_local
+                    or getattr(address, "ipv4_mapped", None)
+                    or [r["dhcp"] for r in state["addresses"] if r["ip_address"] == str(address)] != [False]):
+                raise local.Refusal("Require one static IP per HTTPS endpoint")
+            peers = [r for r in state["bindings"] if r["port"] == parsed.port
+                     and _overlaps(address, r["ip_address"])]
+            matches = [r for r in peers if r["application"] == app]
+            if (len(matches) != 1 or matches[0]["certificate_hash"] not in candidates
+                    or any(r["ip_address"] != str(address) or r["certificate_hash"] != matches[0]["certificate_hash"]
+                           for r in peers)):
+                raise local.Refusal("Check IP, certificate eligibility and shared HTTPS bindings")

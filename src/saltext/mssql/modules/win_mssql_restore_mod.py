@@ -1,5 +1,7 @@
 """Inspect backup files and preflight native SQL Server restore chains on a local Windows instance."""
 
+import hashlib
+import json
 from contextlib import closing as _closing
 
 from saltext.mssql.utils import _restore
@@ -44,10 +46,11 @@ def file_list(source, position=1, instance_name="MSSQLSERVER", timeout=600):
 
 
 def restore_chain(name, source_database, media, move, stop_at=None, instance_name="MSSQLSERVER",
-                  timeout=600, test=True, confirm=False, stop_at_report=False):
+                  timeout=600, test=True, confirm=False, stop_at_report=False, *, preview_id=None):
     """Preview a checksummed full, optional differential and ordered log chain.
 
     Supply explicit source/position pairs and a destination for every logical file.
+    Optionally pass the preview_id from a successful preview on apply to pin the plan.
     Only test=False with confirm=True can restore to a new name. Never overwrites
     or resumes. Returns the plan, verified media, completed steps and recovery checks.
 
@@ -71,6 +74,9 @@ def restore_chain(name, source_database, media, move, stop_at=None, instance_nam
         _restore.require(type(stop_at_report) is bool and
                          (not stop_at_report or (test and stop_at is not None)),
                          "Use boolean stop_at_report=True only with test=True and stop_at")
+        _restore.require(preview_id is None or (not test and isinstance(preview_id, str)
+                         and len(preview_id) == 64 and all(c in "0123456789abcdef" for c in preview_id)),
+                         "Use a valid preview_id only on apply")
         media, move = _restore.inputs(name, source_database, media, move, instance_name, timeout)
         stop = _restore.stop_time(stop_at)
         if stop_at_report:
@@ -79,10 +85,16 @@ def restore_chain(name, source_database, media, move, stop_at=None, instance_nam
         with _closing(_connect(instance_name, __pillar__, 30, "master")) as conn:
             conn.timeout = timeout
             headers = _restore.preflight(conn, report, name, source_database, media, move, stop)
+            binding = [instance_name, name, source_database, media, report["plan"], stop_at]
+            fingerprint = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
             if not test:
+                report["phase"] = "guard"
+                _restore.require(preview_id is None or preview_id == fingerprint,
+                                 "Restore plan changed; preview again")
                 _restore.apply(conn, report, name, media, move, headers)
         if stop_at_report:
             report["stop_at_report"]["ready"] = True
+        report["preview_id"] = fingerprint
         report.update(result=True, phase="preview" if test else "complete")
     except _restore.Refusal as exc:
         report["error"] = str(exc)

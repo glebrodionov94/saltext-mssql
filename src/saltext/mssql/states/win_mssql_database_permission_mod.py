@@ -14,7 +14,7 @@ def __virtual__():
 def managed(
     name,
     database,
-    permissions=None,
+    settings={},
     instance_name="MSSQLSERVER",
     exclude=None,
     exact=False,
@@ -32,7 +32,7 @@ def managed(
           win_mssql_database_permission.managed:
             - name: Reports
             - database: ERP
-            - permissions:
+            - settings:
                 grant: [SELECT]
     """
     return _apply(
@@ -42,7 +42,7 @@ def managed(
         principal=name,
         scope="database",
         database=database,
-        permissions=permissions,
+        permissions=settings,
         instance_name=instance_name,
         exclude=exclude,
         exact=exact,

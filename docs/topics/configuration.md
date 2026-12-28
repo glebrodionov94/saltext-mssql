@@ -8,12 +8,11 @@ Examples:
 ```yaml
 maxdop:
   win_mssql_maxdop.managed:
-    - value: 8
+    - settings: {value: 8}
 
 memory:
   win_mssql_memory.managed:
-    - min_memory_mb: 2048
-    - max_memory_mb: 32768
+    - settings: {min_memory_mb: 2048, max_memory_mb: 32768}
 ```
 
 ## Mapping DSC `SqlConfiguration` to Salt
@@ -53,9 +52,11 @@ If either read fails, Salt returns `result: false` and a generic error instead
 of the provider's exception text. Check instance connectivity and access to
 `sys.configurations`. A failed read is not an empty catalog or an unknown
 option. If the initial option or advanced flag read fails, `managed` reports
-failure with empty changes and does not call `set_option`, even in test mode.
+failure with empty changes. The execution planner issues no writes.
 
-`option_info` returns the requested `option` and `pending_options`, a mapping of
+`options` returns `items`. Each row has `id.name`, `scope.instance_name`,
+`settings` and `state` (catalog values and bounds). `option_info` returns
+`exists`, the same `item` (null when absent) and `pending_options`, a mapping of
 other names to configured and active value pairs. A difference does not prove a
 change is awaiting activation. The guard conservatively blocks writes even for
 unrelated static differences. It recognizes the dynamic memory defaults of 0
@@ -67,8 +68,20 @@ The generic state accepts integers or decimal integer strings within the catalog
 bounds, not booleans or floats. With `test=True`, `managed` reports a planned
 change as `result: null` without writing. Applying the state authorizes the
 write. An unchanged repeat returns `result: true` and empty `changes` without
-writing, even if another option is pending. The execution function `set_option`
-requires literal `confirm=True` and has **no preview**.
+writing, even if another option is pending. The execution functions `set_option`
+and `settings` use `test=True` to preview and require literal `confirm=True`
+to apply. These functions own all planning, writing and verification.
+
+```bash
+salt 'sql-lab' win_mssql_configuration.set_option name='remote access' value=1 test=True
+salt 'sql-lab' win_mssql_configuration.settings options='{"remote access": 1}' test=True
+```
+
+A successful execution preview returns `result: true`, `status: planned`, a
+nonempty `plan` and empty `changes`. The state maps that plan to `changes`
+and `result: null`. `noop` has no changes; `applied` reports verified values.
+On `failed`, `partial` or `uncertain`, check `error.code` and `error.stage`.
+Only confirmed progress belongs in `changes`; never blindly retry a write.
 
 ## Activation and recovery
 
@@ -136,3 +149,36 @@ reads the catalog again to verify all requested options. This is **not a
 transaction**. On a failed write the state stops, retains provider-reported
 changes and does not retry or roll back. Failed final verification also returns
 `result: false`. Inspect the catalog and advanced flag before proceeding.
+
+## Replay and activation (0.1.0)
+
+`option_info` reads the catalog once. Like `diff` and `settings`, it matches
+names by casefold, rejects ambiguous rows and accepts SQL bits as booleans
+or exact integers 0/1. Writes use the catalog spelling. Pass the returned
+`item.settings` mapping as `options` to `diff` or `settings`. It is empty
+for invalid configured bounds, unresolved dynamic differences
+and a configured zero maximum memory. Do not substitute `value_in_use`.
+
+For both configuration states, `activation.pending_restart` lists the managed
+static options that need a restart. `activation.phase` is `planned` for a
+preview with changes and `observed` for a verified apply or unchanged repeat.
+`settings` also returns `changed_fields` by catalog name for each delta:
+`value` means a configured change; `value_in_use` means activation alone.
+Neither field triggers `onchanges`. Check execution `pending` to assess the
+whole instance. The two state metadata fields are not a restart command.
+
+In 0.1.0, `win_mssql_service.running` and `.stopped` use `name` only as a
+label. **Always specify `instance_name`**, including `MSSQLSERVER` for the
+default engine. Use an integer `timeout` in seconds (minimum 5). A stop needs
+`allow_stop: true` even in test mode. An unstable or unknown status blocks the
+state. Both call `win_mssql_instance.manage_service` with `runtime_state`
+set to `running` or `stopped`; SCM readback does not prove SQL readiness.
+A concurrent transition with no command issued produces no changes.
+SCM status does not establish SQL readiness.
+
+```yaml
+reports_engine:
+  win_mssql_service.running:
+    - instance_name: REPORTS
+    - timeout: 60
+```

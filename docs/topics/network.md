@@ -24,8 +24,9 @@ orphan: true
 salt-call --local win_mssql_network.info instance_name=MSSQLSERVER
 ```
 
-При `result: true` проверьте `instance_name`, `instance_id`, `version`, `edition`
-и `protocols`. Значение `enabled` у протокола не зависит от того, задан ли порт
+При `result: true`, `exists: true` проверьте в `item` поля `scope.instance_name`,
+`id.instance_id`, `metadata.version`, `metadata.edition` и `state.protocols`.
+Ошибка чтения не означает отсутствие экземпляра. Значение `enabled` у протокола не зависит от того, задан ли порт
 или путь канала. Имя, короткое имя и подпись приведены в `name`, `short_name`,
 `display_name`; это фиксированные соответствия, не перевод системных подписей.
 
@@ -72,17 +73,23 @@ salt-call --local win_mssql_network.plan instance_name=MSSQLSERVER 'settings={bi
   параметра пропущены, порты не меняются. После выбора режима должен остаться
   хотя бы один применимый набор портов; для каждой выбранной группы нужен
   ровно один режим. План не проверяет конфликты с другими приложениями.
-- `changes` содержит только различия `old` / `new` по полям. `applied` всегда
-  `false`. `restart_required_if_applied` описывает последствия **будущего**
+- У Execution `status: planned` означает `result: true`, `changes: {}` и непустой
+  `plan` с вложенными парами `old` / `new`, например `plan.tcp.bindings.IP2.enabled`.
+  При `noop` нет `plan` и записей, при `applied` в `changes` только проверенный diff.
+  State возвращает предложение в `changes` с `result: null` только в тестовом режиме. `restart_required_if_applied` описывает последствия **будущего**
   изменения, а не текущее состояние службы. Повторный план на тех же данных
-  показывает ту же разницу; при совпадении `changes` пуст. При отказе нет
+  показывает ту же разницу; при совпадении `status: noop`. При отказе нет
   частичного плана. Например, для `tcp_port: 65536` в применимой группе:
 
 ```yaml
 result: false
-applied: false
+status: failed
 changes: {}
-error: Expected unique TCP ports from 1 through 65535
+error:
+  stage: plan
+  code: invalid_configuration
+  message: Expected unique TCP ports from 1 through 65535
+  retryable: false
 ```
 
 ## Применение KeepAlive и имени канала
@@ -127,11 +134,11 @@ erp-network:
 настройки, после неё — значение и тип, в конце — вся конфигурация.
 
 При `result: true` проверьте `info` и повторите предпросмотр: ожидается
-`changes: {}`. При `restart_required: true` согласуйте отдельный перезапуск
+`status: noop`, `changes: {}`. При `restart_required: true` согласуйте отдельный перезапуск
 `service_name` (`MSSQL$ERP` в примере) и проверьте доступ клиентов. Пустой
 повтор не отменяет необходимость активации. Автоматического перезапуска нет.
 
-Записи не атомарны. При `applied: null` изменения не подтверждены или частичны.
+Записи не атомарны. При `status: uncertain` изменения не подтверждены или частичны.
 Не повторяйте применение и не перезапускайте службу до сверки `info` с
 `planned_changes` и `rollback`. Для ручного отката передайте проверенные
 `instance_name`, `instance_id` и `settings` из `rollback` сначала в предпросмотр,
@@ -176,12 +183,12 @@ erp-tcp:
 
 Перед каждой записью проверяется исходная конфигурация с учётом уже записанных
 значений. После записи читается группа, в конце — вся конфигурация. Проверьте
-`result: true`, повторите `info` и предпросмотр (`changes: {}`). Перезапуск
+`result: true`, повторите `info` и предпросмотр (`status: noop`, `changes: {}`). Перезапуск
 `service_name` (здесь `MSSQL$ERP`) согласуйте отдельно. `restart_required`
 относится к записи в этом вызове: пустой повтор не отменяет перезапуск.
 После него отдельно проверьте доступность клиентов.
 
-Записи не атомарны. При `result: false` и `applied: null` возможны частичные
+Записи не атомарны. При `result: false` и `status: uncertain` возможны частичные
 изменения, даже если `changes` пуст. Не повторяйте вызов и не перезапускайте
 службу вслепую. `planned_changes` — намерение, `rollback` — исходные значения,
 не аргументы функции. Сверьте заново экземпляр, группу и адрес. В SQL Server
@@ -247,3 +254,79 @@ salt-call --local win_mssql_network.firewall_scope product=SSIS service_name=MsD
 Проверено на фикстурах. Для натурной проверки нужны отдельные стенды,
 сверка фактических привязок и эффективных правил с учётом GPO, профилей
 и адресов клиентов. Изменения правил требуют отдельного разрешения.
+
+## Как перенести результат чтения в план
+
+`win_mssql_network.info instance_name=ERP include_settings=True` требует
+автономный экземпляр. Передайте `item.settings` целиком в `plan` как `settings`.
+Для записи используйте `item.settings.bindings` как `bindings` в `set_tcp_bindings`,
+а `keep_alive_ms` и `pipe_name` из того же словаря как `settings` в `set_protocol_settings`.
+Закрепите `item.id.instance_id` и `item.scope.instance_name` из того же ответа,
+сначала задайте `test=True`. `item.metadata.omitted` объясняет пропуски: не заменяйте
+отсутствующие настройки пустыми словарями. Назначенный динамический порт
+проецируется как `use_dynamic_port: true`, а не как статический номер.
+У `plan` поле `applicable` показывает, поддерживает ли один сетевой setter
+всю запрошенную форму. Это не проверка доступа, совпадения регистрации
+перед записью или работоспособности сервера. При неопределённом исходе State
+оставляет `planned_changes`, `status: uncertain`, `restart_required: null`,
+`rollback` и `service_name` вне `changes`. Не повторяйте запись автоматически.
+
+## Флаги протоколов и IPAll
+
+Для Windows-настроек используйте локальное имя из 1–16 латинских букв, цифр,
+`_` и `$`. Discovery через ODBC также допускает `#`; Windows-планировщики
+реестра его не поддерживают. Дефис в имени экземпляра не проходит discovery.
+
+```yaml
+erp-public-port:
+  win_mssql_protocol_tcpip.managed:
+    - instance_name: ERP
+    - settings:
+        enabled: true
+        tcp_port: 51433
+```
+
+`erp-public-port` — метка Salt, не имя экземпляра. Равнозначный предпросмотр:
+`salt-call --local win_mssql_windows.set_tcp_port instance_name=ERP 'settings={enabled: true, tcp_port: 51433}' test=True`.
+Вместо `tcp_port` (целое 1–65535) можно указать `dynamic_ports` (строка из цифр
+0–65535 без ведущих нулей; `'0'` сохраняет назначенный номер). Одновременно
+оба параметра или пустая строка запрещены. Для IPAll требуется включённый
+`ListenOnAllIPs`. Смена режима включает очистку противоположного поля.
+Для изменения только флага предусмотрен `win_mssql_protocol.managed` с
+`protocol: tcp`, `named_pipes` или `shared_memory` и логическим `enabled`.
+
+У `win_mssql_windows.protocol_info instance_name=ERP include_settings=True`
+передайте `item.settings.tcp` как `settings` в `set_tcp_port`, остальные ключи
+используйте как `protocol` и соответствующий `enabled` в `set_protocol`.
+Динамический режим в настройках — строка `'0'`, фактический номер остаётся в
+`item.state`. Если IPAll неприменим, задано несколько статических портов или нет
+однозначного режима, возвращается только флаг и `item.metadata.omitted.ip_all`.
+Пустой словарь, `null` и неизвестные настройки запрещены. Пропуск поля не
+меняет его, кроме описанной выше очистки противоположного режима.
+
+Прямые вызовы `set_tcp_port` и `set_protocol` без `test=True` требуют
+`confirm=True`. State подтверждает запись вне тестового режима. Каждый шаг
+сверяется с реестром; при сбое `changes` содержит только проверенные изменения,
+`status: uncertain` требует перечитать конфигурацию. Отката и автоматического
+перезапуска нет. Повтор без расхождений не пишет, `changes: {}` не доказывает
+активацию. Для TLS проверяйте отдельно `restart_pending`, включая `null`.
+
+| Источник | Порты IPAll | Состояние службы |
+|---|---|---|
+| `win_mssql.discover` и `inventory`, элемент `instances` | `endpoints.TcpPort` / `endpoints.TcpDynamicPorts` → `ip_all.tcp_port` / `ip_all.dynamic_ports` | `service_state` → `state` (`starting` → `start_pending`, `stopping` → `stop_pending`) |
+| `win_mssql_windows.protocol_info` | `item.state.protocols.tcp.ip_all.tcp_port` / `dynamic_ports` | не читается |
+| `win_mssql_network.info` | `item.state.protocols.tcp.bindings.IPAll.tcp_port` / `dynamic_ports` | не читается |
+| `win_mssql_windows.service_status` | не читаются | `state_code` и `state`: 1 `stopped`, 4 `running` |
+
+`service_control` безусловно требует `confirm=True`. Неизвестный, переходный
+или приостановленный начальный статус запрещает действие. После команды
+ожидание учитывает общий `timeout` в секундах. `output: []` означает, что
+команды не понадобились. После сбоя `confirmed` перечисляет проверенные
+этапы, если команды уже отправлялись. `partial` означает подтверждённый этап
+перед отказом, `uncertain` — неизвестный исход последней команды. Сверьте SCM
+до следующего вызова. При `noop` повторные start/stop не отправляются. `restart` — разовое действие, не проверка SQL.
+
+Для клиентских псевдонимов `win_mssql_instance.alias_info name=ERP include_settings=True`
+возвращает `settings` для `manage_alias(name="ERP", test=True, **settings)`.
+Если представления отсутствуют, различаются или не воспроизводятся, вместо
+аргументов возвращаются `settings: null` и `reason`. Не передавайте сырые `views`.

@@ -1,6 +1,7 @@
 """Recording native ODBC fixtures only: never connect to SQL Server."""
 
 import json
+import platform
 from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
@@ -8,6 +9,7 @@ from uuid import UUID
 import pytest
 
 from saltext.mssql.modules import win_mssql_restore_mod as restore
+from saltext.mssql.utils import _storage
 
 MOVE = {"Sales": "D:/Lab/New.mdf", "Sales_log": "D:/Lab/New.ldf"}
 MEDIA = [{"source": "C:/Lab/sets.bak", "position": n} for n in (2, 3, 4, 5)]
@@ -86,7 +88,8 @@ class Server:
                 return []
             return [dict(before_offset=self.offsets[0], after_offset=self.offsets[1])]
         if "SERVERPROPERTY" in sql:
-            return [dict(product_version="16.0.1000.6", edition=self.edition, admin=self.admin)]
+            return [dict(product_version="16.0.1000.6", edition=self.edition, admin=self.admin,
+                         physical_host=platform.node().split(".")[0])]
         if "sys.dm_os_file_exists" in sql:
             return [self.probe]
         if "DB_ID" in sql:
@@ -141,11 +144,58 @@ class Cursor:
 
 
 def call(monkeypatch, server, **kwargs):
+    monkeypatch.setattr(_storage, "check_destination", getattr(server, "check", lambda _: None))
     monkeypatch.setattr(restore, "__pillar__", {}, raising=False)
     monkeypatch.setattr(restore, "_connect", lambda *a: server)
     options = dict(name="Lab", source_database="Sales", media=MEDIA, move=MOVE,
                    stop_at=STOP, timeout=60)
     return restore.restore_chain(**{**options, **kwargs})
+
+
+@pytest.mark.parametrize("fields", [{"used": False}, {"file_exists": 0.0},
+                                    {"file_is_a_directory": 0.0}, {"parent_directory_exists": 1.0}])
+def test_invalid_move_flags(monkeypatch, fields):
+    server = Server()
+    server.probe.update(fields)
+    assert not call(monkeypatch, server, test=False, confirm=True)["result"]
+    assert not server.writes
+
+
+def test_move_rejects_nonlocal_engine(monkeypatch):
+    server = Server()
+    query = server.query
+
+    def remote(sql, args):
+        rows = query(sql, args)
+        if "SERVERPROPERTY" in sql:
+            rows[0]["physical_host"] = "foreign-" + platform.node()
+        return rows
+
+    server.query = remote
+    result = call(monkeypatch, server, test=False, confirm=True)
+    assert not result["result"] and "same host" in result["error"] and not server.writes
+
+
+def test_move_checked_again_before_first_write(monkeypatch):
+    server = Server()
+
+    def check(path):
+        if any("VERIFYONLY" in sql for sql in server.sql):
+            raise _storage.Refusal("junction")
+
+    server.check = check
+    result = call(monkeypatch, server, test=False, confirm=True)
+    assert not result["result"] and result["phase"] == "guard" and not server.writes
+
+
+def test_bound_preview(monkeypatch):
+    first = call(monkeypatch, Server(), instance_name="LAB#1")["preview_id"]
+    other = Server()
+    other.headers[-1]["BackupSetGUID"] = guid(98)
+    opts = dict(test=False, confirm=True, preview_id=first, instance_name="LAB#1")
+    assert not call(monkeypatch, other, **opts)["result"] and not other.writes
+    assert call(monkeypatch, Server(), **opts)["result"]
+    assert call(monkeypatch, Server(), instance_name="LAB-1")["phase"] == "input"
 
 
 def test_preview_inspects_selected_media_without_recovery(monkeypatch):

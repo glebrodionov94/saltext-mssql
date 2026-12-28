@@ -7,11 +7,33 @@ from saltext.mssql.utils._sql import execute_query
 from saltext.mssql.utils._sql import quote_identifier
 
 
+class Refusal(ValueError):
+    """Only controlled messages from HA checks may reach Salt."""
+
+
+class AccessDenied(PermissionError):
+    """Controlled permission diagnostic."""
+
+
+class Unavailable(RuntimeError):
+    """Controlled runtime diagnostic."""
+
+
+class Pending(Refusal):
+    """WSFC or endpoint metadata has not converged yet."""
+
+
+def message(exc):
+    if isinstance(exc, (Refusal, AccessDenied, Unavailable)):
+        return str(exc)
+    return "Local HA operation failed. Inspect configuration before retrying"
+
+
 def identifier(value, label="name"):
     if not isinstance(value, str) or not value.strip() or value != value.strip():
-        raise ValueError(f"{label} must be a nonempty identifier without surrounding whitespace")
+        raise Refusal(f"{label} must be a nonempty identifier without surrounding whitespace")
     if len(value.encode("utf-16-le")) > 256:
-        raise ValueError(f"{label} exceeds 128 UTF-16 code units")
+        raise Refusal(f"{label} exceeds 128 UTF-16 code units")
     return quote_identifier(value)
 
 
@@ -22,24 +44,32 @@ def literal(value):
 
 def number(value, label, low=1, high=65535):
     if type(value) is not int or not low <= value <= high:
-        raise ValueError(f"{label} must be an integer from {low} to {high}")
+        raise Refusal(f"{label} must be an integer from {low} to {high}")
     return value
 
 
 def choice(value, options, label):
     if not isinstance(value, str) or value.upper() not in options:
-        raise ValueError(f"Invalid {label}. Expected one of {', '.join(options)}")
+        raise Refusal(f"Invalid {label}. Expected one of {', '.join(options)}")
     return value.upper()
 
 
-def rows(conn, sql, *params):
-    return execute_query(conn, sql, params)["rows"]
+def rows(conn, sql, *params, required=()):
+    result = execute_query(conn, sql, params)
+    columns = result.get("columns")
+    if (not columns or len({key.casefold() for key in columns}) != len(columns)
+            or not set(required).issubset(columns)
+            or any(set(row) != set(columns) for row in result["rows"])):
+        raise Refusal("Incomplete HA result set")
+    if required:
+        return [{key: row[key] for key in required} for row in result["rows"]]
+    return result["rows"]
 
 
-def one(conn, sql, *params):
-    data = rows(conn, sql, *params)
+def one(conn, sql, *params, required=()):
+    data = rows(conn, sql, *params, required=required)
     if len(data) > 1:
-        raise RuntimeError("Ambiguous SQL Server HA resource")
+        raise Unavailable("Ambiguous SQL Server HA resource")
     return data[0] if data else None
 
 
@@ -70,16 +100,16 @@ def capability_row(conn, *, readiness=False):
 
 def check_platform(caps, resource):
     if not caps or (caps["major"] or 0) < 11 or caps["engine"] not in (2, 3, 4):
-        raise ValueError("Requires local SQL Server 2012 or later")
+        raise Refusal("Requires local SQL Server 2012 or later")
     if caps["metadata"] != 1 or caps["server_state"] != 1:
-        raise PermissionError("Requires VIEW ANY DEFINITION and VIEW SERVER STATE")
+        raise AccessDenied("Requires VIEW ANY DEFINITION and VIEW SERVER STATE")
     if resource == "endpoint":
         return
     edition = caps["edition"] or ""
     if caps["engine"] not in (2, 3) or "Web Edition" in edition:
-        raise ValueError("Always On requires an edition supporting availability groups")
+        raise Refusal("Always On requires an edition supporting availability groups")
     if caps["engine"] == 2 and caps["major"] < 13:
-        raise ValueError("Basic availability groups require SQL Server 2016 or later")
+        raise Refusal("Basic availability groups require SQL Server 2016 or later")
 
 
 def capabilities(conn, resource):
@@ -88,9 +118,9 @@ def capabilities(conn, resource):
     if resource == "endpoint":
         return caps
     if caps["hadr"] not in (0, 1):
-        raise RuntimeError("Cannot determine IsHadrEnabled")
+        raise Unavailable("Cannot determine IsHadrEnabled")
     if resource != "always_on" and not caps["hadr"]:
-        raise RuntimeError("Always On is not active. Check configuration and pending restart")
+        raise Unavailable("Always On is not active. Check configuration and pending restart")
     return caps
 
 
@@ -98,15 +128,17 @@ def authorize(conn, caps, resource, action):
     if resource == "endpoint":
         key = "create_endpoint" if action == "create" else "alter_endpoint"
         if not caps["is_admin"] and caps[key] != 1:
-            raise PermissionError(f"Missing {key} permission on the local instance")
+            raise AccessDenied(f"Missing {key} permission on the local instance")
         return
     if not caps["is_admin"]:
         if resource == "group" and action == "create":
-            raise PermissionError("Creating an availability group requires sysadmin")
+            raise AccessDenied("Creating an availability group requires sysadmin")
         if caps["alter_ag"] != 1 or caps["alter_db"] != 1:
-            raise PermissionError("Requires ALTER ANY AVAILABILITY GROUP and ALTER ANY DATABASE")
-    if not one(conn, "SELECT cluster_name FROM sys.dm_hadr_cluster WHERE cluster_name <> N''"):
-        raise RuntimeError("A local WSFC cluster with quorum is required")
+            raise AccessDenied("Requires ALTER ANY AVAILABILITY GROUP and ALTER ANY DATABASE")
+    cluster = one(conn, "SELECT cluster_name FROM sys.dm_hadr_cluster WHERE cluster_name <> N''",
+                  required=("cluster_name",))
+    if not cluster or not cluster["cluster_name"]:
+        raise Unavailable("A local WSFC cluster with quorum is required")
 
 
 @dataclass
@@ -117,6 +149,9 @@ class Plan:
     changes: dict = field(default_factory=dict)
     statements: list = field(default_factory=list)
     action: str = "alter"
+    parent: dict | None = None
+    local: dict | None = None
+    cluster: dict | None = None
 
     def change(self, key, old, new, sql=None):
         if old != new:

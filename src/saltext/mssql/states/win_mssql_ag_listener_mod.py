@@ -11,20 +11,10 @@ def __virtual__():
     return __virtualname__
 
 
-def present(name, group, instance_name="MSSQLSERVER", port=None, addresses=None, dhcp=None):
-    """Manage a WSFC listener. Additional static addresses are retained."""
-    return _apply(
-        name,
-        __salt__,
-        __opts__,
-        "listener",
-        instance_name,
-        "present",
-        group=group,
-        port=port,
-        addresses=addresses,
-        dhcp=dhcp,
-    )
+def present(name, group, instance_name="MSSQLSERVER", settings={}):
+    """Manage the listener using item.settings. Preview reports drift; a match does not write."""
+    return _apply(name, __salt__, __opts__, "listener", instance_name, "present",
+                  group=group, settings=settings)
 
 
 def absent(name, group, instance_name="MSSQLSERVER", allow_drop=False):

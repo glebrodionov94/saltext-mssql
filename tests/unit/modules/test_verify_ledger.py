@@ -13,6 +13,11 @@ S3 = "s3://store.invalid/lab/".ljust(255, "a") + ".bak"
 
 @pytest.fixture
 def driver(monkeypatch):
+    def header(conn, sql):
+        assert sql.startswith("RESTORE HEADERONLY FROM ")
+        return [{"Position": 1}]
+
+    monkeypatch.setattr(backup._restore, "_query", header)
     info = Mock()
     info.return_value = {
         "result": True,

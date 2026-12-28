@@ -13,21 +13,30 @@ def __virtual__():
 
 def managed(
     name,
-    permissions=None,
+    settings={},
     instance_name="MSSQLSERVER",
     exclude=None,
     exact=False,
     allow_revoke=False,
     allow_cascade=False,
 ):
-    """Apply selected permission groups to the named principal."""
+    """Preview direct permissions or verify changes. Matching groups are a no-op.
+
+    .. code-block:: yaml
+
+        reporting_rights:
+          win_mssql_permission.managed:
+            - name: Reports
+            - settings:
+                grant: [VIEW SERVER STATE]
+    """
     return _apply(
         name,
         __salt__,
         __opts__,
         principal=name,
         scope="server",
-        permissions=permissions,
+        permissions=settings,
         instance_name=instance_name,
         exclude=exclude,
         exact=exact,

@@ -151,11 +151,11 @@ class Fixture:
         if len(self.calls) == self.fail_at:
             raise RuntimeError("state failed")
         if operation == "absent":
-            changes = {"removed": name}
+            changes = {"database": {"old": name, "new": None}}
             if not preview:
                 self.current = None
         elif self.current is None:
-            changes = {"created": name}
+            changes = {"database": {"old": None, "new": name}}
             if not preview:
                 self.current = (5, "stamp", "guid")
         else:
@@ -290,16 +290,17 @@ def test_real_state_with_recording_boundary(monkeypatch):
         def identity(self, name):
             return self.current
 
-        def execute(self, statement):
+        def execute(self, statement, *params):
             statements.append(statement)
-            self.current = (5, "stamp", "guid") if statement.startswith("CREATE") else None
+            from datetime import datetime
+            self.current = (5, datetime(2026, 1, 1), "12345678-1234-1234-1234-123456789abc") if statement.startswith("CREATE") else None
 
         def info(self, name, **kwargs):
             if self.current is None:
                 return {"result": True, "exists": False}
-            number, created, _ = self.current
+            number, created, guid = self.current
             return {"result": True, "exists": True, "database": {
-                "name": name, "database_id": number, "create_date": created,
+                "name": name, "database_id": number, "create_date": created.isoformat(), "database_guid": guid,
             }}
 
     args = options(lane="database", write_to=r"LAB\MSSQLSERVER@15.0.2000.5")
@@ -308,7 +309,7 @@ def test_real_state_with_recording_boundary(monkeypatch):
     q.lifecycle(target, {})
     create, drop = statements
     assert create.startswith("CREATE DATABASE [SaltLab_")
-    assert drop == create.replace("CREATE", "DROP")
+    assert create.replace("CREATE", "DROP") + ";" in drop and "sp_getapplock" in drop
 
 
 def test_side_by_side_selects_one_exact_match_and_sanitizes_edition():

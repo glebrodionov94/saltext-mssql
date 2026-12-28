@@ -26,7 +26,7 @@ def test_job_requires_current_login_even_without_calendar(catalog, monkeypatch, 
     for opts["test"] in (True, False):
         for result in (
             policy.managed(**POLICY),
-            policy.managed(**POLICY, enabled=True),
+            policy.managed("night", settings=dict(POLICY["settings"], enabled=True)),
             schedule.managed(**WHEN),
             policy.absent("night", allow_drop=True),
         ):
@@ -80,7 +80,7 @@ def test_calendar_requires_one_unmodified_execution_context(catalog, drift):
         data["step"].update(drift)
     for opts["test"] in (True, False):
         assert schedule.managed(**WHEN)["result"] is False
-        assert policy.managed(**POLICY, enabled=True)["result"] is False
+        assert policy.managed("night", settings=dict(POLICY["settings"], enabled=True))["result"] is False
         assert not data["writes"]
 
 
@@ -107,7 +107,7 @@ def test_no_calendar_on_modified_backup_step(catalog, drift):
 def test_calendar_accepts_generated_commands_and_noop_repeats(catalog, prefix, kind, copy):
     policy, schedule, data, opts = catalog
     assert policy.managed(
-        "night", database="d]b's", destination=prefix, backup_type=kind, copy_only=copy
+        "night", settings=dict(database="d]b's", destination=prefix, backup_type=kind, copy_only=copy)
     )["result"] is True
     assert schedule.managed(**WHEN)["result"] is True
     data["writes"].clear()
@@ -120,7 +120,7 @@ def test_calendar_accepts_generated_commands_and_noop_repeats(catalog, prefix, k
 @pytest.mark.parametrize("database", [None, {"recovery": "SIMPLE"}])
 def test_calendar_rechecks_log_eligibility(catalog, monkeypatch, database):
     policy, schedule, data, opts = catalog
-    assert policy.managed(**POLICY, backup_type="log")["result"] is True
+    assert policy.managed("night", settings=dict(POLICY["settings"], backup_type="log"))["result"] is True
     data["writes"].clear()
     query = plans.execute_query
 
@@ -143,7 +143,7 @@ def test_shared_or_inconsistent_trigger_cannot_enable_policy(catalog, count):
     data["schedule"]["job_count"] = count
     data["writes"].clear()
     for opts["test"] in (True, False):
-        assert policy.managed(**POLICY, enabled=True)["result"] is False
+        assert policy.managed("night", settings=dict(POLICY["settings"], enabled=True))["result"] is False
         assert schedule.managed(**WHEN)["result"] is False
         if count != 2:
             assert schedule.absent("night", allow_drop=True)["result"] is False
@@ -158,7 +158,7 @@ def test_calendar_rejects_collation_alias_or_auto_delete_job(catalog, drift):
     data["writes"].clear()
     for opts["test"] in (True, False):
         assert schedule.managed(**WHEN)["result"] is False
-        assert policy.managed(**POLICY, enabled=True)["result"] is False
+        assert policy.managed("night", settings=dict(POLICY["settings"], enabled=True))["result"] is False
         assert not data["writes"]
 
 
@@ -204,7 +204,7 @@ def test_job_referenced_by_foreign_agent_alert(catalog, monkeypatch):
 
     monkeypatch.setattr(plans, "execute_query", linked)
     for opts["test"] in (True, False):
-        assert policy.managed(**POLICY, enabled=True)["result"] is False
+        assert policy.managed("night", settings=dict(POLICY["settings"], enabled=True))["result"] is False
         assert schedule.managed(**WHEN)["result"] is False
         assert policy.absent("night", allow_drop=True)["result"] is False
         assert not data["writes"]
@@ -217,7 +217,7 @@ def test_s3_requires_literal_success(api, catalog, status):
         "result": status, "s3_backup_supported": True
     }
     for opts["test"] in (True, False):
-        result = policy.managed("night", database="db", destination="s3://host/bucket/key")
+        result = policy.managed("night", settings=dict(database="db", destination="s3://host/bucket/key"))
         assert result["result"] is False and not result["changes"]
         assert not data["writes"]
 
@@ -227,7 +227,7 @@ def test_null_enabled_cannot_fall_back_to_agent_default(catalog):
     assert policy.managed(**POLICY)["result"] is True
     data["writes"].clear()
     for opts["test"] in (True, False):
-        result = schedule.managed(**WHEN, enabled=None)
+        result = schedule.managed("night", settings=dict(WHEN["settings"], enabled=None))
         assert result["result"] is False and not result["changes"]
         assert not data["writes"]
 
@@ -240,5 +240,5 @@ def test_calendar_name_collision_is_not_ownership(catalog):
     data["writes"].clear()
     for opts["test"] in (True, False):
         assert schedule.absent("night", allow_drop=True)["result"] is False
-        assert policy.managed(**POLICY, enabled=True)["result"] is False
+        assert policy.managed("night", settings=dict(POLICY["settings"], enabled=True))["result"] is False
         assert not data["writes"]

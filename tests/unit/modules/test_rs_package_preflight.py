@@ -27,7 +27,7 @@ PINS = {
 def current(monkeypatch):
     row = dict(result=True, installed=True, name="PBIRS", edition="Developer",
                edition_id=2017617798, version="15.0.1.4", status="running")
-    monkeypatch.setattr(api, "inventory", Mock(return_value=row))
+    monkeypatch.setattr(api, "_installed", Mock(return_value=row))
     monkeypatch.setattr("subprocess.run", lambda *a, **k: pytest.fail("unexpected launch"))
     return row
 

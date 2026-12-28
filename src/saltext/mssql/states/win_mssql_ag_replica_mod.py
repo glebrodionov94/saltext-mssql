@@ -11,31 +11,10 @@ def __virtual__():
     return __virtualname__
 
 
-def present(
-    name,
-    group,
-    instance_name="MSSQLSERVER",
-    endpoint_url=None,
-    availability_mode=None,
-    failover_mode=None,
-    seeding_mode=None,
-    backup_priority=None,
-):
-    """Manage a replica definition on the primary. Join separately on the secondary."""
-    return _apply(
-        name,
-        __salt__,
-        __opts__,
-        "replica",
-        instance_name,
-        "present",
-        group=group,
-        endpoint_url=endpoint_url,
-        availability_mode=availability_mode,
-        failover_mode=failover_mode,
-        seeding_mode=seeding_mode,
-        backup_priority=backup_priority,
-    )
+def present(name, group, instance_name="MSSQLSERVER", settings={}):
+    """Manage the replica using item.settings. Preview reports drift; a match does not write."""
+    return _apply(name, __salt__, __opts__, "replica", instance_name, "present",
+                  group=group, settings=settings)
 
 
 def absent(name, group, instance_name="MSSQLSERVER", allow_drop=False):

@@ -6,6 +6,7 @@ from saltext.mssql.utils import _connection
 from saltext.mssql.utils import _network
 from saltext.mssql.utils import _network_scope
 from saltext.mssql.utils import _odbc
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils import _platform
 from saltext.mssql.utils import _sql
 
@@ -18,10 +19,11 @@ def __virtual__():
     return __virtualname__
 
 
-def info(instance_name="MSSQLSERVER"):
-    """Return result, local setup metadata and configured protocols or a sanitized error.
+def info(instance_name="MSSQLSERVER", include_settings=False):
+    """Return result, exists and item with id, scope, state and setup metadata.
 
     IP groups are registry values, not proof of listeners or connectivity.
+    include_settings adds standalone plan inputs and metadata.omitted.
 
     CLI Example:
 
@@ -30,7 +32,19 @@ def info(instance_name="MSSQLSERVER"):
         salt-call --local win_mssql_network.info instance_name=MSSQLSERVER
     """
     try:
-        return {"result": True, **_network.inventory(instance_name)}
+        if type(include_settings) is not bool:
+            raise _network.Refusal("include_settings must be boolean")
+        current = (_network.protocol_inventory(instance_name) if include_settings
+                   else _network.inventory(instance_name))
+        item = {"id": {"instance_id": current["instance_id"]},
+                "scope": {"instance_name": current["instance_name"]},
+                "state": {"protocols": current["protocols"]},
+                "metadata": {k: current[k] for k in ("version", "edition")}}
+        if include_settings:
+            projection = _network.projection(current)
+            item["settings"] = projection["settings"]
+            item["metadata"]["omitted"] = projection["omitted"]
+        return {"result": True, "exists": True, "item": item}
     except _network.Refusal as exc:
         return {"result": False, "error": str(exc)}
     except Exception:
@@ -38,7 +52,7 @@ def info(instance_name="MSSQLSERVER"):
 
 
 def plan(settings, instance_name="MSSQLSERVER"):
-    """Return a read-only diff with result, changes and restart_required_if_applied.
+    """Return a planned delta under plan, noop or failed. Changes are always empty.
 
     Pass a mapping with keep_alive_ms, pipe_name, listen_on_all_ips or bindings.
     Use IPAll in listen-all mode. Pin each active IPn by its current ip_address
@@ -51,17 +65,20 @@ def plan(settings, instance_name="MSSQLSERVER"):
 
         salt-call --local win_mssql_network.plan 'settings={keep_alive_ms: 45000}'
     """
-    result = {"result": False, "applied": False, "changes": {}}
     try:
+        _network.validate(settings)
         current = _network.inventory(instance_name, standalone=True)
         changes = _network.diff(current["protocols"], settings)
-        result.update(result=True, instance_name=current["instance_name"], changes=changes,
-                      restart_required_if_applied=bool(changes))
+        return _operation.outcome(
+            "planned" if changes else "noop", "Advisory network comparison", _network.delta(changes),
+            instance_name=current["instance_name"], instance_id=current["instance_id"],
+            applicable=_network.applicable(current, settings), restart_required_if_applied=bool(changes),
+        )
     except _network.Refusal as exc:
-        result["error"] = str(exc)
+        return _operation.outcome("failed", str(exc), stage="plan", code="invalid_configuration")
     except Exception:
-        result["error"] = "Cannot plan local SQL Server network configuration"
-    return result
+        return _operation.outcome("failed", "Cannot plan local SQL Server network configuration",
+                                  stage="inventory", code="read_failed")
 
 
 def firewall_scope(product, service_name=None):
@@ -92,9 +109,9 @@ def set_tcp_bindings(bindings, instance_id, instance_name="MSSQLSERVER", confirm
     """Reconcile active IPn groups on a local standalone engine in per-IP mode.
 
     Pin instance_id and each current ip_address from info. Use enabled,
-    tcp_port or use_dynamic_port: true. Preview returns changes, rollback
+    tcp_port or use_dynamic_port: true. Preview returns plan, rollback
     values and service restart impact. Writes require confirm=True; there
-    is no automatic restart or rollback. Check result before using applied.
+    is no automatic restart or rollback. Only applied changes are verified.
 
     CLI Example:
 
@@ -102,36 +119,17 @@ def set_tcp_bindings(bindings, instance_id, instance_name="MSSQLSERVER", confirm
 
         salt-call --local win_mssql_network.set_tcp_bindings instance_name=ERP instance_id=MSSQL15.ERP 'bindings={IP2: {ip_address: 192.0.2.1, tcp_port: 51433}}' test=True
     """
-    result = {"result": False, "applied": False, "changes": {}, "restart_required": False}
-    try:
-        if type(test) is not bool or type(confirm) is not bool:
-            raise _network.Refusal("test and confirm must be booleans")
-        current = _network.inventory(instance_name, standalone=True)
-        plan = _network.binding_plan(current, bindings, instance_id)
-        if plan["changes"] and not test:
-            if not confirm:
-                raise _network.Refusal("Preview with test=True; changing bindings requires confirm=True")
-            result.update(plan, changes={}, planned_changes=plan["changes"])
-            _network.apply_bindings(current, plan, result)
-            result.pop("planned_changes")
-        result.update(plan, result=True)
-    except _network.Refusal as exc:
-        result["error"] = str(exc)
-    except Exception:
-        result["error"] = "Cannot reconcile local SQL Server TCP bindings"
-    if result["applied"] is None:
-        result["error"] = "Unverified TCP write; inspect inventory and rollback values before restart"
-    return result
+    return _reconcile(instance_name, instance_id, bindings, confirm, test, per_ip=True)
 
 
 def set_protocol_settings(settings, instance_id, instance_name="MSSQLSERVER", confirm=False,
                           test=False):
     """Reconcile keep_alive_ms and/or pipe_name on one local standalone engine.
 
-    Pin instance_id from info. Preview returns changes, rollback settings and
+    Pin instance_id from info. Preview returns plan, rollback settings and
     restart_required_if_applied. Changes require confirm=True. No protocol
-    enablement, automatic restart or rollback. Check result before applied;
-    null applied means the write outcome is uncertain.
+    enablement, automatic restart or rollback. Only applied changes are
+    verified. Inspect inventory on uncertain status.
 
     CLI Example:
 
@@ -139,30 +137,60 @@ def set_protocol_settings(settings, instance_id, instance_name="MSSQLSERVER", co
 
         salt-call --local win_mssql_network.set_protocol_settings instance_name=ERP instance_id=MSSQL15.ERP 'settings={keep_alive_ms: 45000}' test=True
     """
-    result = {"result": False, "applied": False, "changes": {}, "restart_required": False}
+    return _reconcile(instance_name, instance_id, settings, confirm, test, per_ip=False)
+
+
+def _reconcile(instance_name, instance_id, settings, confirm, test, *, per_ip):
+    meta = {"restart_required": False}
+    stage = "validation"
+    progress = {}
     try:
         if type(test) is not bool or type(confirm) is not bool:
             raise _network.Refusal("test and confirm must be booleans")
-        current = _network.protocol_inventory(instance_name)
-        plan = _network.protocol_plan(current, settings, instance_id)
-        if plan["changes"] and not test:
-            if not confirm:
-                raise _network.Refusal("Preview with test=True; changing settings requires confirm=True")
-            result.update(plan, changes={}, planned_changes=plan["changes"])
-            _network.apply_protocol_settings(current, plan, result)
-            result.pop("planned_changes")
-        result.update(plan, result=True)
+        if not isinstance(instance_id, str) or not instance_id:
+            raise _network.Refusal("Pin the registered instance_id from network inventory")
+        if per_ip:
+            _network.validate({"bindings": settings}, per_ip=True)
+        else:
+            _network.validate(settings, allowed={"keep_alive_ms", "pipe_name"})
+        stage = "inventory"
+        if per_ip:
+            current = _network.inventory(instance_name, standalone=True)
+            planner, apply = _network.binding_plan, _network.apply_bindings
+        else:
+            current = _network.protocol_inventory(instance_name)
+            planner, apply = _network.protocol_plan, _network.apply_protocol_settings
+        stage = "plan"
+        plan = planner(current, settings, instance_id)
+        meta.update({k: v for k, v in plan.items() if k != "changes"})
+        delta = _network.delta(plan["changes"])
+        if not delta:
+            return _operation.outcome("noop", "Network settings already match", **meta)
+        activation = f"restart {plan['service_name']} separately to activate"
+        if test:
+            return _operation.outcome("planned", f"Network settings would change; {activation}",
+                                      delta, **meta)
+        if not confirm:
+            return _operation.outcome("failed", "Preview with test=True; changes require confirm=True",
+                                      stage="authorization", code="confirmation_required", **meta)
+        stage = "preflight"
+        apply(current, plan, progress)
+        meta["restart_required"] = True
+        return _operation.outcome("applied", f"Network settings verified; {activation}", delta, **meta)
     except _network.Refusal as exc:
-        result["error"] = str(exc)
+        code, message = "configuration_refused", str(exc)
     except FileNotFoundError:
-        result["error"] = "Unsupported registry layout: missing required SQL network key or value"
+        code, message = "unsupported_layout", "Unsupported registry layout: missing required SQL network key or value"
     except PermissionError:
-        result["error"] = "Access denied to the local SQL Server registry configuration"
+        code, message = "access_denied", "Access denied to the local SQL Server registry configuration"
     except Exception:
-        result["error"] = "Cannot reconcile local SQL Server protocol settings"
-    if result["applied"] is None:
-        result["error"] = "Unverified protocol write; inspect inventory and rollback before restart"
-    return result
+        code, message = "provider_error", "Cannot reconcile local SQL Server network settings"
+    if progress.get("attempted"):
+        meta.update(restart_required=None, planned_changes=delta)
+        return _operation.outcome("uncertain", "Unverified write; inspect inventory and rollback before restart",
+                                  _network.delta(progress.get("confirmed", {})),
+                                  code="unverified_write", stage="write_or_readback", **meta)
+    return _operation.outcome("failed", message, stage=stage, code=code, **meta)
 
 
 _LISTENER_COLUMNS = (

@@ -57,9 +57,9 @@ def scm(monkeypatch):
 )
 def test_preview_start_readback_and_repeat(scm, name, service):
     plan = api.service(name, "running", test=True)
-    assert plan["result"] is None and not scm.writes
-    assert plan["changes"] == {"status": {"old": "stopped", "new": "running"}}
-    assert api.service(name, "running")["changes"] == plan["changes"]
+    assert plan["result"] is True and plan["changes"] == {} and plan["status"] == "planned" and not scm.writes
+    assert plan["plan"] == {"status": {"old": "stopped", "new": "running"}}
+    assert api.service(name, "running")["changes"] == plan["plan"]
     repeat = api.service(name, "running")
     assert repeat["result"] is True and not repeat["changes"]
     assert scm.writes == [(service, 4)]
@@ -69,7 +69,7 @@ def test_preview_start_readback_and_repeat(scm, name, service):
 def test_guarded_stop_and_repeat(scm):
     scm.current = 4
     assert api.service("SSRS", "stopped")["result"] is False
-    assert api.service("SSRS", "stopped", confirm=True, test=True)["result"] is None
+    assert api.service("SSRS", "stopped", confirm=True, test=True)["status"] == "planned"
     assert not scm.writes
     assert api.service("SSRS", "stopped", confirm=True)["result"] is True
     assert not api.service("SSRS", "stopped", confirm=True)["changes"]
@@ -120,6 +120,7 @@ def test_sanitized_failure_after_write_attempt(scm):
     scm.StartService.side_effect = RuntimeError("secret")
     result = api.service("PBIRS", "running")
     assert result["result"] is False and "secret" not in str(result)
+    assert result["status"] == "uncertain" and result["error"]["retryable"] is False
     assert result["changes"] == {} and "inspect" in result["comment"].lower()
     scm.StartService.assert_called_once()
 
@@ -140,7 +141,7 @@ def test_restart_only_running_with_explicit_consent(scm):
     scm.current = 4
     assert api.restart("PBIRS")["result"] is False
     assert api.service("PBIRS", "restart", confirm=True)["result"] is False
-    assert api.restart("PBIRS", confirm=True, test=True)["result"] is None
+    assert api.restart("PBIRS", confirm=True, test=True)["status"] == "planned"
     assert not scm.writes
     result = api.restart("PBIRS", confirm=True)
     assert result["result"] is True and result["changes"] == {"restart": True}
@@ -167,7 +168,8 @@ def test_restart_rechecks_dependencies_before_start(scm):
     scm.current = 4
     scm.QueryServiceConfig.side_effect = [(16, 2, 0, "", "", 0, []), (16, 4, 0, "", "", 0, [])]
     result = api.restart("SSRS", confirm=True)
-    assert result["result"] is False and "stopped" in result["comment"]
+    assert result["status"] == "partial" and result["result"] is False and "stopped" in result["comment"]
+    assert result["changes"] == {"status": {"old": "running", "new": "stopped"}}
     assert scm.writes == [("SQLServerReportingServices", 1)]
 
 
@@ -188,9 +190,9 @@ def test_web_preserves_running_service_and_repeats(scm, monkeypatch, desired):
     monkeypatch.setattr(provider, "_web_status", read)
     monkeypatch.setattr(provider, "_set_web", change)
     preview = api.web_service("PBIRS", desired, confirm=True, test=True)
-    assert preview["result"] is None and not change.called
+    assert preview["status"] == "planned" and not change.called
     result = api.web_service("PBIRS", desired, confirm=True)
-    assert result["result"] is True and result["changes"] == preview["changes"]
+    assert result["result"] is True and result["changes"] == preview["plan"]
     assert result["changes"] == {"web_enabled": {"old": not desired, "new": desired}}
     assert not api.web_service("PBIRS", desired, confirm=True)["changes"]
     change.assert_called_once_with("PBIRS", desired)
@@ -240,7 +242,7 @@ def test_local_cim_contract_and_no_setter_in_preview(scm, monkeypatch):
         side_effect=[Mock(stdout=b"false"), Mock(stdout=b"false"), None, Mock(stdout=b"true")]
     )
     monkeypatch.setattr(provider.subprocess, "run", process)
-    assert api.web_service("ssrs", True, confirm=True, test=True)["result"] is None
+    assert api.web_service("ssrs", True, confirm=True, test=True)["status"] == "planned"
     assert process.call_count == 1
     assert api.web_service("ssrs", True, confirm=True)["result"] is True
     assert process.call_count == 4

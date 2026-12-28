@@ -50,7 +50,7 @@ def test_account_followup_requires_original_prerequisites(rpc, drift):
                        snapshot(dict(ACCOUNT, **drift))]
     result = service.managed("DatabaseEngine", TARGET)
     assert result["result"] is False
-    assert result["changes"] == {"write_completed": True}
+    assert result["changes"] == {} and "Verification failed" in result["comment"]
     assert rpc.call_count == 3
 
 
@@ -59,7 +59,7 @@ def test_tls_must_verify_for_same_account(rpc):
                        snapshot(dict(TLS, account="LocalSystem"))]
     result = host.manage_secure_connection(thumbprint=TLS["thumbprint"], confirm=True)
     assert result["result"] is False
-    assert result["changes"] == {"write_completed": True}
+    assert result["changes"] == {} and result["status"] == "uncertain" and result["acknowledged"] is True
     assert rpc.call_count == 3
 
 
@@ -216,7 +216,7 @@ def test_guard_mismatch_is_not_success(rpc):
     rpc.side_effect = [dict(snapshot(dict(TLS, thumbprint="")), guard="one"), {"written": True},
                        dict(snapshot(TLS), guard="two")]
     result = host.manage_secure_connection(thumbprint=TLS["thumbprint"], confirm=True)
-    assert result["result"] is False and result["changes"] == {"write_completed": True}
+    assert result["result"] is False and result["changes"] == {} and result["status"] == "uncertain" and result["acknowledged"] is True
     assert rpc.call_count == 3
 
 

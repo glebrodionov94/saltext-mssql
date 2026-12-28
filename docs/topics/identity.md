@@ -25,12 +25,19 @@ salt-call win_mssql_identity.impersonation_info name=reader database=Lab
 ```
 
 `principal_info` без `database` читает логин, с ней — пользователя БД.
-Возвращает `principal`: имя, БД (`null` для логина), тип (`sql`, `windows`,
+Возвращает `exists: true` и `item`: `id.name`, `scope.instance_name`, для БД
+также `scope.database`. В `state` находятся тип (`sql`, `windows`,
 `windows_group`, `certificate`, `asymmetric_key`), `sid` в виде `0x…`,
 `default_language` (может быть `null`) и `source` для подписи. Проверки
 `expected_type`, `expected_sid`, `expected_language`, `expected_source`
 необязательны. Регистр имён должен совпадать с каталогом. Несовпадение,
 неоднозначность или невидимость дают `result: false`.
+
+Для подходящего SQL-логина `item.settings` содержит `language` для
+`manage_language`; в остальных случаях `settings: null`. Единственный параметр
+языка передавайте без вложенности: `manage_language(**item["id"], **item["scope"],
+**item["settings"], expected_sid=trusted_sid, test=True)`. Не заменяйте доверенный
+SID текущим значением из каталога.
 
 Для типов C/K связь с `sys.certificates` или `sys.asymmetric_keys`
 проверяется по SID в `master` для логина и в указанной БД для пользователя.
@@ -72,7 +79,12 @@ app:
 Новый язык влияет на следующие сеансы, в том числе на формат дат.
 
 Вызов `win_mssql_identity.manage_language` по умолчанию только строит план;
-запись требует `test=False confirm=True`. При ошибке после отправки команды
+запись требует `test=False confirm=True`. Поле `status` отличает
+план (`planned`) от подтверждённого изменения (`applied`) и совпадения (`noop`).
+`plan` есть только при `planned` (`result=true`, `changes={}`). В `changes`
+попадают только сверенные изменения, в том числе при `partial` из-за ошибки
+закрытия соединения. Этап сбоя указан в `error.stage`. При `uncertain`
+после отправки команды
 проверьте каталог вручную: автоматического повтора или отката нет. Для
 проверки на стенде нужны отдельный SQL-логин с известным SID, две доступные
 локализации, видимые C/K-объекты и сеанс с ограниченными правами. Тесты

@@ -2,7 +2,7 @@
 
 Create, alter and drop return name, result, changes and comment. Result is
 True for success (including preview) or a no-op, and False on failure.
-Use test=True to preview without writes. Applying requires confirm=True.
+Inspect mode, phase and uncertain before retrying. Use test=True to preview without writes. Applying requires confirm=True.
 """
 
 from builtins import list as _list
@@ -25,8 +25,10 @@ def _lookup(provider, *args, **kwargs):
     except Exception:
         return {"result": False, "error": "Database lookup failed"}
     if isinstance(reply, dict):
-        if reply.get("result") is False:
-            return {"result": False, "error": reply.get("error") or "Database lookup failed"}
+        if reply.get("result") is False or "error" in reply:
+            return {"result": False, "error": "Database lookup failed"}
+        if not _database.same_scope(reply, kwargs["instance_name"], args[0] if args else None):
+            return {"result": False, "error": "Database lookup scope mismatch"}
         if reply.get("result") is True:
             if provider == "win_mssql.database_list":
                 if isinstance(reply.get("databases"), _list):
@@ -36,9 +38,19 @@ def _lookup(provider, *args, **kwargs):
     return {"result": False, "error": "Incomplete database inventory"}
 
 
+def _item(row, instance_name):
+    details = row.copy()
+    name = details.pop("name")
+    settings = details.pop("settings")
+    if not isinstance(name, str) or not name or not isinstance(settings, dict):
+        raise ValueError
+    return {"id": {"name": name}, "scope": {"instance_name": instance_name},
+            "settings": settings, "state": details}
+
+
 def list(instance_name="MSSQLSERVER", detailed=False, include_system=True, include_files=None,
         include_options=False, include_size=False, include_backup=False):
-    """Return result and visible databases, or result=False on lookup failure.
+    """Return result and visible database items, or result=False on lookup failure.
 
     Set include_system=False to omit system databases. include_files overrides
     detailed. Options, allocated size and backup history are opt-in.
@@ -49,17 +61,27 @@ def list(instance_name="MSSQLSERVER", detailed=False, include_system=True, inclu
 
         salt-call --local win_mssql_database.list instance_name=ERP detailed=True
     """
-    return _lookup("win_mssql.database_list", instance_name=instance_name, detailed=detailed,
+    reply = _lookup("win_mssql.database_list", instance_name=instance_name, detailed=detailed,
                    include_system=include_system, include_files=include_files,
                    include_options=include_options, include_size=include_size, include_backup=include_backup)
+    if not reply["result"]:
+        return reply
+    try:
+        items = [_item(row, instance_name) for row in reply["databases"]]
+        if len({item["id"]["name"] for item in items}) != len(items):
+            raise ValueError
+        return {"result": True, "items": items}
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return {"result": False, "error": "Incomplete database inventory"}
 
 
 def info(name, instance_name="MSSQLSERVER", include_files=True,
         include_options=False, include_size=False, include_backup=False):
-    """Return result, existence and available properties, or result=False on failure.
+    """Return result, exists and item (null when absent), or result=False on failure.
 
+    Reuse item.settings for present; collation is create-only.
     Set include_files=False to omit file details. Options, allocated size and
-    backup history are opt-in. Files are also exposed at the legacy top level.
+    backup history are opt-in.
 
     CLI Example:
 
@@ -71,9 +93,21 @@ def info(name, instance_name="MSSQLSERVER", include_files=True,
         "win_mssql.database_info", name, instance_name=instance_name, include_files=include_files,
         include_options=include_options, include_size=include_size, include_backup=include_backup,
     )
-    if "files" in reply and isinstance(reply.get("database"), dict):
-        return {**reply, "database": {**reply["database"], "files": reply["files"]}}
-    return reply
+    if not reply["result"]:
+        return reply
+    if not reply["exists"] and reply.get("database") is None and "files" not in reply:
+        return {"result": True, "exists": False, "item": None}
+    try:
+        item = _item(reply["database"], instance_name)
+        if not reply["exists"] or item["id"]["name"] != name:
+            raise ValueError
+        if include_files:
+            if not isinstance(reply["files"], _list):
+                raise ValueError
+            item["state"]["files"] = reply["files"]
+        return {"result": True, "exists": True, "item": item}
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return {"result": False, "error": "Incomplete database inventory"}
 
 
 def exists(name, instance_name="MSSQLSERVER"):
@@ -100,59 +134,51 @@ def _manage(mode, name, instance_name, confirm, test, **options):
     elif mode == "drop" and options.get("allow_drop") is not True:
         message = "Dropping a database requires allow_drop=True even in preview"
     else:
-        reply = _database.reconcile(
+        return _database.reconcile(
             __salt__, name, mode=mode, instance_name=instance_name, test=test, **options
         )
-        if test:
-            # salt-call treats a top-level null result as a failed execution.
-            return {**reply, "test": True, "result": reply["result"] is None or reply["result"] is True}
-        return reply
-    return {"name": name, "result": False, "changes": {}, "comment": message}
+    return _database.failure(dict(_database.progress(test), name=name), message)
 
 
 def create(
-    name, instance_name="MSSQLSERVER", recovery_model=None, compatibility_level=None,
-    collation=None, owner=None, confirm=False, test=False,
+    name, instance_name="MSSQLSERVER", settings={}, confirm=False, test=False,
 ):
     """Create a missing database. Refuse drift on an existing database rather
     than altering it. Omitted properties use server defaults.
 
-    Return name, result, changes and comment. A planned change has result=True
-    with test=True. Applying requires confirm=True. Check for partial changes
+    Return name, result, changes and comment. Preview returns result=True,
+    a plan for drift and empty changes. Applying requires confirm=True. Check for partial changes
     if result=False; a successful no-op returns True with empty changes.
 
     CLI Example:
 
     .. code-block:: bash
 
-        salt-call --local win_mssql_database.create name=Sales instance_name=ERP recovery_model=FULL test=True
+        salt-call --local win_mssql_database.create name=Sales instance_name=ERP settings='{"recovery_model":"FULL"}' test=True
     """
     return _manage(
-        "create", name, instance_name, confirm, test, recovery_model=recovery_model,
-        compatibility_level=compatibility_level, collation=collation, owner=owner,
+        "create", name, instance_name, confirm, test, settings=settings,
     )
 
 
 def alter(
-    name, instance_name="MSSQLSERVER", recovery_model=None, compatibility_level=None,
-    collation=None, owner=None, confirm=False, test=False,
+    name, instance_name="MSSQLSERVER", settings={}, confirm=False, test=False,
 ):
     """Change only requested properties on an existing database. Refuse a
     missing database or an in-place collation change.
 
-    Return name, result, changes and comment. A planned change has result=True
-    with test=True. Applying requires confirm=True. Check for partial changes
+    Return name, result, changes and comment. Preview returns result=True,
+    a plan for drift and empty changes. Applying requires confirm=True. Check for partial changes
     if result=False; a successful no-op returns True with empty changes.
 
     CLI Example:
 
     .. code-block:: bash
 
-        salt-call --local win_mssql_database.alter name=Sales instance_name=ERP compatibility_level=150 test=True
+        salt-call --local win_mssql_database.alter name=Sales instance_name=ERP settings='{"compatibility_level":150}' test=True
     """
     return _manage(
-        "alter", name, instance_name, confirm, test, recovery_model=recovery_model,
-        compatibility_level=compatibility_level, collation=collation, owner=owner,
+        "alter", name, instance_name, confirm, test, settings=settings,
     )
 
 

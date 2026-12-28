@@ -55,6 +55,12 @@ class ReplicationTests(unittest.TestCase):
             self.answers.append(("MSdistpublishers", pubs if pubs is not None else ([_PUB] if stage == 3 else [])))
 
     def query(self, conn, sql, params):
+        data = self.answer(conn, sql, params)
+        default = _PUB if "MSdistpublishers" in sql else _DB
+        data["columns"] = list(data["rows"][0] if data["rows"] else default)
+        return data
+
+    def answer(self, conn, sql, params):
         self.queries.append(sql)
         if "MSsubscriptions" in sql:
             return {"rows": [{"dependencies": self.dependencies}]}
@@ -75,9 +81,44 @@ class ReplicationTests(unittest.TestCase):
         for stage in stages:
             self.data(stage)
 
+    def test_missing_result_set(self):
+        with patch.object(rep, "execute_query", return_value={"rows": [], "columns": []}):
+            with self.assertRaises(rep.ReplicationError):
+                rep._rows(None, "SELECT name FROM sys.databases")
+
+    def test_progress(self):
+        self.stages(0, 0, 1, 1)
+        self.cursor.execute.side_effect = [None, RuntimeError(_SECRET)]
+        result = api.manage(working_directory=_PATH, confirm=True)
+        self.assertFalse(result["result"])
+        self.assertEqual(result["progress"]["verified"], ["sp_adddistributor"])
+        self.assertEqual(len(result["progress"]["attempted"]), 2)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["changes"], {"distributor": {"old": False, "new": True}})
+        self.assertNotIn(_SECRET, str(result))
+
+    def test_lost_publisher_description(self):
+        self.stages(2, 2, 1, 1, 0)
+
+        def query(conn, sql, params):
+            data = self.query(conn, sql, params)
+            if "MSdistpublishers" in sql:
+                data["columns"] = []
+            return data
+
+        with patch.object(rep, "execute_query", query):
+            self.assertFalse(state.absent("distribution", instance_name="ERP", allow_drop=True)["result"])
+        self.cursor.execute.assert_not_called()
+
+    def test_reuse_settings(self):
+        self.stages(3, 3)
+        fields = api.info()["item"]["settings"]
+        self.assertEqual(api.manage(**fields, test=True)["status"], "noop")
+        self.cursor.execute.assert_not_called()
+
     def test_external_failures_never_reach_returns(self):
         self.connect.side_effect = ValueError(_SECRET)
-        for response in (api.info(), state.present("ERP", _PATH)):
+        for response in (api.info(), state.present("distribution", _PATH, instance_name="ERP")):
             self.assertFalse(response["result"])
             self.assertNotIn(_SECRET, str(response))
         self.connect.side_effect = None
@@ -89,14 +130,14 @@ class ReplicationTests(unittest.TestCase):
 
     def test_mapped_snapshot_drive_never_reaches_filesystem(self):
         self.windows.kernel32.GetDriveTypeW.return_value = 4  # DRIVE_REMOTE
-        result = state.present("ERP", _PATH)
+        result = state.present("distribution", _PATH, instance_name="ERP")
         self.assertFalse(result["result"])
         self.inspect.assert_not_called()
         self.connect.assert_not_called()
 
     def test_junction_stops_before_descending(self):
         self.inspect.return_value = 0x410
-        result = state.present("ERP", _PATH + r"\child")
+        result = state.present("distribution", _PATH + r"\child", instance_name="ERP")
         self.assertFalse(result["result"])
         self.inspect.assert_called_once_with(_PATH)
         self.connect.assert_not_called()
@@ -114,7 +155,7 @@ class ReplicationTests(unittest.TestCase):
     def test_link_change_blocks_drop_before_rpc(self):
         self.unsafe_links = [0, 1]
         self.stages(1, 1, 0)
-        result = state.absent("ERP", allow_drop=True)
+        result = state.absent("distribution", instance_name="ERP", allow_drop=True)
         self.assertFalse(result["result"])
         self.cursor.execute.assert_not_called()
 
@@ -128,13 +169,13 @@ class ReplicationTests(unittest.TestCase):
 
     def test_non_sql_publisher_is_not_local(self):
         self.data(3, pubs=[dict(_PUB, publisher_type="ORACLE", third_party=1)])
-        self.assertFalse(state.present("ERP", _PATH)["result"])
+        self.assertFalse(state.present("distribution", _PATH, instance_name="ERP")["result"])
         self.cursor.execute.assert_not_called()
 
     def test_unknown_sharing_flag_cannot_authorize_drop(self):
         self.data(1, status={"has remote distribution publisher": None})
         self.stages(1, 0)
-        result = state.absent("ERP", allow_drop=True)
+        result = state.absent("distribution", instance_name="ERP", allow_drop=True)
         self.assertFalse(result["result"])
         self.cursor.execute.assert_not_called()
 
@@ -142,7 +183,7 @@ class ReplicationTests(unittest.TestCase):
         self.data(2)
         self.data(2, dbs=[dict(_DB, database_id=77)])
         self.stages(1, 1, 0)
-        result = state.absent("ERP", allow_drop=True)
+        result = state.absent("distribution", instance_name="ERP", allow_drop=True)
         self.assertFalse(result["result"])
         self.cursor.execute.assert_not_called()
 
@@ -152,9 +193,9 @@ class ReplicationTests(unittest.TestCase):
         self.data(2, dbs=[replaced])
         self.data(2, dbs=[replaced])
         self.stages(1, 1, 0)
-        result = state.absent("ERP", allow_drop=True)
+        result = state.absent("distribution", instance_name="ERP", allow_drop=True)
         self.assertFalse(result["result"])
-        self.assertEqual(result["changes"], {"completed": ["sp_dropdistpublisher"]})
+        self.assertEqual(result["progress"]["completed"], ["sp_dropdistpublisher"])
         self.cursor.execute.assert_called_once()
 
     def test_drop_readback_cannot_be_a_user_database(self):
@@ -162,14 +203,14 @@ class ReplicationTests(unittest.TestCase):
         for _ in range(2):
             self.data(1, dbs=[dict(_DB, is_distributor=0)])
         self.data(0, dbs=[dict(_DB, is_distributor=0)])
-        result = state.absent("ERP", allow_drop=True)
+        result = state.absent("distribution", instance_name="ERP", allow_drop=True)
         self.assertFalse(result["result"])
         self.cursor.execute.assert_called_once()
 
     def test_distribution_dependencies_block_removal_even_when_not_published(self):
         self.dependencies = 1
         self.stages(2, 2, 1, 1, 0)
-        result = state.absent("ERP", allow_drop=True)
+        result = state.absent("distribution", instance_name="ERP", allow_drop=True)
         self.assertFalse(result["result"])
         self.cursor.execute.assert_not_called()
         sql = " ".join(self.queries)
@@ -199,21 +240,21 @@ class ReplicationTests(unittest.TestCase):
         for _ in range(2):
             self.data(3, pubs=[dict(_PUB, working_directory=r"C:\Old")])
         self.data(3)
-        result = state.present("ERP", _PATH)
+        result = state.present("distribution", _PATH, instance_name="ERP")
         self.assertFalse(result["result"])
         self.cursor.execute.assert_not_called()
 
     def test_lost_link_visibility_stops_management(self):
         self.link_admin = 0
         self.stages(1, 1, 0)
-        result = state.absent("ERP", allow_drop=True)
+        result = state.absent("distribution", instance_name="ERP", allow_drop=True)
         self.assertFalse(result["result"])
         self.cursor.execute.assert_not_called()
         self.assertNotIn("sp_get_distributor", " ".join(self.queries))
 
     def test_action_rechecks_link_in_same_batch(self):
         self.stages(1, 1, 0)
-        result = state.absent("ERP", allow_drop=True)
+        result = state.absent("distribution", instance_name="ERP", allow_drop=True)
         self.assertTrue(result["result"], result)
         sql = self.cursor.execute.call_args.args[0]
         guard, _, _ = sql.partition("sys.sp_dropdistributor")
@@ -225,7 +266,7 @@ class ReplicationTests(unittest.TestCase):
     def test_deferred_provider_failure_is_not_replayed(self):
         self.stages(0, 0)
         self.cursor.nextset.side_effect = RuntimeError(_SECRET)
-        result = state.present("ERP", _PATH, admin_link_profile="erp")
+        result = state.present("distribution", _PATH, instance_name="ERP", admin_link_profile="erp")
         self.assertFalse(result["result"])
         self.assertEqual(result["changes"], {})
         self.assertNotIn(_SECRET, str(result))
@@ -234,9 +275,9 @@ class ReplicationTests(unittest.TestCase):
     def test_failed_readback_preserves_completed_call_only(self):
         self.stages(0, 0)
         self.answers.append(("sp_get_distributor", []))
-        result = state.present("ERP", _PATH)
+        result = state.present("distribution", _PATH, instance_name="ERP")
         self.assertFalse(result["result"])
-        self.assertEqual(result["changes"], {"completed": ["sp_adddistributor"]})
+        self.assertEqual(result["progress"]["completed"], ["sp_adddistributor"])
         self.cursor.execute.assert_called_once()
 
     def test_virtual(self):
@@ -246,17 +287,17 @@ class ReplicationTests(unittest.TestCase):
 
     def test_confirmation_and_drop_guard(self):
         for result in (api.manage(working_directory=_PATH), api.manage(confirm=1), api.manage(test="yes"),
-                       state.absent("ERP"), state.absent("ERP", allow_drop=1)):
+                       state.absent("ERP"), state.absent("distribution", instance_name="ERP", allow_drop=1)):
             self.assertFalse(result["result"])
         self.connect.assert_not_called()
 
     def test_directory_and_database_guards(self):
         for path in (None, r"\\other\share", r"C:\data\..\folder", "folder"):
-            self.assertFalse(state.present("ERP", path)["result"])
+            self.assertFalse(state.present("distribution", path, instance_name="ERP")["result"])
         for name in ("master", "db]no", "tempdb", "a" * 129):
-            self.assertFalse(state.present("ERP", _PATH, database=name)["result"])
+            self.assertFalse(state.present("distribution", _PATH, instance_name="ERP", database=name)["result"])
         self.inspect.side_effect = FileNotFoundError
-        self.assertFalse(state.present("ERP", _PATH)["result"])
+        self.assertFalse(state.present("distribution", _PATH, instance_name="ERP")["result"])
         self.connect.assert_not_called()
 
     def test_denied_metadata_reads_and_indeterminate_admin(self):
@@ -275,7 +316,7 @@ class ReplicationTests(unittest.TestCase):
             with patch.object(rep, "snapshot", side_effect=failure):
                 result = api.manage(working_directory=_PATH, confirm=True)
                 self.assertIs(result["result"], False)
-                self.assertEqual(result["status"], expected)
+                self.assertEqual(result["diagnostic_status"], expected)
                 self.assertNotIn(_SECRET, str(result))
         self.cursor.execute.assert_not_called()
 
@@ -287,7 +328,7 @@ class ReplicationTests(unittest.TestCase):
                                (RuntimeError("(21028) " + _SECRET), "unavailable")):
             with patch.object(rep, "_rows", side_effect=[[self.caps], rows]) as read:
                 self.opts["test"] = True
-                result = state.present("ERP", _PATH, admin_link_profile="erp")
+                result = state.present("distribution", _PATH, instance_name="ERP", admin_link_profile="erp")
                 self.assertIs(result["result"], False)
                 self.assertIn(expected, result["comment"])
                 self.assertNotIn(_SECRET, str(result))
@@ -299,10 +340,12 @@ class ReplicationTests(unittest.TestCase):
         failure = ODBCError(_SECRET)
         failure.classification = "permission_denied"
         self.cursor.nextset.side_effect = [False, failure]
-        result = state.present("ERP", _PATH, admin_link_profile="erp")
+        result = state.present("distribution", _PATH, instance_name="ERP", admin_link_profile="erp")
         self.assertIs(result["result"], False)
-        self.assertEqual(result["changes"], {"completed": ["sp_adddistributor"]})
+        self.assertEqual(result["progress"]["completed"], ["sp_adddistributor"])
         self.assertIn("permission_denied", result["comment"])
+        self.assertEqual(result["diagnostic_status"], "permission_denied")
+        self.assertEqual(result["progress"]["verified"], ["sp_adddistributor"])
         self.assertIn("sp_adddistributiondb", result["comment"])
         self.assertNotIn(_SECRET, str(result))
         self.assertEqual(self.cursor.execute.call_count, 2)
@@ -319,12 +362,12 @@ class ReplicationTests(unittest.TestCase):
     def test_preview_apply_and_repeat(self):
         self.opts["test"] = True
         self.data(0)
-        preview = state.present("ERP", _PATH, admin_link_profile="erp")
+        preview = state.present("distribution", _PATH, instance_name="ERP", admin_link_profile="erp")
         self.assertIsNone(preview["result"], preview)
         self.cursor.execute.assert_not_called()
         self.opts["test"] = False
         self.stages(0, 0, 1, 1, 2, 2, 3, 3)
-        result = state.present("ERP", _PATH, admin_link_profile="erp")
+        result = state.present("distribution", _PATH, instance_name="ERP", admin_link_profile="erp")
         self.assertTrue(result["result"], result)
         self.assertEqual(result["changes"], preview["changes"])
         self.assertNotIn(_SECRET, str(result))
@@ -336,19 +379,19 @@ class ReplicationTests(unittest.TestCase):
             self.assertIn("sys.sp_" + action, sql)
             self.assertEqual(sql.count("?"), len(params))
             self.assertNotIn(_SECRET, sql)
-        self.assertEqual(state.present("ERP", "d:/repldata/")["changes"], {})
+        self.assertEqual(state.present("distribution", "d:/repldata/", instance_name="ERP")["changes"], {})
         self.assertFalse(self.answers)
 
     def test_no_profile_uses_sql_generated_secret(self):
         self.stages(0, 0, 1, 1, 2, 2, 3)
-        result = state.present("ERP", _PATH)
+        result = state.present("distribution", _PATH, instance_name="ERP")
         self.assertTrue(result["result"], result)
         self.assertNotIn("@password", self.cursor.execute.call_args_list[0].args[0])
 
     def test_info_never_returns_credentials(self):
         self.data(3, pubs=[dict(_PUB, password=_SECRET, login="private")])
         result = api.info("ERP")
-        self.assertTrue(result["publisher"], result)
+        self.assertTrue(result["item"]["state"]["publisher"], result)
         self.assertNotIn("private", str(result))
         self.assertNotIn("password", str(result))
 
@@ -356,31 +399,31 @@ class ReplicationTests(unittest.TestCase):
         for _ in range(2):
             self.data(3, pubs=[dict(_PUB, working_directory=r"C:\Old")])
         self.data(3)
-        result = state.present("ERP", _PATH)
+        result = state.present("distribution", _PATH, instance_name="ERP")
         self.assertTrue(result["result"], result)
         self.cursor.execute.assert_called_once()
         self.assertIn("sp_changedistpublisher", self.cursor.execute.call_args.args[0])
 
     def test_ordered_removal_without_force(self):
         self.stages(3, 3, 2, 2, 1, 1, 0, 0)
-        result = state.absent("ERP", allow_drop=True)
+        result = state.absent("distribution", instance_name="ERP", allow_drop=True)
         self.assertTrue(result["result"], result)
-        self.assertEqual(result["changes"]["procedures"],
+        self.assertEqual(result["progress"]["planned"],
                          ["sp_dropdistpublisher", "sp_dropdistributiondb", "sp_dropdistributor"])
         self.assertEqual(self.cursor.execute.call_args.args[1], (0,))
-        self.assertEqual(state.absent("ERP", allow_drop=True)["changes"], {})
+        self.assertEqual(state.absent("distribution", instance_name="ERP", allow_drop=True)["changes"], {})
 
     def test_collisions_and_unknown_metadata(self):
         self.data(0, dbs=[dict(_DB, is_distributor=0)])
         self.data(3, dbs=[dict(_DB, state_desc="OFFLINE")])
         self.data(3, dbs=[_DB, dict(_DB, name="another")])
         self.data(3, pubs=[dict(_PUB, security_mode=0)])
-        self.assertIn("convert", state.present("ERP", _PATH)["comment"])
-        self.assertIn("offline", state.present("ERP", _PATH)["comment"])
+        self.assertIn("convert", state.present("distribution", _PATH, instance_name="ERP")["comment"])
+        self.assertIn("offline", state.present("distribution", _PATH, instance_name="ERP")["comment"])
         self.answers.pop(0)
-        self.assertIn("dedicated", state.present("ERP", _PATH)["comment"])
+        self.assertIn("dedicated", state.present("distribution", _PATH, instance_name="ERP")["comment"])
         self.answers.pop(0)
-        self.assertIn("Windows", state.present("ERP", _PATH)["comment"])
+        self.assertIn("Windows", state.present("distribution", _PATH, instance_name="ERP")["comment"])
         self.cursor.execute.assert_not_called()
 
     def test_protect_shared_in_use_and_wrong_database(self):
@@ -388,39 +431,39 @@ class ReplicationTests(unittest.TestCase):
         self.data(3, pubs=[_PUB, dict(_PUB, name="other")])
         self.data(3, dbs=[_DB, dict(_DB, is_published=1, is_distributor=0)])
         for _ in range(3):
-            self.assertFalse(state.absent("ERP", allow_drop=True)["result"])
+            self.assertFalse(state.absent("distribution", instance_name="ERP", allow_drop=True)["result"])
         self.data(3)
-        self.assertFalse(state.absent("ERP", database="other", allow_drop=True)["result"])
+        self.assertFalse(state.absent("distribution", instance_name="ERP", database="other", allow_drop=True)["result"])
         self.cursor.execute.assert_not_called()
 
     def test_remote_distributor_blocked(self):
         self.data(1, status={"distribution server": "SQL02"})
-        self.assertIn("remote", state.present("ERP", _PATH)["comment"])
+        self.assertIn("remote", state.present("distribution", _PATH, instance_name="ERP")["comment"])
         self.cursor.execute.assert_not_called()
 
     def test_guard_concurrent_change(self):
         self.stages(0, 1)
-        self.assertIn("changed", state.present("ERP", _PATH)["comment"])
+        self.assertIn("changed", state.present("distribution", _PATH, instance_name="ERP")["comment"])
         self.cursor.execute.assert_not_called()
 
     def test_partial_error_and_resume(self):
         self.stages(0, 0, 1, 1)
         self.cursor.execute.side_effect = [None, RuntimeError(_SECRET)]
-        result = state.present("ERP", _PATH, admin_link_profile="erp")
+        result = state.present("distribution", _PATH, instance_name="ERP", admin_link_profile="erp")
         self.assertFalse(result["result"])
         self.assertNotIn(_SECRET, str(result))
-        self.assertEqual(result["changes"], {"completed": ["sp_adddistributor"]})
+        self.assertEqual(result["progress"]["completed"], ["sp_adddistributor"])
         self.cursor.execute.side_effect = None
         self.stages(1, 1, 2, 2, 3)
         self.entry.clear()
-        retry = state.present("ERP", _PATH, admin_link_profile="erp")
+        retry = state.present("distribution", _PATH, instance_name="ERP", admin_link_profile="erp")
         self.assertTrue(retry["result"], retry)
-        self.assertNotIn("sp_adddistributor", retry["changes"]["procedures"])
+        self.assertNotIn("sp_adddistributor", retry["progress"]["planned"])
 
     def test_reject_unresolved_secret(self):
         self.data(0)
         self.entry["password"] = "sdb://missing"
-        self.assertIn("protected", state.present("ERP", _PATH, admin_link_profile="erp")["comment"])
+        self.assertIn("protected", state.present("distribution", _PATH, instance_name="ERP", admin_link_profile="erp")["comment"])
         self.cursor.execute.assert_not_called()
 
 
@@ -468,10 +511,10 @@ class ReportTests(unittest.TestCase):
             [{"installed": 1, "distribution server": _SERVER}], [{"installed": 1}],
             [{"name": "a]b", "is_distributor": 1}], [{"name": "peer"}],
             [{"publication": "orders"}], [{"subscriber_db": "copy"}],
-            [{"runstatus": 2, "age_seconds": 10, "lag_ms": 43},
-             {"runstatus": 3, "age_seconds": 901, "lag_ms": None},
-             {"runstatus": 6, "age_seconds": 20, "lag_ms": None},
-             {"runstatus": None, "age_seconds": None, "lag_ms": None}], [], [], [],
+            [dict(runstatus=status, sampled_at="2026-01-01T10:00:00", lag_ms=lag,
+                  event_time="2026-01-01T" + stamp if stamp else None)
+             for status, stamp, lag in [(2, "09:59:50", 43), (3, "09:44:59", None),
+                                        (6, "09:59:40", None), (None, None, None)]], [], [], [],
         ]
         data = api.report()
         self.assertEqual(data["status"], "configured")
@@ -487,6 +530,20 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn("peer", sql)
         self.assertNotIn("password", sql.lower())
         self.connect.assert_called_once()
+
+    def test_bad_history(self):
+        for bad in (dict(runstatus=2, event_time="bad", sampled_at="bad"), {},
+                    dict(runstatus=2, event_time="2026-01-01", sampled_at="2026-01-01T10:00:00"),
+                    dict(runstatus=2, event_time="2026-01-01T09:30:00", sampled_at="2026-01-01")):
+            self.rows.side_effect = [
+                [{"observed_at_utc": "now", "is_admin": 1, "unsafe_link": 0}], self.status,
+                [{"installed": 1}], [_DB], [], [{"publication": "orders"}], [], [bad], [], [], [],
+            ]
+            data = api.report()
+            self.assertEqual(data["status"], "partial")
+            self.assertTrue(data["publications"])
+            self.assertEqual(data["issues"][0]["section"], "distribution")
+            self.assertFalse(data["agents"])
 
     def test_partial(self):
         self.rows.side_effect = [[{"observed_at_utc": "now", "is_admin": 0}],

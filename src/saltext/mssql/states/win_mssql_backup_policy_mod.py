@@ -12,15 +12,7 @@ def __virtual__():
     return __virtualname__
 
 
-def managed(
-    name,
-    database=None,
-    destination=None,
-    backup_type="full",
-    copy_only=False,
-    enabled=False,
-    instance_name="MSSQLSERVER",
-):
+def managed(name, settings, instance_name="MSSQLSERVER"):
     """
     Preview drift in test mode; do nothing when the policy matches.
 
@@ -28,16 +20,13 @@ def managed(
 
         night:
           win_mssql_backup_policy.managed:
-            - database: App
-            - destination: 'D:\\backup\\App'
+            - settings:
+                database: App
+                destination: 'D:\\backup\\App'
     """
     return _apply(
         name, __salt__[_PROVIDER], __opts__, "present", name=name,
-        database=database,
-        destination=destination,
-        backup_type=backup_type,
-        copy_only=copy_only,
-        enabled=enabled,
+        settings=settings,
         instance_name=instance_name,
     )
 

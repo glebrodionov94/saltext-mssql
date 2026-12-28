@@ -12,19 +12,19 @@ It does not install SQL Server, trigger failovers, restart services or copy data
 
 ## 1. Configure each instance
 
-Use the instance name as the state name. The local SQL Server WMI provider
+Set `instance_name` separately from the Salt ID. The local SQL Server WMI provider
 and Windows PowerShell are required. Changes require local Administrator rights.
 Enabling Always On requires the local cluster service to be running.
 
 ```yaml
 enable_hadr:
   win_mssql_always_on.managed:
-    - name: MSSQLSERVER
+    - instance_name: MSSQLSERVER
     - enabled: true
 ```
 
 Check `salt-call --local win_mssql.always_on` on each host. When
-`restart_required` is true, schedule a controlled SQL Server restart and
+`item.state.restart_required` is true, schedule a controlled SQL Server restart and
 verify that both `configured` and `active` are true before creating the group.
 Disabling requires `allow_disable: true` and no local availability groups.
 
@@ -39,8 +39,9 @@ encryption settings separately.
 local_hadr_endpoint:
   win_mssql_endpoint.present:
     - name: HADR
-    - port: 5022
-    - endpoint_state: STARTED
+    - settings:
+        port: 5022
+        state: STARTED
 
 partner_access:
   win_mssql_endpoint_permission.present:
@@ -84,19 +85,21 @@ a running mirroring endpoint. Use DNS names resolvable by both partners.
 sales_group:
   win_mssql_ag.present:
     - name: SalesAG
-    - endpoint_url: TCP://sql01.example.org:5022
-    - availability_mode: SYNCHRONOUS_COMMIT
-    - failover_mode: MANUAL
-    - failure_condition_level: 3
-    - health_check_timeout: 30000
+    - settings:
+        endpoint_url: TCP://sql01.example.org:5022
+        availability_mode: SYNCHRONOUS_COMMIT
+        failover_mode: MANUAL
+        failure_condition_level: 3
+        health_check_timeout: 30000
 
 sales_partner:
   win_mssql_ag_replica.present:
     - name: SQL02
     - group: SalesAG
-    - endpoint_url: TCP://sql02.example.org:5022
-    - availability_mode: SYNCHRONOUS_COMMIT
-    - failover_mode: MANUAL
+    - settings:
+        endpoint_url: TCP://sql02.example.org:5022
+        availability_mode: SYNCHRONOUS_COMMIT
+        failover_mode: MANUAL
     - require:
       - win_mssql_ag: sales_group
 ```
@@ -170,13 +173,43 @@ sales_listener:
   win_mssql_ag_listener.present:
     - name: sales-sql
     - group: SalesAG
-    - port: 1433
-    - addresses:
-      - 192.0.2.10/24
-      - 198.51.100.10/255.255.255.0
+    - settings:
+        port: 1433
+        addresses:
+          - 192.0.2.10/24
+          - 198.51.100.10/255.255.255.0
 ```
 
 ## Inspection and safeguards
+
+Read `item.id` and `item.scope` for selectors and `item.state` for observations.
+An absent resource has `exists: false, item: null`. In execution a successful
+preview returns `result: true`, `status: planned`, `plan` with old/new pairs
+and `changes: {}`. A match returns `status: noop`; `applied` reports verified
+changes. `partial` reports only verified work; `uncertain` requires inspection.
+Salt maps a nonempty plan to `result: null` and shows it under `changes`.
+The wait-only `ready` state previews a wait, not a change of SQL role.
+
+`win_mssql_ha.info` reports **local** visibility. For a replica, database or
+listener check `parent_exists` as well as `exists`: a missing local parent is
+not evidence of cluster-wide absence. An incomplete result set fails the read.
+On supported objects pass `item.settings` as `settings` to `win_mssql_ha.manage`
+with the same selectors and `test=True`. Group settings include the local
+replica; pre-2016 settings omit seeding mode. DHCP settings omit addresses.
+Use `settings.state` for endpoint lifecycle in both interfaces. Membership has no
+settings. The role and all other prerequisites still apply.
+
+`win_mssql_ag.ready` validates both retry arguments as integers from 1 to 3600
+before limiting preview to one probe. `restart_required` reports the current
+configuration/runtime mismatch. `restart_required_after` predicts the mismatch
+if the requested Always On setting were applied without a restart.
+
+Use exclusive administration. Before each AG statement the provider checks
+identity, role and the remaining plan, then guards existing IDs in the SQL
+batch. These checks are not a lock. Readback must retain earlier static IPs,
+even on port-only changes. Execution `progress` lists `planned`, `attempted`,
+`completed` and `verified` statement numbers starting at one. Only the last
+list proves readback. `delta` is the plan, not proof of rollback on failure.
 
 ```powershell
 salt-call --local win_mssql_ha.info group SalesAG
@@ -194,7 +227,7 @@ salt-call --local win_mssql.ag_status
   removes membership only. Dropping the group affects all replicas.
 - DDL runs in autocommit. The module rechecks the primary role before each
   primary-only statement and polls metadata up to six times after a write.
-  A partial failure reports `completed_statements`. Inspect the current
+  On failure check `progress.verified` and `error.stage`. Inspect the current
   topology before retrying. Verification never repeats a write.
 - The module checks VIEW SERVER STATE and VIEW ANY DEFINITION. Additional
   DMV permissions may be required on newer SQL Server versions. For endpoint

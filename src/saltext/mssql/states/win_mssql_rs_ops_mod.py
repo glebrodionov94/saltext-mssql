@@ -1,5 +1,7 @@
 """Manage local report service status, never an implicit restart."""
 
+from saltext.mssql.utils._reporting import apply_state as _apply
+
 __virtualname__ = "win_mssql_rs_ops"
 
 
@@ -10,18 +12,7 @@ def __virtual__():
 
 
 def _manage(name, function, *args, **kwargs):
-    try:
-        result = __salt__[f"win_mssql_rs_ops.{function}"](
-            name, *args, test=__opts__.get("test", False), **kwargs
-        )
-        return {"name": name, **result}
-    except Exception:
-        return {
-            "name": name,
-            "result": False,
-            "changes": {},
-            "comment": "Inspect local report service status and Minion rights",
-        }
+    return _apply(name, __salt__.get(f"win_mssql_rs_ops.{function}"), __opts__, name, *args, **kwargs)
 
 
 def running(name, timeout=60):

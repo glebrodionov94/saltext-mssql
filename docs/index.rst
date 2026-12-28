@@ -16,6 +16,7 @@ is not proof that a particular deployment has passed a live test.
    topics/installation
    topics/architecture
    topics/migration
+   topics/api-010
    topics/feature-matrix
    topics/examples
 

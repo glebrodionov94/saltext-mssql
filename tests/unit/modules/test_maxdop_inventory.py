@@ -60,16 +60,12 @@ def test_one_read_only_snapshot(inventory, snapshot):
     assert all(call.args[1].strip().startswith("SELECT") for call in query.call_args_list)
     assert json.loads(json.dumps(result)) == {
         "result": True,
-        "instance_name": "REPORTS",
-        "configured_maxdop": 0,
-        "active_maxdop": 4,
-        "recommended_maxdop": 5,
-        "cpu_count": 12,
-        "scheduler_count": 12,
-        "online_schedulers": 10,
-        "online_node_count": 2,
-        "affinity_type_desc": "MANUAL",
-        "nodes": nodes,
+        "exists": True,
+        "item": {"id": {}, "scope": {"instance_name": "REPORTS"}, "settings": {},
+                 "state": {"configured_maxdop": 0, "active_maxdop": 4, "cpu_count": 12,
+                           "scheduler_count": 12, "online_schedulers": 10, "online_node_count": 2,
+                           "affinity_type_desc": "MANUAL", "nodes": nodes},
+                 "computed": {"recommended_maxdop": 5}},
     }
 
 

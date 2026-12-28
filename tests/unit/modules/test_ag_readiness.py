@@ -32,7 +32,7 @@ def lab(monkeypatch):
 
     conn = Mock()
     connect = Mock(return_value=conn)
-    read = Mock(side_effect=[{"rows": [CAPS]}, {"rows": [READY]}])
+    read = Mock(side_effect=[{"columns": list(CAPS), "rows": [CAPS]}, {"columns": list(READY), "rows": [READY]}])
     monkeypatch.setattr(api, "__pillar__", {}, raising=False)
     monkeypatch.setattr(api, "connect", connect)
     monkeypatch.setattr(_ha, "execute_query", read)
@@ -84,16 +84,16 @@ def test_invalid_before_connect(lab, options):
     ({"cluster_type": 1}, "unsupported"), ({"is_distributed": None}, "unsupported"),
 ])
 def test_unready_local(lab, override, status):
-    lab.read.side_effect = [{"rows": [CAPS]}, {"rows": [{**READY, **override}]}]
+    lab.read.side_effect = [{"columns": list(CAPS), "rows": [CAPS]}, {"columns": list(READY), "rows": [{**READY, **override}]}]
     ret = lab.check("SalesAG", "Sales", "SECONDARY")
     assert ret == {"result": False, "ready": False, "status": status, "attempts": 1}
 
 
 @pytest.mark.parametrize("response", [
-    {"rows": []}, {"rows": [READY, READY]}, RuntimeError("SECRET: provider"),
+    {"rows": []}, {"columns": list(READY), "rows": [READY, READY]}, RuntimeError("SECRET: provider"),
 ])
 def test_no_visibility(lab, response, caplog):
-    lab.read.side_effect = [{"rows": [CAPS]}, response]
+    lab.read.side_effect = [{"columns": list(CAPS), "rows": [CAPS]}, response]
     ret = lab.check("SalesAG", "Sales", "SECONDARY")
     assert ret["status"] in ("not_visible", "read_failed") and ret["result"] is False
     assert "SECRET" not in str(ret) + caplog.text
@@ -117,7 +117,7 @@ PENDING = dict(READY, synchronization_state_desc="SYNCHRONIZING",
 
 
 def _sequence(lab, *rows):
-    lab.read.side_effect = [{"rows": [CAPS]}] + [{"rows": [r] if r else []} for r in rows]
+    lab.read.side_effect = [{"columns": list(CAPS), "rows": [CAPS]}] + [{"columns": list(READY), "rows": [r] if r else []} for r in rows]
 
 
 def test_converges(lab, clock):
@@ -153,8 +153,8 @@ def test_discard_late_success(lab, clock):
     def slow(conn, sql, params):
         if params:
             clock.now = 4
-            return {"rows": [READY]}
-        return {"rows": [CAPS]}
+            return {"columns": list(READY), "rows": [READY]}
+        return {"columns": list(CAPS), "rows": [CAPS]}
 
     lab.read.side_effect = slow
     ret = lab.check("SalesAG", "Sales", "SECONDARY", timeout=3)
@@ -164,8 +164,8 @@ def test_discard_late_success(lab, clock):
 
 def test_primary_older_version(lab):
     lab.read.side_effect = [
-        {"rows": [dict(CAPS, major=12, instance_name="DEV", server_name=r"SQL01\DEV")]},
-        {"rows": [dict(READY, local_role="PRIMARY", replica_server_name=r"SQL01\DEV")]},
+        {"columns": list(CAPS), "rows": [dict(CAPS, major=12, instance_name="DEV", server_name=r"SQL01\DEV")]},
+        {"columns": list(READY), "rows": [dict(READY, local_role="PRIMARY", replica_server_name=r"SQL01\DEV")]},
     ]
     assert lab.check("SalesAG", "Sales", "PRIMARY", instance_name="DEV")["ready"] is True
     sql = lab.read.call_args.args[1]
@@ -177,7 +177,7 @@ def test_primary_older_version(lab):
     {"instance_name": "OTHER"}, {"metadata": None}, {"server_state": 0}, {"hadr": 0},
 ])
 def test_preflight_stops_before_snapshot(lab, override):
-    lab.read.side_effect = [{"rows": [dict(CAPS, **override)]}, {"rows": [READY]}]
+    lab.read.side_effect = [{"columns": list(CAPS), "rows": [dict(CAPS, **override)]}, {"columns": list(READY), "rows": [READY]}]
     ret = lab.check("SalesAG", "Sales", "SECONDARY")
     assert ret["result"] is False and ret["attempts"] == 0
     assert lab.read.call_count == 1
@@ -198,7 +198,7 @@ def test_preflight_stops_before_snapshot(lab, override):
     ({"major": 10}, "unsupported"),
 ])
 def test_preflight_diagnostics(lab, clock, override, status):
-    lab.read.side_effect = [{"rows": [dict(CAPS, **override)]}]
+    lab.read.side_effect = [{"columns": list(CAPS), "rows": [dict(CAPS, **override)]}]
     ret = lab.check("SalesAG", "Sales", "SECONDARY", timeout=30, include_evidence=True)
     assert ret == {"result": False, "ready": False, "status": status, "attempts": 0}
     assert lab.read.call_count == 1
@@ -209,7 +209,7 @@ def test_preflight_diagnostics(lab, clock, override, status):
 
 def test_management_disabled_hadr_contract(lab):
     disabled = dict(CAPS, hadr=0)
-    lab.read.side_effect = [{"rows": [disabled]}] * 2
+    lab.read.side_effect = [{"columns": list(CAPS), "rows": [disabled]}] * 2
     assert _ha.capabilities(lab.conn, "always_on") == disabled
     with pytest.raises(RuntimeError, match="Always On is not active"):
         _ha.capabilities(lab.conn, "database")
@@ -226,7 +226,7 @@ def test_read_errors_are_allowlisted(lab, clock, caplog, snapshot, category, sta
 
     error = ODBCError("SECRET Always On is not active. permission_denied")
     error.classification = category
-    lab.read.side_effect = ([{"rows": [CAPS]}] if snapshot else []) + [error]
+    lab.read.side_effect = ([{"columns": list(CAPS), "rows": [CAPS]}] if snapshot else []) + [error]
     ret = lab.check("SalesAG", "Sales", "SECONDARY", timeout=60, include_evidence=True)
     assert ret == {"result": False, "ready": False, "status": status, "attempts": int(snapshot)}
     assert lab.read.call_count == 1 + int(snapshot)
@@ -237,9 +237,9 @@ def test_read_errors_are_allowlisted(lab, clock, caplog, snapshot, category, sta
 
 def test_performance_permission_is_only_needed_for_active_2022_dmv_reads(lab):
     lab.read.side_effect = [
-        {"rows": [dict(CAPS, hadr=0, performance_state=0)]},
-        {"rows": [dict(CAPS, major=15, performance_state=None)]},
-        {"rows": [READY]},
+        {"columns": list(CAPS), "rows": [dict(CAPS, hadr=0, performance_state=0)]},
+        {"columns": list(CAPS), "rows": [dict(CAPS, major=15, performance_state=None)]},
+        {"columns": list(READY), "rows": [READY]},
     ]
     assert lab.check("SalesAG", "Sales", "SECONDARY")["status"] == "hadr_disabled"
     assert lab.check("SalesAG", "Sales", "SECONDARY")["ready"] is True
@@ -247,7 +247,7 @@ def test_performance_permission_is_only_needed_for_active_2022_dmv_reads(lab):
 
 
 @pytest.mark.parametrize("response", [
-    {"rows": []}, {"rows": [CAPS, CAPS]}, ValueError("SECRET: unsupported"),
+    {"rows": []}, {"columns": list(CAPS), "rows": [CAPS, CAPS]}, ValueError("SECRET: unsupported"),
     RuntimeError("Always On is not active"),
 ])
 def test_unexpected_preflight_failure_does_not_infer_disabled(lab, response, caplog):

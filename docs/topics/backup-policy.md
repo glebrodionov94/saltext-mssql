@@ -10,16 +10,19 @@ account write access. Save as `backup.sls` (replace App and paths):
 ```yaml
 app-full:
   win_mssql_backup_policy.managed:
-    - database: App
-    - destination: 'D:\Backup\App-full'
-    - backup_type: full
-    - enabled: false
+    - settings:
+        database: App
+        destination: 'D:\Backup\App-full'
+        backup_type: full
+        copy_only: false
+        enabled: false
 
 app-full-calendar:
   win_mssql_backup_schedule.managed:
     - name: app-full
-    - frequency: daily
-    - start_time: "02:00:00"
+    - settings:
+        frequency: daily
+        start_time: "02:00:00"
     - require:
       - win_mssql_backup_policy: app-full
 ```
@@ -104,3 +107,57 @@ run `win_mssql_backup.verify_backup` on the generated file and test restores.
 проверьте восстановление нужной цепочки, включая базовую полную копию и
 необходимые журналы. Успешный повтор состояния не подтверждает свежесть
 последней копии или возможность восстановления.
+
+## Readback and failure handling
+
+`win_mssql_backup_policy.info name=app-full` returns `result`, `exists` and
+`item` (null for confirmed absence). On failure do not infer absence. Use
+`item.id.name` and `item.scope.instance_name` with `item.settings` as the
+`settings` argument of `manage(test=True)`. For a private attached calendar,
+use `item.relationships.schedule.settings` with `manage_schedule(test=True)`;
+otherwise the schedule relationship is null. `state` is read-only.
+Times and dates are SQL Agent local strings, weekdays are named, and the
+reported calendar includes reproducible catalog defaults, not the original
+omissions. No SQL text is exported. A modified step that cannot be reproduced
+exactly fails inspection; reconciliation can still repair an owned step.
+For recognizable commands, `changes.step` includes changed backup parameters
+alongside the `create_command` or `replace_command` action. `parent_missing: true` means create the
+policy before applying its calendar.
+
+Native S3 prefixes use the same endpoint, port and bucket rules as credential
+creation. The endpoint/bucket URI must fit 128 characters; the generated URL,
+including the GUID and extension, must fit 259. Copy-only logs are not valid
+inputs for `win_mssql_restore.restore_chain`.
+
+Execution reports `phase` and `outcome_unknown` on transaction errors. A failed
+commit or rollback is not evidence that the catalog was unchanged. Inspect the
+policy before retrying. `committed: true` with `phase: close` means the verified
+transaction committed but cleanup failed. Only confirmed changes are reported
+on failure. No transaction spans the separate policy and calendar operations.
+
+## Миграция параметров
+
+Вместо отдельных аргументов передавайте `settings` как в SLS выше. Имя
+политики задаёт `name`, а не метка состояния с расписанием. Неизвестные
+ключи и `null` запрещены. При `ensure=absent` не передавайте настройки.
+
+- Политика требует `database` и `destination`. При создании `backup_type`
+  равен `full`, `copy_only` и `enabled` выключены. При обновлении пропущенные
+  значения сохраняются. Для исправления нераспознаваемой команды явно задайте
+  тип и `copy_only`, иначе модуль откажется угадывать прежние параметры.
+- Календарь задаётся **целым правилом повторения**: `start_time` (`HH:MM:SS`)
+  и `frequency`: `once` с `start_date` (`YYYY-MM-DD`), `daily`, `weekly`
+  с непустым `weekdays` (`sun`…`sat`, без учёта регистра, порядка и повторов),
+  `monthly` с числом `day` (1–31) или `monthly_relative` с `day` (день недели,
+  `day`, `weekday`, `weekend`) и `occurrence` (`first`…`fourth`, `last`).
+  Для повторения `every` по умолчанию 1 (1–999). Отсутствие `subday` отключает
+  повторы внутри дня; иначе нужны `seconds`, `minutes` или `hours` и целый
+  `subday_interval` (10–86399, 1–1439 или 1–23 соответственно). Неуказанные
+  `start_date` и `end_time` для повторяющегося правила не меняются.
+  `enabled` по умолчанию включён при создании, сохраняется при обновлении.
+
+В execution `status=planned` означает `result=true`, непустой `plan` и
+`changes={}`. После подтверждения (`confirm=True` без `test=True`) ожидайте
+`applied` и проверенные `changes`, при повторе — `noop`. State переносит
+план в `changes` с `result: null`. Ошибки содержат `error.stage` и `error.code`;
+`partial` сохраняет подтверждённую запись, `uncertain` требует проверки каталога.

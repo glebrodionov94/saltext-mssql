@@ -12,9 +12,11 @@ salt-call --local win_mssql_rs_package.inventory name=PBIRS media_path='D:\Media
 локального `MSReportServer_Instance` в соответствующем пространстве WMI.
 Права SQL и DSC не нужны. Не передавайте ключ продукта или учётные данные.
 
-`installed: false` означает отсутствие обеих регистраций (SCM и HKLM).
+`inventory` возвращает `item.id.name` и сведения об установке в `item.state`.
+Параметров записи нет (`item.settings: {}`). Проверка носителя `media`
+не зависит от наличия установки. `exists: false`, `item: null` означает отсутствие обеих регистраций (SCM и HKLM).
 Частичная регистрация — ошибка. При ошибке чтения редакции сохраняются
-сведения об установке, но `result: false`. `version` — зарегистрированная
+сведения об установке в `metadata`, но `result: false`. `version` — зарегистрированная
 версия, `edition_id` — числовой код WMI без знака.
 
 ## Определение редакции по коду

@@ -59,7 +59,7 @@ def catalog(node, role, **changes):
 
 def collect(node, role, **changes):
     caps, row = catalog(node, role, **changes)
-    _ha.execute_query.side_effect = [{"rows": [caps]}, {"rows": [row]}]
+    _ha.execute_query.side_effect = [{"rows": [caps], "columns": list(caps)}, {"rows": [row], "columns": list(row)}]
     return api.ag_database("SalesAG", "Sales", role, include_evidence=True)
 
 
@@ -281,7 +281,8 @@ def test_timestamp_is_from_start_of_last_read(lab):
     def read(conn, sql, params):
         if params:
             api.time.time_ns.return_value += 1_000_000_000
-        return {"rows": [next(responses)]}
+        row = next(responses)
+        return {"rows": [row], "columns": list(row)}
 
     _ha.execute_query.side_effect = read
     report = api.ag_database("SalesAG", "Sales", "SECONDARY", timeout=30, include_evidence=True)

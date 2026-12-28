@@ -13,7 +13,7 @@ def row(**overrides):
     return {
         "name": "HADR", "endpoint_id": 65536, "endpoint_type": "DATABASE_MIRRORING",
         "state": "STOPPED", "port": 5022, "ip_address": None, "mirroring_role": "ALL",
-        "owner": "sa", "in_use": 0, **overrides,
+        "owner": "sa", "in_use": 0, "forwarding": None, "forwarding_size": None, **overrides,
     }
 
 
@@ -32,6 +32,11 @@ def catalog(monkeypatch):
     cursor.execute.reads = []
 
     def query(connection, sql, params):
+        result = answer_query(connection, sql, params)
+        result["columns"] = list(result["rows"][0] if result["rows"] else row())
+        return result
+
+    def answer_query(connection, sql, params):
         cursor.execute.reads.append(sql)
         assert connection is conn and sql.count("?") == len(params)
         if "SERVERPROPERTY" in sql:
@@ -71,9 +76,10 @@ def test_invalid_target_cannot_be_dropped(catalog, drift):
 def test_start_must_verify_the_original_endpoint(catalog, drift):
     answers, execute = catalog
     answers.extend([row(), row(state="STARTED", **drift)])
-    result = endpoint.present("HADR", endpoint_state="STARTED")
+    result = endpoint.present("HADR", settings=dict(state="STARTED"))
     execute.assert_called_once()
-    assert result["result"] is False and result["changes"] == {"completed_statements": 1}
+    assert result["result"] is False and result["changes"] == {}
+    assert result["progress"]["completed"] == [1]
 
 
 @pytest.mark.parametrize("action", ["stop", "disable", "rebind", "drop"])
@@ -84,9 +90,9 @@ def test_disruption_refused_with_dependencies_or_unknown_usage(catalog, action, 
     if action == "drop":
         result = endpoint.absent("HADR", allow_drop=True)
     else:
-        opts = {"stop": {"endpoint_state": "STOPPED"}, "disable": {"endpoint_state": "DISABLED"},
+        opts = {"stop": {"state": "STOPPED"}, "disable": {"state": "DISABLED"},
                 "rebind": {"port": 5100}}[action]
-        result = endpoint.present("HADR", allow_disruption=True, **opts)
+        result = endpoint.present("HADR", allow_disruption=True, settings=opts)
     execute.assert_not_called()
     assert result["result"] is False and "dependencies" in result["comment"]
 
@@ -104,7 +110,7 @@ def test_disruptive_batch_rechecks_dependency_and_identity(catalog, remove):
     answers, execute = catalog
     answers.extend([row(), None if remove else row(port=5100)])
     result = (endpoint.absent("HADR", allow_drop=True) if remove else
-              endpoint.present("HADR", port=5100, allow_disruption=True))
+              endpoint.present("HADR", settings=dict(port=5100), allow_disruption=True))
     assert result["result"] is True, result
     execute.assert_called_once()
     sql = execute.call_args.args[0]
@@ -134,13 +140,13 @@ def test_stopped_broker_forwarding_does_not_require_disruption(catalog):
     answers, execute = catalog
     broker = row(endpoint_type="SERVICE_BROKER", forwarding=False, forwarding_size=5)
     answers.extend([broker, broker, dict(broker, forwarding=True), dict(broker, forwarding=True)])
-    opts = dict(endpoint_type="ServiceBroker", endpoint_state="STOPPED", forwarding=True)
+    opts = dict(endpoint_type="ServiceBroker", state="STOPPED", forwarding=True)
     endpoint.__opts__["test"] = True
-    assert endpoint.present("HADR", **opts)["result"] is None
+    assert endpoint.present("HADR", settings=opts)["result"] is None
     execute.assert_not_called()
     endpoint.__opts__["test"] = False
-    assert endpoint.present("HADR", **opts)["result"] is True
-    repeat = endpoint.present("HADR", **opts)
+    assert endpoint.present("HADR", settings=opts)["result"] is True
+    repeat = endpoint.present("HADR", settings=opts)
     assert repeat["result"] is True and not repeat["changes"]
     execute.assert_called_once()
 
@@ -150,7 +156,8 @@ def test_null_endpoint_type_rejected_before_dispatch(monkeypatch, func):
     manage = MagicMock()
     monkeypatch.setattr(endpoint, "__salt__", {"win_mssql_ha.manage": manage}, raising=False)
     monkeypatch.setattr(endpoint, "__opts__", {}, raising=False)
-    result = func("HADR", endpoint_type=None)
+    result = (func("HADR", settings={"endpoint_type": None}) if func is endpoint.present
+              else func("HADR", endpoint_type=None))
     manage.assert_not_called()
     assert result["result"] is False and not result["changes"]
 
@@ -158,7 +165,7 @@ def test_null_endpoint_type_rejected_before_dispatch(monkeypatch, func):
 def test_guard_checks_owner_and_binding(catalog):
     answers, execute = catalog
     answers.extend([row(ip_address="::1"), row(ip_address="::1", state="STARTED")])
-    result = endpoint.present("HADR", endpoint_state="STARTED")
+    result = endpoint.present("HADR", settings=dict(state="STARTED"))
     assert result["result"] is True
     sql = execute.call_args.args[0]
     assert "SUSER_NAME(e.principal_id)" in sql and "t.ip_address" in sql

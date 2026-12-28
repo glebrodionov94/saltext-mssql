@@ -30,7 +30,7 @@ def test_replication_probe_classification(code, expected, monkeypatch, caplog):
     conn.cursor.return_value = _odbc._Cursor(cursor)
     original = _replication._rows
 
-    def read(connection, query):
+    def read(connection, query, **kwargs):
         if "SYSUTCDATETIME" in query:
             return [{"observed_at_utc": "now", "is_admin": 1, "unsafe_link": 0}]
         if "sp_get_distributor" in query:
@@ -102,7 +102,7 @@ def test_component_failure_stops_management(code, status, monkeypatch, caplog):
     monkeypatch.setattr(state, "__opts__", {"test": False}, raising=False)
     original = _replication._rows
 
-    def read(connection, query):
+    def read(connection, query, **kwargs):
         if "SERVERPROPERTY" in query:
             return [dict(major=16, engine=3, edition="Developer", is_admin=1,
                          server_name="SQL", registered="SQL")]
@@ -117,8 +117,8 @@ def test_component_failure_stops_management(code, status, monkeypatch, caplog):
     for result in results:
         assert result["result"] is False
         assert not result.get("changes")
-        assert status in (result.get("error") or result.get("comment"))
-    assert results[0]["status"] == results[1]["status"] == status
+        assert status in (result.get("comment") or result["error"])
+    assert results[0]["status"] == results[1]["diagnostic_status"] == status
     assert "private-marker" not in repr(results) + caplog.text
     assert cursor.execute.call_count == len(results)
     snapshot.assert_not_called()

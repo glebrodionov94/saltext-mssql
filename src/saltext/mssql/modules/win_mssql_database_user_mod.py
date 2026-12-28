@@ -14,10 +14,11 @@ def __virtual__():
     return __virtualname__
 
 
-def list(database, instance_name="MSSQLSERVER", include_roles=False):
-    """Return ``result`` and, on success, visible ``users``.
+def list(database, instance_name="MSSQLSERVER", include_roles=False, include_settings=False):
+    """Return ``result`` and, on success, visible ``items``.
 
     Set ``include_roles=True`` to include visible direct roles only.
+    ``include_settings=True`` adds present options or None for incomplete metadata.
     An empty list does not prove that no database users exist.
 
     CLI Example:
@@ -27,15 +28,17 @@ def list(database, instance_name="MSSQLSERVER", include_roles=False):
         salt-call --local win_mssql_database_user.list database=Sales instance_name=ERP include_roles=True
     """
     return __salt__["win_mssql_security.database_users"](
-        database=database, instance_name=instance_name, include_roles=include_roles
+        database=database, instance_name=instance_name, include_roles=include_roles,
+        include_settings=include_settings,
     )
 
 
-def info(name, database, instance_name="MSSQLSERVER", include_roles=False):
-    """Return ``result`` and, on success, ``exists`` and ``user``.
+def info(name, database, instance_name="MSSQLSERVER", include_roles=False, include_settings=False):
+    """Return ``result`` and, on success, ``exists`` and ``item``.
 
     Set ``include_roles=True`` to include visible direct roles only.
-    A hidden database user may appear absent.
+    ``include_settings=True`` adds present options or None for incomplete metadata.
+    Missing visibility and type conflicts return result=False.
 
     CLI Example:
 
@@ -44,16 +47,16 @@ def info(name, database, instance_name="MSSQLSERVER", include_roles=False):
         salt-call --local win_mssql_database_user.info name=AppUser database=Sales instance_name=ERP include_roles=True
     """
     reply = __salt__["win_mssql_security.database_user_info"](
-        name, database=database, instance_name=instance_name, include_roles=include_roles
+        name, database=database, instance_name=instance_name, include_roles=include_roles,
+        include_settings=include_settings,
     )
-    # The legacy provider looks up any principal, including a same-name role.
-    if reply.get("result") is True and (reply.get("user") or {}).get("user_type") == "DATABASE_ROLE":
-        return {"result": True, "exists": False, "user": None}
+    if reply.get("result") is True and (reply.get("item") or {}).get("state", {}).get("user_type") == "DATABASE_ROLE":
+        return {"result": False, "error": "Principal type mismatch"}
     return reply
 
 
 def orphaned(database, instance_name="MSSQLSERVER"):
-    """Return ``database`` and ``users`` (name only) for missing SQL login SIDs.
+    """Return ``database`` and ``items`` (name only) for missing SQL login SIDs.
 
     Requires VIEW ANY DEFINITION and database VIEW DEFINITION without
     individual metadata denials. Failure returns ``result=False`` and ``error``.
@@ -84,8 +87,10 @@ def orphaned(database, instance_name="MSSQLSERVER"):
             """, ())
             if result["columns"] != ["name"]:
                 raise _security.Refusal("Invalid principal catalog projection")
-            names = [{"name": row["name"]} for row in result["rows"]]
-            return {"result": True, "database": database, "users": names}
+            items = [{"id": {"name": row["name"]},
+                      "scope": {"instance_name": instance_name, "database": database},
+                      "settings": None, "state": {"orphaned": True}} for row in result["rows"]]
+            return {"result": True, "database": database, "items": items}
         finally:
             conn.close()
     except _security.Refusal:

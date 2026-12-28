@@ -25,6 +25,7 @@ def registry(monkeypatch):
         {"name": "OTHER", "instance_id": "MSSQL15.OTHER"},
     ])
     data = {
+        _discovery._REGISTRY_PATH: {"ERP": "MSSQL15.ERP"},
         BASE + r"\Setup": {"Edition": "Standard Edition", "PatchLevel": "15.0.2000.5"},
         NP: {"Enabled": 0, "PipeName": r"\\.\pipe\MSSQL$ERP\sql\query"},
         NET + r"\Sm": {"Enabled": 1},
@@ -62,9 +63,9 @@ def test_local_protocol_inventory(registry):
     assert module.__virtual__() == "win_mssql_network"
     info = module.info(instance_name="erp")
     assert info["result"] is True
-    assert info["instance_name"] == "ERP"
-    assert info["edition"] == "Standard Edition" and info["version"] == "15.0.2000.5"
-    protocols = info["protocols"]
+    assert info["item"]["scope"]["instance_name"] == "ERP"
+    assert info["item"]["metadata"]["edition"] == "Standard Edition" and info["item"]["metadata"]["version"] == "15.0.2000.5"
+    protocols = info["item"]["state"]["protocols"]
     assert protocols["named_pipes"]["enabled"] is False
     assert protocols["named_pipes"]["pipe_name"] == registry[NP]["PipeName"]
     assert protocols["shared_memory"]["enabled"] is True
@@ -81,7 +82,7 @@ def test_local_protocol_inventory(registry):
 
 
 def test_protocol_name_map(registry):
-    protocols = module.info("ERP")["protocols"]
+    protocols = module.info("ERP")["item"]["state"]["protocols"]
     for key, name, display, short in (("tcp", "TcpIp", "TCP/IP", "Tcp"),
                                       ("named_pipes", "NamedPipes", "Named Pipes", "Np"),
                                       ("shared_memory", "SharedMemory", "Shared Memory", "Sm")):
@@ -128,11 +129,15 @@ def test_read_only_plan_repeats_until_configuration_matches(registry):
     settings = {"keep_alive_ms": 45000, "pipe_name": r"\\.\pipe\ERP\query"}
     before = copy.deepcopy(registry)
     plan = module.plan(settings, instance_name="ERP")
-    assert plan["result"] is True and plan["applied"] is False
+    assert plan["result"] is True and plan["status"] == "planned" and plan["changes"] == {}
     assert plan["instance_name"] == "ERP" and plan["restart_required_if_applied"] is True
-    assert plan["changes"] == {
-        "tcp.keep_alive_ms": {"old": 30000, "new": 45000},
-        "named_pipes.pipe_name": {"old": before[NP]["PipeName"], "new": settings["pipe_name"]},
+    assert plan["plan"] == {
+        "tcp": {
+            "keep_alive_ms": {"old": 30000, "new": 45000},
+        },
+        "named_pipes": {
+            "pipe_name": {"old": before[NP]["PipeName"], "new": settings["pipe_name"]},
+        },
     }
     assert module.plan(settings, instance_name="ERP") == plan
     assert registry == before
@@ -154,13 +159,13 @@ def test_read_only_plan_repeats_until_configuration_matches(registry):
 def test_plan_rejects_unsupported_inputs(registry, settings):
     result = module.plan(settings, instance_name="ERP")
     assert result["result"] is False and result["changes"] == {}
-    assert result["applied"] is False and "secret" not in str(result)
+    assert result["status"] == "failed" and "secret" not in str(result)
 
 
 def test_plan_refuses_cluster_and_read_failure(registry):
     settings = {"keep_alive_ms": 60000}
     registry[BASE + r"\Cluster"] = {}
-    assert "cluster" in module.plan(settings, "ERP")["error"].lower()
+    assert "cluster" in module.plan(settings, "ERP")["error"]["message"].lower()
     del registry[BASE + r"\Cluster"], registry[TCP]
     result = module.plan(settings, "ERP")
     assert result["result"] is False and result["changes"] == {} and "secret" not in str(result)
@@ -174,16 +179,24 @@ def test_per_ip_plan_and_unchanged_dynamic_assignment(registry):
     saved = copy.deepcopy((registry, settings))
     result = module.plan(settings, "ERP")
     assert result["result"] is True
-    assert result["changes"] == {
-        "tcp.bindings.IP1.tcp_port": {"old": "1433,1500", "new": ""},
-        "tcp.bindings.IP1.dynamic_ports": {"old": "", "new": "0"},
-        "tcp.bindings.IP2.enabled": {"old": False, "new": True},
+    assert result["plan"] == {
+        "tcp": {
+            "bindings": {
+                "IP1": {
+                    "tcp_port": {"old": "1433,1500", "new": ""},
+                    "dynamic_ports": {"old": "", "new": "0"},
+                },
+                "IP2": {
+                    "enabled": {"old": False, "new": True},
+                },
+            },
+        },
     }
     assert saved == (registry, settings)
     registry[TCP + r"\IP1"].update(TcpPort="", TcpDynamicPorts="0")
     registry[TCP + r"\IP2"]["Enabled"] = 1
     repeat = module.plan(settings, "ERP")
-    assert repeat["result"] is True and not repeat["changes"]
+    assert repeat["result"] is True and repeat["status"] == "noop" and not repeat["changes"]
 
 
 def test_switch_to_per_ip_and_static_ports(registry):
@@ -192,20 +205,36 @@ def test_switch_to_per_ip_and_static_ports(registry):
         "IP1": {"ip_address": "192.0.2.1", "enabled": False},
         "IP2": {"ip_address": "::1", "enabled": True, "tcp_port": "1433,51433"},
     }}, "ERP")
-    assert result["changes"] == {
-        "tcp.listen_on_all_ips": {"old": True, "new": False},
-        "tcp.bindings.IP1.enabled": {"old": True, "new": False},
-        "tcp.bindings.IP2.enabled": {"old": False, "new": True},
-        "tcp.bindings.IP2.tcp_port": {"old": "", "new": "1433,51433"},
-        "tcp.bindings.IP2.dynamic_ports": {"old": "52001", "new": ""},
+    assert result["plan"] == {
+        "tcp": {
+            "listen_on_all_ips": {"old": True, "new": False},
+            "bindings": {
+                "IP1": {
+                    "enabled": {"old": True, "new": False},
+                },
+                "IP2": {
+                    "enabled": {"old": False, "new": True},
+                    "tcp_port": {"old": "", "new": "1433,51433"},
+                    "dynamic_ports": {"old": "52001", "new": ""},
+                },
+            },
+        },
     }
 
 
 def test_switch_to_ipall(registry):
     result = module.plan({"listen_on_all_ips": True, "bindings": {"IPAll": {"tcp_port": 65535}}},
                          "ERP")
-    assert result["changes"] == {"tcp.listen_on_all_ips": {"old": False, "new": True},
-                                 "tcp.bindings.IPAll.tcp_port": {"old": "1433", "new": "65535"}}
+    assert result["plan"] == {
+        "tcp": {
+            "listen_on_all_ips": {"old": False, "new": True},
+            "bindings": {
+                "IPAll": {
+                    "tcp_port": {"old": "1433", "new": "65535"},
+                },
+            },
+        },
+    }
 
 
 @pytest.mark.parametrize("settings", [
@@ -240,7 +269,7 @@ def test_invalid_port_or_read_only_properties(registry, options):
 def test_inactive_address_is_not_a_usable_target(registry):
     registry[TCP + r"\IP2"]["Active"] = 0
     result = module.plan({"bindings": {"IP2": {"ip_address": "::1", "enabled": True}}}, "ERP")
-    assert result["result"] is False and "inactive" in result["error"].lower()
+    assert result["result"] is False and "inactive" in result["error"]["message"].lower()
 
 
 def test_refuse_mismatched_setup_and_non_numeric_scope(registry):
@@ -270,3 +299,68 @@ def test_examples_use_the_public_names():
     for fn in (module.info, module.plan):
         assert "CLI Example:" in fn.__doc__ and ".. code-block:: bash" in fn.__doc__
         assert f"win_mssql_network.{fn.__name__} " in fn.__doc__
+
+
+def test_binding_projection(registry):
+    info = module.info("ERP", include_settings=True)
+    bindings = info["item"]["settings"]["bindings"]
+    assert bindings["IP2"] == {"ip_address": "::1", "enabled": False, "use_dynamic_port": True}
+    result = module.set_tcp_bindings(bindings, info["item"]["id"]["instance_id"], "ERP", test=True)
+    assert result["result"] and result["status"] == "noop" and not result["changes"]
+    assert module.plan({"bindings": bindings}, "ERP")["applicable"] is True
+    assert module.plan({"listen_on_all_ips": True}, "ERP")["applicable"] is False
+    registry[TCP]["ListenOnAllIPs"] = 1
+    assert module.info("ERP", include_settings=True)["item"]["metadata"]["omitted"]["bindings"]
+
+
+@pytest.mark.parametrize("ignored", [False, True])
+def test_ipall_registry_readback(registry, monkeypatch, ignored):
+    from saltext.mssql.modules import win_mssql_windows_mod as windows
+
+    registry[TCP]["ListenOnAllIPs"] = 1
+    writes = []
+    provider = sys.modules["winreg"]
+    provider.KEY_SET_VALUE = 2
+    read = provider.OpenKey
+
+    def open_key(hive, path, reserved, access):
+        if access == 259:
+            assert path == TCP + r"\IPAll"
+            return nullcontext(path)
+        return read(hive, path, reserved, access)
+
+    def set_value(path, key, reserved, kind, value):
+        assert kind == 1 and reserved == 0
+        writes.append((key, value))
+        if not ignored:
+            registry[path][key] = value
+
+    provider.OpenKey, provider.SetValueEx = open_key, set_value
+    kwargs = dict(instance_name="ERP", settings={"dynamic_ports": "0"})
+    plan = windows.set_tcp_port(test=True, **kwargs)
+    assert plan["result"] is True and not writes
+    result = windows.set_tcp_port(confirm=True, **kwargs)
+    if ignored:
+        assert result["result"] is False and result["status"] == "uncertain"
+        assert result["restart_required"] is None and not result["changes"]
+        assert writes == [("TcpDynamicPorts", "0")]
+    else:
+        assert result["result"] is True and result["changes"] == plan["plan"]
+        registry[TCP + r"\IPAll"]["TcpDynamicPorts"] = "51000"
+        repeat = windows.set_tcp_port(confirm=True, **kwargs)
+        assert repeat["result"] and repeat["status"] == "noop" and repeat["changes"] == {}
+        assert writes == [("TcpDynamicPorts", "0"), ("TcpPort", "")]
+
+
+def test_protocol_projection_roundtrip(registry):
+    from saltext.mssql.modules import win_mssql_windows_mod as windows
+
+    registry[TCP]["ListenOnAllIPs"] = 1
+    item = windows.protocol_info("ERP", include_settings=True)["item"]
+    assert item["settings"]["tcp"] == {"enabled": True, "tcp_port": 1433}
+    for protocol, settings in item["settings"].items():
+        if protocol == "tcp":
+            result = windows.set_tcp_port(settings, test=True, **item["scope"])
+        else:
+            result = windows.set_protocol(protocol, test=True, **settings, **item["scope"])
+        assert result["result"] and result["status"] == "noop" and not result["changes"]

@@ -72,8 +72,9 @@ function Get-ChildItem($LiteralPath) {
     monkeypatch.setattr(provider, "_HEADER", fixture + provider._HEADER)
     observed = api.certificates("pbirs")
     assert observed["result"] is True, observed
-    assert observed["name"] == "PBIRS" and observed["tls_verified"] is None
-    old, new, missing = observed["certificates"]
+    assert observed["scope"]["name"] == "PBIRS" and observed["tls_verified"] is None
+    assert all(row["scope"] == {"name": "PBIRS"} for row in observed["items"])
+    old, new, missing = ({**row["id"], **row["state"]} for row in observed["items"])
     assert old["certificate_hash"] == _OLD and old["time_valid"] is False
     assert not old["candidate"] and new["certificate_hash"] == _NEW
     assert new["candidate"] is (fault in ("", "leaf"))
@@ -81,7 +82,7 @@ function Get-ChildItem($LiteralPath) {
     assert "sentinel" not in str(observed) and "certificates" in api.__load__
     plan = api.plan_binding_replacement("PBIRS", *_ARGS[1:], allow_replace=True)
     if new["candidate"]:
-        assert plan["result"] is None and plan["changes"]["replace_binding"]["old"]["certificate_hash"] == _OLD
+        assert plan["status"] == "planned" and plan["plan"]["binding"]["old"]["certificate_hash"] == _OLD
     else:
         _refused(plan)
 
@@ -122,10 +123,10 @@ def test_exact_replacement_single_read_and_convergence(current):
     before = deepcopy(current.return_value)
     plan = _plan()
     endpoint = dict(application=_APP, ip_address=_IP, port=443)
-    assert plan["result"] is None and plan["tls_verified"] is None
+    assert plan["status"] == "planned" and plan["tls_verified"] is None
     assert plan["http_sys_ownership_verified"] is None
-    assert plan["changes"] == {
-        "replace_binding": {
+    assert plan["plan"] == {
+        "binding": {
             "old": dict(endpoint, certificate_hash=_OLD),
             "new": dict(endpoint, certificate_hash=_NEW),
         }
@@ -218,7 +219,7 @@ def test_new_must_pass_all_checks_even_on_repeat(current, key):
 def test_expired_old_key_allowed_but_missing_key_blocks_rollback(current):
     old = current.return_value["store"][0]
     old["time_valid"] = False
-    assert _plan()["result"] is None
+    assert _plan()["status"] == "planned"
     old["has_private_key"] = False
     _refused(_plan())
 

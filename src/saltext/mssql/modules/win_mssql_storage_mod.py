@@ -2,6 +2,8 @@
 
 from saltext.mssql.utils import _storage
 from saltext.mssql.utils._connection import connect
+from saltext.mssql.utils._database import failure as _failure, progress as _progress
+from saltext.mssql.utils._operation import outcome as _outcome
 from saltext.mssql.utils._platform import is_windows
 
 __virtualname__ = "win_mssql_storage"
@@ -15,6 +17,7 @@ def __virtual__():
 
 def info(name, instance_name="MSSQLSERVER"):
     """Return result, database, files (KB or %), filegroups and default_filegroup.
+    The settings patch uses min_size floors, not exact sizes or file paths.
 
     CLI Example:
 
@@ -26,7 +29,11 @@ def info(name, instance_name="MSSQLSERVER"):
         _storage.ident(name)
         conn = connect(instance_name, __pillar__, 15, name)
         try:
-            return {"result": True, **_storage.snapshot(conn, name)}
+            current = _storage.snapshot(conn, name)
+            return {"result": True, "exists": True, "item": {
+                "id": {"name": name}, "scope": {"instance_name": instance_name},
+                "state": current, "settings": _storage.settings(conn, current),
+            }}
         finally:
             conn.close()
     except _storage.Refusal as exc:
@@ -35,32 +42,41 @@ def info(name, instance_name="MSSQLSERVER"):
         return {"result": False, "error": "Cannot read storage; check database status and access"}
 
 
-def manage(name, files=None, filegroups=None, default_filegroup=None, allow_remove=False,
+def manage(name, settings, allow_remove=False,
            instance_name="MSSQLSERVER", test=True, confirm=False):
     """Return result and ordered changes (plan by default, verified progress on apply).
 
     Use test=False and confirm=True to write. Removals also require allow_remove=True.
-    No shrink, move, emptying or retry is performed.
+    Use min_size for a floor or size for an exact size, never both.
+    No shrink, move, emptying or retry is performed. Inspect phase and uncertain on failure.
 
     CLI Example:
 
     .. code-block:: bash
 
-        salt '*' win_mssql_storage.manage name=Lab files='{"data":{"growth":"64MB"}}' test=True
+        salt '*' win_mssql_storage.manage name=Lab settings='{"files":{"data":{"growth":"64MB"}}}' test=True
     """
+    status = _progress(test)
     changes = {}
     step = "read catalog"
     try:
         _storage.ident(name)
-        if type(test) is not bool or (not test and confirm is not True):
+        if type(test) is not bool or type(confirm) is not bool or (not test and not confirm):
             raise _storage.Refusal("Writes require test=False and confirm=True")
+        _storage.validate(settings, allow_remove)
+        default_filegroup = settings.get("default_filegroup")
+        args = (settings.get("files"), settings.get("filegroups"), default_filegroup, allow_remove)
         conn = connect(instance_name, __pillar__, 15, name)
         try:
-            args = (files, filegroups, default_filegroup, allow_remove)
             before = _storage.snapshot(conn, name)
             todo = _storage.plan(conn, before, *args)
             if test:
-                return {"result": True, "changes": {key: diff for key, diff, _ in todo}}
+                if not todo:
+                    return _outcome("noop", "Storage already matches", **_progress(test, "noop"))
+                plan = {}
+                for key, diff, _ in todo:
+                    _storage.record(plan, key, diff)
+                return _outcome("planned", "Storage would change", plan, **_progress(test, "preview"))
             for index, (step, diff, sql) in enumerate(todo):
                 if step == "default_filegroup":
                     fresh = _storage.snapshot(conn, name)
@@ -74,26 +90,30 @@ def manage(name, files=None, filegroups=None, default_filegroup=None, allow_remo
                         raise _storage.Refusal("Storage plan changed before default filegroup switch")
                 cursor = conn.cursor()
                 try:
-                    guard, params = _storage.write_guard(before, step)
+                    guard, params = _storage.write_guard(before, step, default_filegroup)
+                    status.update(phase="write", uncertain=True)
                     cursor.execute(guard + sql, params)
                     while cursor.nextset():
                         pass
                 finally:
                     cursor.close()
+                status["phase"] = "verify"
                 after = _storage.snapshot(conn, name)
                 _storage.check_step(before, after, step, diff)
-                changes[step] = diff
+                _storage.record(changes, step, diff)
+                status.update(phase="recheck", uncertain=False)
                 if _storage.plan(conn, after, *args) != todo[index + 1:]:
                     raise _storage.Refusal(f"Readback mismatch after {step}; inspect storage")
                 before = after
-            return {"result": True, "changes": changes}
+            if not changes:
+                return _outcome("noop", "Storage already matches", **_progress(test, "noop"))
+            return _outcome("applied", "Storage changes verified", changes, **_progress(test, "complete"))
         finally:
             conn.close()
     except _storage.Refusal as exc:
-        return {"result": False, "changes": changes, "error": str(exc)}
+        return _failure(status, str(exc), changes)
     except Exception:
-        return {"result": False, "changes": changes,
-                "error": f"Storage step {step} failed; check DB state, space, permissions and file use"}
+        return _failure(status, f"Storage step {step} failed; check DB state, space, permissions and file use", changes)
 
 
 _VOLUME_ACCESS = """

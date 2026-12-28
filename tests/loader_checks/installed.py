@@ -246,7 +246,7 @@ class OfflineODBC:
 
     def execute(self, statement, params=()):
         if "FROM sys.configurations" in statement:
-            assert params == ("fixture-option",)
+            assert not params and "FROM sys.configurations ORDER BY name" in statement
             if self.fail:
                 self.refused_reads += 1
                 raise RuntimeError("fixture refused read")
@@ -307,5 +307,5 @@ def test_configuration_lifecycle(loaders, monkeypatch):
     assert backend.value == 5
     apply(False, True, {}, [5])
     backend.fail = True
-    assert apply(False, False, {}, [5])["comment"] == "Cannot read SQL Server configuration"
+    assert apply(False, False, {}, [5])["comment"] == "Configuration failed: Cannot read SQL Server configuration"
     assert backend.refused_reads == 1

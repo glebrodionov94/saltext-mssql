@@ -54,23 +54,25 @@ class ReportAndDistributionTests(unittest.TestCase):
     def test_distribution_preview(self):
         before = replication.info(_ENGINE)
         self.assertTrue(before["result"], before)
-        result = dist.present(_ENGINE, _FOLDER, database=before["database"] or "distribution")
+        result = dist.present("distribution", _FOLDER, instance_name=_ENGINE,
+                              database=(before["item"]["state"]["database"] if before["exists"] else None)
+                              or "distribution")
         self.assertIsNot(result["result"], False, result)
         self.assertEqual(replication.info(_ENGINE), before)
 
     @unittest.skipUnless(_PRODUCT, "Requires a running native report server")
     def test_reporting_configuration(self):
         before = reporting.info(_PRODUCT, configuration=True)
-        self.assertTrue(before.get("installed"), before)
-        config = before["configuration"]
-        result = rs.managed(_PRODUCT, reports_directory=config["reports_directory"] or "Reports")
+        self.assertTrue(before.get("exists"), before)
+        config = before["item"]["state"]["configuration"]
+        result = rs.managed(_PRODUCT, settings={"reports_directory": config["reports_directory"] or "Reports"})
         self.assertIsNot(result["result"], False, result)
         self.assertEqual(reporting.info(_PRODUCT, configuration=True), before)
 
     @unittest.skipUnless(_MEDIA and _HASH, "Requires signed SSRS setup media on a clean Windows host")
     def test_setup_preview(self):
         before = reporting.info("SSRS")
-        self.assertFalse(before["installed"])
+        self.assertFalse(before["exists"])
         result = rs.installed("SSRS", _MEDIA, _HASH, "Developer", accept_license=True)
         self.assertIsNone(result["result"], result)
         self.assertEqual(reporting.info("SSRS"), before)

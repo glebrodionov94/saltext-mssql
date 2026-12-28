@@ -43,6 +43,13 @@ def test_invalid_target(api, target, kind, copy, model):
         api._command("db", target, kind, copy, model, "MSSQLSERVER")
 
 
+def test_s3_length_boundary(api):
+    prefix = "s3://host/bucket/folder/".ljust(218, "x")
+    assert prefix in api._command("db", prefix, "log", False, "FULL", "MSSQLSERVER")
+    with pytest.raises(ValueError):
+        api._command("db", prefix + "x", "log", False, "FULL", "MSSQLSERVER")
+
+
 def test_s3(api):
     target = "s3://host:9000/bucket/db"
     sql = api._command("db", target, "full", False, "FULL", "MSSQLSERVER")
@@ -125,8 +132,8 @@ def catalog(api, monkeypatch):
     return policy, schedule, data, opts
 
 
-POLICY = dict(name="night", database="db", destination=r"D:\backup\db")
-WHEN = dict(name="night", frequency="daily", start_time="02:00:00")
+POLICY = dict(name="night", settings=dict(database="db", destination=r"D:\backup\db", backup_type="full", copy_only=False))
+WHEN = dict(name="night", settings=dict(frequency="daily", start_time="02:00:00"))
 
 
 def test_lifecycle(catalog):
@@ -160,7 +167,7 @@ def test_ownership(catalog):
     assert schedule.managed(**WHEN)["result"]
     data["schedule"]["job_count"] = 2
     data["writes"].clear()
-    assert not schedule.managed(**dict(WHEN, start_time="03:00:00"))["result"]
+    assert not schedule.managed(**dict(WHEN, settings=dict(WHEN["settings"], start_time="03:00:00")))["result"]
     assert not data["writes"]
     assert schedule.absent("night", allow_drop=True)["result"]
     assert data["schedule"]["job_count"] == 1
@@ -183,7 +190,7 @@ def test_refuse_foreign_trigger(catalog):
     assert policy.managed(**POLICY)["result"]
     data["writes"].clear()
     data["link"] = {"schedule_id": 76}
-    assert not policy.managed(**POLICY, enabled=True)["result"]
+    assert not policy.managed("night", settings=dict(POLICY["settings"], enabled=True))["result"]
     assert not schedule.managed(**WHEN)["result"]
     assert not data["writes"]
 
@@ -191,7 +198,7 @@ def test_refuse_foreign_trigger(catalog):
 def test_disabled_agent_on_connect(api):
     api.connect.side_effect = RuntimeError("secret")
     result = api.manage(**POLICY, test=True)
-    assert "unsupported" in result["error"].lower()
+    assert "unsupported" in result["error"]["message"].lower()
     assert "secret" not in str(result)
 
 
@@ -199,5 +206,97 @@ def test_post_write_rollback(api, catalog, monkeypatch):
     policy, _, data, _ = catalog
     monkeypatch.setattr(api._agent, "_execute", Mock())
     assert not policy.managed(**POLICY)["result"]
+    api.connect.return_value.rollback.assert_called_once()
+    api.connect.return_value.commit.assert_not_called()
+
+@pytest.mark.parametrize("phase", ["commit", "rollback", "close"])
+def test_transaction_failure(api, catalog, monkeypatch, phase):
+    conn = api.connect.return_value
+    getattr(conn, phase).side_effect = RuntimeError("Sentinel")
+    if phase == "rollback":
+        monkeypatch.setattr(api._agent, "_execute", Mock(side_effect=RuntimeError("Sentinel")))
+    result = api.manage(**POLICY, confirm=True)
+    assert result["result"] is False and result["phase"] == phase
+    assert result["status"] == ("partial" if phase == "close" else "uncertain")
+    assert result["outcome_unknown"] is (phase != "close")
+    assert result["committed"] is (phase == "close")
+    assert bool(result["changes"]) is (phase == "close")
+    assert "Sentinel" not in str(result)
+
+
+@pytest.mark.parametrize("target", ["s3://host/a..b/file", "s3://host:99999/bucket/db",
+                                    "s3://bad-.host/bucket/file", "s3://host/bucket/".ljust(219, "x")])
+def test_invalid_s3_prefix(api, target):
+    with pytest.raises(ValueError):
+        api._command("db", target, "full", False, "FULL", "MSSQLSERVER")
+
+
+@pytest.mark.parametrize("options", [
+    {"frequency": "weekly", "weekdays": ["sun", "fri"], "every": 2},
+    {"frequency": "once", "start_date": "2031-12-01"},
+    {"frequency": "monthly", "day": 5},
+    {"frequency": "monthly_relative", "day": "weekday", "occurrence": "last"},
+    {"subday": "minutes", "subday_interval": 10, "end_time": "11:00:00"},
+])
+def test_owned_projection(api, catalog, options):
+    policy, schedule, data, _ = catalog
+    assert api.manage_schedule(**WHEN, test=True)["parent_missing"] is True
+    assert policy.managed(**POLICY)["result"]
+    assert schedule.managed(**dict(WHEN, settings=dict(WHEN["settings"], **options)))["result"]
+    data["writes"].clear()
+    observed = api.info("night")
+    assert observed["result"] and observed["exists"] and "BACKUP" not in repr(observed)
+    assert api.manage("night", settings=observed["item"]["settings"], test=True)["status"] == "noop"
+    assert api.manage_schedule("night", settings=observed["item"]["relationships"]["schedule"]["settings"], test=True)["status"] == "noop"
+    changed = api.manage("night", settings=dict(POLICY["settings"], destination=r"D:\other"), test=True)
+    assert changed["plan"]["step"]["destination"] == {"old": POLICY["settings"]["destination"], "new": r"D:\other"}
+    data["step"]["command"] += "Sentinel"
+    refused = api.info("night")
+    assert not refused["result"] and "Sentinel" not in repr(refused)
+    assert not data["writes"]
+
+@pytest.mark.parametrize("bad", [None, {}, {"unknown": True}, {"enabled": 1}, {"enabled": None}])
+def test_invalid_settings(api, bad):
+    for manage in (api.manage, api.manage_schedule):
+        reply = manage("night", settings=bad, confirm=True)
+        assert reply["status"] == "failed" and reply["error"]["stage"] == "input"
+    api.connect.assert_not_called()
+
+
+def test_plan_contract(api, catalog):
+    assert api.info("night") == dict(result=True, exists=False, item=None)
+    planned = api.manage(**POLICY, test=True)
+    assert planned["status"] == "planned" and planned["result"] is True and not planned["changes"]
+    applied = api.manage(**POLICY, confirm=True)
+    assert applied["status"] == "applied" and planned["plan"] == applied["changes"]
+    assert api.info("night")["item"]["id"] == {"name": "night"}
+    assert api.manage(**POLICY, confirm=True)["status"] == "noop"
+
+
+def test_calendar_public_delta_and_repeat(api, catalog):
+    _, _, data, _ = catalog
+    assert api.manage(**POLICY, confirm=True)["status"] == "applied"
+    planned = api.manage_schedule(**WHEN, test=True)
+    assert planned["plan"]["schedule"]["start_time"] == {"old": None, "new": "02:00:00"}
+    applied = api.manage_schedule(**WHEN, confirm=True)
+    assert applied["changes"] == planned["plan"]
+    data["writes"].clear()
+    revised = dict(WHEN["settings"], start_time="03:00:00")
+    change = api.manage_schedule("night", settings=revised, test=True)
+    assert change["plan"] == {"schedule": {"start_time": {"old": "02:00:00", "new": "03:00:00"}}}
+    assert not data["writes"]
+
+
+def test_omitted_enabled_is_pinned_through_readback(api, catalog, monkeypatch):
+    _, _, data, _ = catalog
+    write = api._agent._execute
+
+    def corrupt(conn, proc, args):
+        write(conn, proc, args)
+        data["job"]["enabled"] = True
+
+    monkeypatch.setattr(api._agent, "_execute", corrupt)
+    result = api.manage(**POLICY, confirm=True)
+    assert result["status"] == "failed" and result["phase"] == "verification"
     api.connect.return_value.rollback.assert_called_once()
     api.connect.return_value.commit.assert_not_called()

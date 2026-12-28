@@ -17,7 +17,7 @@ def row(value, active, dynamic):
 
 def test_unknown_active_value_is_not_restart_evidence(monkeypatch):
     writes = []
-    monkeypatch.setattr(cfg, "option_info", lambda *_: row(0, None, False))
+    monkeypatch.setattr(cfg, "_read_option", lambda *_: row(0, None, False))
     monkeypatch.setattr(cfg, "_write", lambda *args: writes.append(args))
     result = cfg.set_option(NAME, 0, confirm=True)
     assert result["result"] is False and result["changes"] == {}
@@ -28,7 +28,7 @@ def test_unknown_active_value_is_not_restart_evidence(monkeypatch):
     (True, 16, False), (False, 16, True), (False, 0, False), (True, 0, False),
 ])
 def test_effective_value(monkeypatch, dynamic, active, pending):
-    monkeypatch.setattr(cfg, "option_info", lambda *_: row(0, active, dynamic))
+    monkeypatch.setattr(cfg, "_read_option", lambda *_: row(0, active, dynamic))
     result = cfg.set_option(NAME, 0, confirm=True)
     assert result["result"] and result["pending_restart"] is pending
     assert (result["value"], result["value_in_use"]) == (0, active)
@@ -41,14 +41,16 @@ def test_managed_restart_comment(monkeypatch, dynamic):
 
     def info(name, instance):
         if name == "show advanced options":
-            return row(1, 1, True)
+            flag = row(1, 1, True)
+            flag["option"]["name"] = name
+            return flag
         return current
 
     def write(instance, option, value):
         writes.append((instance, value))
         current["option"].update(value=value, value_in_use=16)
 
-    monkeypatch.setattr(cfg, "option_info", info)
+    monkeypatch.setattr(cfg, "_read_option", info)
     monkeypatch.setattr(cfg, "_write", write)
     monkeypatch.setattr(state, "__opts__", {}, raising=False)
     monkeypatch.setattr(state, "__salt__", {
@@ -63,4 +65,3 @@ def test_managed_restart_comment(monkeypatch, dynamic):
         if not dynamic:
             assert "DIST" in result["comment"]
         assert writes == ([] if preview else [("DIST", 0)])
-

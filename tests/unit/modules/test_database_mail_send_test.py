@@ -25,7 +25,7 @@ def provider():
 def test_preview(provider):
     connect, _, cursor, _ = provider
     result = api.send_test(PROFILE, ADDRESS, instance_name="ERP", confirm=True, test=True)
-    assert result["result"] is None and ADDRESS not in repr(result)
+    assert result["result"] is True and result["status"] == "planned" and not result["changes"] and ADDRESS not in repr(result)
     connect.assert_called_once_with("ERP", {}, 15, "msdb")
     lookup, status = cursor.execute.call_args_list
     sql, params = lookup.args
@@ -75,6 +75,7 @@ def test_queues_once(provider):
     connect, _, cursor, _ = provider
     result = api.send_test(PROFILE, ADDRESS, confirm=True)
     assert result["result"] is True and result["mailitem_id"] == 42
+    assert result["status"] == "accepted" and not result["changes"]
     assert "queued" in result["comment"].lower() and ADDRESS not in repr(result)
     connect.assert_called_once_with("MSSQLSERVER", {}, 15, "msdb")
     assert cursor.execute.call_count == 3
@@ -93,7 +94,7 @@ def test_unknown_no_replay(provider, reply):
     else:
         answers[2] = reply
     result = api.send_test(PROFILE, ADDRESS, confirm=True)
-    assert result["result"] is False and "unknown" in result["error"]
+    assert result["result"] is False and result["status"] == "uncertain" and "unknown" in result["error"]["message"]
     assert ADDRESS not in repr(result) and "hidden" not in repr(result)
     assert cursor.execute.call_count == 3 and connect.call_count == 1
     connect.return_value.close.assert_called_once_with()

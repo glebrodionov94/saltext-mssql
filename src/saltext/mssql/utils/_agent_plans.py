@@ -4,7 +4,12 @@ from dataclasses import dataclass
 from dataclasses import field
 from datetime import datetime
 
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils._sql import execute_query
+
+
+class AgentError(ValueError):
+    """Controlled SQL Agent diagnostic."""
 
 
 @dataclass
@@ -30,9 +35,9 @@ def _one(conn, statement, *params):
 
 def _text(value, label, limit=128):
     if not isinstance(value, str) or not value.strip() or "\x00" in value:
-        raise ValueError(f"{label} must be a non-empty string without NUL characters")
+        raise AgentError(f"{label} must be a non-empty string without NUL characters")
     if limit is not None and len(value.encode("utf-16-le")) > limit * 2:
-        raise ValueError(f"{label} exceeds nvarchar({limit})")
+        raise AgentError(f"{label} exceeds nvarchar({limit})")
 
 
 def _number(value, label, lower=0, upper=2147483647):
@@ -385,7 +390,8 @@ def attachment(conn, ensure, name, job_name):
     return plan
 
 
-_METHODS = {"none": 0, "notifyemail": 1, "pager": 2, "netsend": 4, "notifyall": 7}
+_METHOD_NAMES = {0: "None", 1: "NotifyEmail", 2: "Pager", 4: "NetSend", 7: "NotifyAll"}
+_METHODS = {name.lower(): mask for mask, name in _METHOD_NAMES.items()}
 
 # Same instance-aware registry values used by Microsoft's SMO AlertSystem.
 _FAILSAFE_READ = r"""
@@ -403,32 +409,41 @@ _FAILSAFE_READ = r"""
 """
 
 
-def failsafe(conn, ensure, name=None, notification_method=None, allow_replace=False):
-    """Plan a change to the single fail-safe assignment, never to the operator itself."""
+def validate_failsafe(ensure, name=None, notification_method=None, allow_replace=False):
+    if type(allow_replace) is not bool:
+        raise AgentError("allow_replace must be a boolean")
     if ensure != "info":
         _text(name, "operator_name")
         if "%" in name:
-            raise ValueError("Operator names cannot contain %")
+            raise AgentError("Operator names cannot contain %")
     if notification_method is not None:
         if (
             ensure != "present"
             or not isinstance(notification_method, str)
             or notification_method.lower() not in _METHODS
         ):
-            raise ValueError("Use None, NotifyEmail, Pager, NetSend or NotifyAll with present")
+            raise AgentError("Use None, NotifyEmail, Pager, NetSend or NotifyAll with present")
+
+
+def failsafe(conn, ensure, name=None, notification_method=None, allow_replace=False):
+    """Plan a change to the single fail-safe assignment, never to the operator itself."""
     access = _one(
         conn,
         """SELECT IS_SRVROLEMEMBER('sysadmin') AS is_admin,
                   OBJECT_ID(N'master.dbo.sp_MSsetalertinfo') AS setter""",
     )
     if not access or access["is_admin"] != 1:
-        raise PermissionError("SQL Agent fail-safe configuration requires sysadmin")
+        raise AgentError("SQL Agent fail-safe configuration requires sysadmin")
     current = _one(conn, _FAILSAFE_READ)
     if current is None:
         raise RuntimeError("Cannot read the SQL Agent fail-safe configuration")
     if not current["name"]:
         current = None
     if ensure == "info":
+        if current:
+            mask = current["notification_method"]
+            method = _METHOD_NAMES.get(mask) if type(mask) is int else None
+            current = dict(current, settings={"notification_method": method} if method else None)
         return Plan(current)
     if ensure == "absent":
         if not current or current["name"] != name:
@@ -446,7 +461,7 @@ def failsafe(conn, ensure, name=None, notification_method=None, allow_replace=Fa
         if operator:
             name = operator["name"]
         if current and current["name"] != name and allow_replace is not True:
-            raise ValueError("Replacing the fail-safe operator requires allow_replace=True")
+            raise AgentError("Replacing the fail-safe operator requires allow_replace=True")
         mask = (current or {}).get("notification_method", 0)
         if notification_method is not None:
             mask = _METHODS[notification_method.lower()]
@@ -456,7 +471,7 @@ def failsafe(conn, ensure, name=None, notification_method=None, allow_replace=Fa
             operator = {}
     if plan.changes:
         if access["setter"] is None:
-            raise RuntimeError("This SQL Server build does not expose sp_MSsetalertinfo")
+            raise AgentError("This SQL Server build does not expose sp_MSsetalertinfo")
         plan.call(
             "master.dbo.sp_MSsetalertinfo",
             failsafeoperator=name,
@@ -466,3 +481,15 @@ def failsafe(conn, ensure, name=None, notification_method=None, allow_replace=Fa
             failsafenetsendaddress=operator.get("netsend_address") or "",
         )
     return plan
+
+def submit(function, test, ensure, allow_drop=False, **kwargs):
+    """Guard destructive intent before invoking a public Agent execution function."""
+    if type(test) is not bool or type(allow_drop) is not bool or ensure not in ("present", "absent"):
+        return _operation.outcome("failed", "Invalid ensure, test or allow_drop", stage="validate")
+    if ensure == "absent" and not allow_drop:
+        return _operation.outcome("failed", "Removing SQL Agent configuration requires allow_drop=True",
+                                  stage="validate")
+    try:
+        return function(ensure=ensure, confirm=not test, test=test, **kwargs)
+    except Exception:
+        return _operation.outcome("failed", "SQL Agent operation failed; inspect before retrying.")

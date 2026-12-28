@@ -66,7 +66,7 @@ def test_provider_failure_through_states(run, caplog, mode):
     else:
         run.return_value = _reply({"error": {"message": _DETAIL}}, int(mode == "nonzero"))
     for result in (host.secure_connection_info(), reporting.info(),
-                   tls.managed("MSSQLSERVER", "a" * 40), reports.managed("SSRS", reports_directory="Portal")):
+                   tls.managed("MSSQLSERVER", "a" * 40), reports.managed("SSRS", settings={"reports_directory": "Portal"})):
         assert result["result"] is False and result["changes"] == {}
         assert result.get("error") or result["comment"]
         _clean(caplog, result)
@@ -98,6 +98,7 @@ def test_reject_ambiguous_success(run, caplog, operation, payload):
 
 def test_installer_rejects_text_in_exit_code(run, caplog, monkeypatch):
     monkeypatch.setattr(reporting._rs.os.path, "isfile", lambda path: True)
+    monkeypatch.setattr(reporting._rs._rs_ops_provider, "fixed_path", lambda *args: None)
     run.side_effect = [_reply(dict(_INVENTORY, installed=False, version=None)), _reply({"exit_code": _DETAIL})]
     result = reports.installed("SSRS", r"D:\Setup\SQLServerReportingServices.exe", "a" * 64, "Developer", True)
     assert run.call_count == 2 and result["result"] is False
@@ -109,7 +110,7 @@ def test_unexpected_provider_exception(run, monkeypatch, caplog, error):
     monkeypatch.setattr(_windows_provider, "run", Mock(side_effect=error(_DETAIL)))
     monkeypatch.setattr(_reporting_provider, "run", Mock(side_effect=error(_DETAIL)))
     for result in (host.secure_connection_info(), reporting.info(),
-                   tls.managed("MSSQLSERVER", "a" * 40), reports.managed("SSRS", reports_directory="Portal")):
+                   tls.managed("MSSQLSERVER", "a" * 40), reports.managed("SSRS", settings={"reports_directory": "Portal"})):
         assert result["result"] is False and result["changes"] == {}
         _clean(caplog, result)
     run.assert_not_called()
@@ -120,7 +121,7 @@ def test_tls_failed_verification_preserves_write(run, monkeypatch, caplog):
     monkeypatch.setattr(_windows_provider, "run", provider)
     result = tls.managed("MSSQLSERVER", "a" * 40)
     assert provider.call_count == 3 and result["result"] is False
-    assert result["changes"] == {"write_completed": True}
+    assert result["changes"] == {} and "Verification failed" in result["comment"]
     _clean(caplog, result)
 
 
@@ -154,7 +155,7 @@ def test_configuration_schema(run, caplog, field):
         report_server_ports=[], reports_ports=[443], logon_type=2, installation_id="fixture",
         database="ReportServer", database_server="localhost", initialized=True, identity="LocalSystem",
         version="16.0.1", report_server_directory="ReportServer", reports_directory="Reports",
-        report_server_urls=[], reports_urls=["https://reports.example.org:443"], use_ssl=False,
+        report_server_urls=[], reports_urls=["https://reports.example.org:443"], use_ssl=False, secure_connection_level=0,
     )
     if field is not None:
         configuration[field] = [_DETAIL] if field.endswith("s") else _DETAIL
@@ -163,7 +164,7 @@ def test_configuration_schema(run, caplog, field):
     assert run.call_count == 2
     _clean(caplog, result)
     if field is None:
-        assert result["result"] is True and result["configuration"] == configuration
+        assert result["result"] is True and result["item"]["state"]["configuration"] == configuration
     else:
         assert result["result"] is False
 

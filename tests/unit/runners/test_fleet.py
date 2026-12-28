@@ -76,3 +76,27 @@ def test_loader(tmp_path):
         assert callable(runners["win_mssql." + name])
     returns = salt.loader.returners(opts, {}, whitelist=["win_mssql_mod", "win_mssql"])
     assert callable(returns["win_mssql.returner"])
+
+
+@pytest.mark.parametrize("version", [False, 16, "", "16", "16.x", "16.0 ", "16.0.0.0.0"])
+def test_invalid_version_before_publish(client, version):
+    with pytest.raises(salt.exceptions.SaltInvocationError):
+        fleet.compliance(required_version=version)
+    client.cmd_iter.assert_not_called()
+
+
+def test_compliance_unknown_and_mixed_versions(client):
+    def reply(*versions):
+        return {"ret": {"result": True, "instances": [
+            dict(name=str(i), probe_status="available", product_version=v)
+            for i, v in enumerate(versions)]}}
+
+    client.cmd_iter.return_value = iter([{"minions": ["a", "b", "c", "d"]}, {
+        "a": reply("16.0", "SECRET"), "b": reply(None, "15.0"), "c": reply("16.0")}])
+    report = fleet.compliance(required_version="16.0")
+    assert report["a"]["compliant"] is None
+    assert report["a"]["compliance_reason"] == "version_unknown"
+    assert report["b"]["compliant"] is False
+    assert report["b"]["compliance_reason"] == "version_mismatch"
+    assert report["c"]["compliant"] is True and report["c"]["compliance_reason"] is None
+    assert report["d"]["compliant"] is None and "SECRET" not in str(report)

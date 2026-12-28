@@ -1,5 +1,7 @@
 """Manage database availability without terminating sessions."""
 
+from saltext.mssql.utils import _operation
+
 __virtualname__ = "win_mssql_database_state"
 _FUNCTION = "win_mssql_database_state.manage"
 
@@ -23,21 +25,7 @@ def _apply(name, desired, instance_name, allow_offline):
                 name=name, desired=desired, instance_name=instance_name,
                 allow_offline=allow_offline, confirm=not test, test=test,
             )
-            status = response["result"]
-            changes = response["changes"]
-            if type(status) is not bool and not (test and status is None):
-                raise ValueError("Invalid database state result")
-            if not isinstance(changes, dict):
-                raise ValueError("Invalid database state changes")
-            if status is False:
-                ret["changes"] = {} if test else changes
-                ret["comment"] = response.get("error") or response["comment"]
-            else:
-                ret.update(
-                    result=None if test and changes else status,
-                    changes=changes,
-                    comment=response["comment"],
-                )
+            return _operation.state(name, response, test)
         except Exception:
             ret["comment"] = "Database state call failed; verify state before retrying"
     return ret

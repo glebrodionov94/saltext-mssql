@@ -3,6 +3,7 @@
 from contextlib import closing
 
 from saltext.mssql.utils import _agent_mail as _mail
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils._connection import connect
 from saltext.mssql.utils._platform import is_windows
 
@@ -24,6 +25,7 @@ def _error(exc):
 def info(instance_name="MSSQLSERVER"):
     """
     Return configured Agent mail settings and profile existence, not delivery status.
+    The settings mapping is null for incomplete or stale associations.
 
     CLI Example:
 
@@ -35,9 +37,17 @@ def info(instance_name="MSSQLSERVER"):
         with closing(connect(instance_name, __pillar__, 10, "msdb")) as conn:
             _mail.capabilities(conn)
             row = _mail.snapshot(conn)
-            return {"result": True, "enabled": row["enabled"], "profile_name": row["profile_name"],
-                    "profile_exists": row["active_id"] is not None,
-                    "save_in_sent_folder": row["save_in_sent_folder"]}
+            settings = None
+            if row["enabled"] and row["active_id"] is not None:
+                settings = dict(enabled=True, profile_name=row["profile_name"],
+                                save_in_sent_folder=row["save_in_sent_folder"])
+            elif not row["enabled"] and row["profile_name"] is None:
+                settings = dict(enabled=False, save_in_sent_folder=row["save_in_sent_folder"])
+            observed = dict(enabled=row["enabled"], profile_name=row["profile_name"],
+                            profile_exists=row["active_id"] is not None,
+                            save_in_sent_folder=row["save_in_sent_folder"])
+            return dict(result=True, exists=True, item=dict(id={}, scope=dict(instance_name=instance_name),
+                                                           settings=settings, state=observed))
     except Exception as exc:
         return {"result": False, "error": _error(exc)}
 
@@ -70,10 +80,11 @@ def manage(enabled, profile_name=None, instance_name="MSSQLSERVER", save_in_sent
     """
     Select an existing Database Mail profile or clear the Agent association.
 
-    Use test=True for a preview (result=None on drift) or confirm=True for a
+    Use test=True for a preview (status=planned on drift) or confirm=True for a
     verified update. A match returns True without writes. Omit profile_name
     when disabling. Omit save_in_sent_folder to preserve that Agent property.
-    Changes require a separately scheduled SQL Server Agent restart.
+    Changes require a separately scheduled SQL Server Agent restart. Check
+    phase, status and activation before acting: uncertain means inspect first.
 
     CLI Example:
 
@@ -81,9 +92,12 @@ def manage(enabled, profile_name=None, instance_name="MSSQLSERVER", save_in_sent
 
         salt-call --local win_mssql_agent_mail.manage enabled=True profile_name=Ops test=True
     """
+    phase = "validate"
     attempted = False
+    confirmed = {}
     try:
         _mail.validate(enabled, profile_name, save_in_sent_folder, confirm, test)
+        phase = "read"
         with closing(connect(instance_name, __pillar__, 10, "msdb")) as conn:
             status = _mail.capabilities(conn)
             if enabled and not (status["enabled"] and status["broker"]):
@@ -91,21 +105,31 @@ def manage(enabled, profile_name=None, instance_name="MSSQLSERVER", save_in_sent
             before = _mail.snapshot(conn, profile_name)
             target, changes = _mail.plan(before, enabled, save_in_sent_folder)
             if not changes:
-                return {"result": True, "changes": {}, "restart_required": False,
-                        "comment": "Configured Agent mail settings already match"}
+                return _operation.outcome("noop", "Configured Agent mail settings already match",
+                                          phase="read", restart_required=False, activation="unknown")
             if test:
-                return {"result": None, "changes": changes, "restart_required": True,
-                        "comment": "Would update mail settings; restart SQL Server Agent after apply"}
+                return _operation.outcome(
+                    "planned", "Would update mail settings; restart SQL Server Agent after apply",
+                    changes, phase="preview", restart_required=True, activation="restart_after_apply")
+            phase = "write"
             attempted = True
             _write(conn, changes, before)
-            _mail.verify(before, _mail.snapshot(conn, profile_name), target)
-            return {"result": True, "changes": changes, "restart_required": True,
-                    "comment": "Verified configured mail settings. Restart SQL Server Agent separately"}
+            phase = "verify"
+            after = _mail.snapshot(conn, profile_name)
+            if after["active_id"] == after["requested_id"] == before["requested_id"]:
+                confirmed = {key: delta for key, delta in changes.items() if after[key] == delta["new"]}
+            _mail.verify(before, after, target)
+            return _operation.outcome(
+                "applied", "Verified configured mail settings. Restart SQL Server Agent separately",
+                changes, phase="verify", restart_required=True, activation="restart_required")
     except Exception as exc:
         error = _error(exc)
         if attempted:
             error += " Changes may be partial; inspect settings before restarting SQL Server Agent."
-        return {"result": False, "changes": {}, "error": error, "restart_required": attempted}
+        outcome = "uncertain" if attempted else "failed"
+        return _operation.outcome("partial" if confirmed else outcome, error, confirmed,
+                                  stage=phase, phase=phase, restart_required=attempted,
+                                  activation="inspect" if attempted else "unknown")
 
 
 def disable(instance_name="MSSQLSERVER", confirm=False, test=False):

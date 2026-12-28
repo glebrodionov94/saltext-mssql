@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from contextlib import closing
 from datetime import datetime
 
+from saltext.mssql.utils._database import valid_default_group, valid_level
 from saltext.mssql.utils._sql import execute_query
 from saltext.mssql.utils._sql import quote_identifier
 
@@ -334,9 +335,46 @@ def _default_sql(current, prefix, key, name):
     if kind == "FD" and db["filestream_level"] not in (1, 2):
         raise Refusal("FILESTREAM access unavailable")
     matches = [row for row in current["filegroups"] if row["name"] == name and row["type"] == kind]
-    if len(matches) != 1 or matches[0]["is_read_only"] != 0 or matches[0]["online"] != 1:
+    if len(matches) != 1 or not valid_default_group(matches[0], kind, matches[0]["online"]):
         raise Refusal("Require an existing writable online filegroup of the requested type")
     return f"{prefix} MODIFY FILEGROUP {quoted} DEFAULT"
+
+
+def validate(desired):
+    """Reject malformed patches before connecting, including explicit nulls."""
+    if (
+        not isinstance(desired, Mapping)
+        or not desired
+        or set(desired)
+        - {
+            "compatibility_level",
+            "page_verify",
+            "change_tracking",
+            *_OFF_ONLY,
+            *_DEFAULTS,
+            *_STATS,
+            *_SCOPED,
+        }
+    ):
+        raise Refusal("Expected a non-empty mapping of supported database options")
+    for key, value in desired.items():
+        if key in _DEFAULTS:
+            ident(value)
+        elif key == "change_tracking":
+            _tracking_sql("", {"enabled": False}, value)
+        elif key == "compatibility_level":
+            if not valid_level(value):
+                raise Refusal("Invalid compatibility level")
+        elif key == "maxdop":
+            if type(value) is not int or not 0 <= value <= 32767:
+                raise Refusal("Expected database maxdop from 0 to 32767")
+        elif key == "page_verify":
+            if value != "CHECKSUM":
+                raise Refusal("Only PAGE_VERIFY CHECKSUM is supported")
+        elif key in _OFF_ONLY and value is not False:
+            raise Refusal("Only OFF is supported")
+        else:
+            _switch(value)
 
 
 def plan(current, desired):
@@ -355,26 +393,12 @@ def plan(current, desired):
         raise Refusal(
             "Require CONTROL and ALTER on an online writable user database outside availability groups"
         )
-    if (
-        not isinstance(desired, Mapping)
-        or not desired
-        or set(desired)
-        - {
-            "compatibility_level",
-            "page_verify",
-            "change_tracking",
-            *_OFF_ONLY,
-            *_DEFAULTS,
-            *_STATS,
-            *_SCOPED,
-        }
-    ):
-        raise Refusal("Expected a non-empty mapping of supported database options")
+    validate(desired)
     statements = {}
     prefix = "ALTER DATABASE " + ident(db["name"])
     if "compatibility_level" in desired:
         value = desired["compatibility_level"]
-        if type(value) is not int or value not in current["compatibility_levels"]:
+        if not valid_level(value) or value not in current["compatibility_levels"]:
             raise Refusal("Unsupported compatibility_level for this build")
         statements["compatibility_level"] = f"{prefix} SET COMPATIBILITY_LEVEL = {value}"
     if "page_verify" in desired:
@@ -449,3 +473,26 @@ END;
         cursor.execute(batch, params)
         while cursor.nextset():
             pass
+
+
+def projection(current):
+    """Use the real planner on the same snapshot, including permissions and dependencies."""
+    properties, omitted = {}, {}
+    for key, value in current["properties"].items():
+        if key in ("ledger", "read_committed_snapshot", "snapshot_isolation"):
+            omitted[key] = "read_only"
+            continue
+        if value is None:
+            omitted[key] = "unset"
+            continue
+        candidate = {**properties, key: value}
+        try:
+            if plan(current, candidate):
+                omitted[key] = "would_change"
+                continue
+            default_ids(current, candidate)
+        except Refusal as exc:
+            omitted[key] = str(exc)
+        else:
+            properties = candidate
+    return {"settings": properties, "omitted": omitted}

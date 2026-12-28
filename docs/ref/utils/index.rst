@@ -25,10 +25,12 @@ _________
     _ha_service
     _ha_state
     _health
+    _instance_operation
     _instance_registry
     _instance_state
     _monitoring
     _odbc
+    _operation
     _permission_state
     _permissions
     _platform

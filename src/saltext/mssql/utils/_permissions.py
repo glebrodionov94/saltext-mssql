@@ -1,5 +1,6 @@
 """Plan changes to direct SQL Server permissions on exactly one securable."""
 
+import datetime
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -10,15 +11,22 @@ from saltext.mssql.utils._sql import quote_identifier
 _CLASSES = {"server": 100, "database": 0, "schema": 3, "object": 1, "endpoint": 105}
 _STATES = {"G": "grant", "W": "grant_with_grant", "D": "deny"}
 _OBJECT_TYPES = {"U": "Table", "V": "View", "P": "StoredProcedure", "PC": "StoredProcedure"}
-_GROUPS = {"grant": "grant", "deny": "deny", "grantwithgrant": "grant_with_grant"}
 _TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9]*(?: [A-Za-z0-9]+)*")
+
+
+class Refusal(ValueError):
+    """Safe diagnostic, distinct from provider exceptions."""
+
+
+class VisibilityError(Refusal):
+    """The caller cannot inspect permissions."""
 
 
 def _identifier(value, label):
     if not isinstance(value, str) or not value.strip() or "\x00" in value:
-        raise ValueError(f"{label} must be a non-empty SQL identifier")
+        raise Refusal(f"{label} must be a non-empty SQL identifier")
     if len(value.encode("utf-16-le")) > 256:
-        raise ValueError(f"{label} exceeds 128 UTF-16 code units")
+        raise Refusal(f"{label} exceeds 128 UTF-16 code units")
     return quote_identifier(value)
 
 
@@ -36,7 +44,7 @@ class Target:
 
     def __post_init__(self):
         if self.scope not in _CLASSES:
-            raise ValueError("scope must be server, database, schema, object or endpoint")
+            raise Refusal("scope must be server, database, schema, object or endpoint")
         _identifier(self.principal, "principal")
         for key, required in (
             ("database", not self.server_level),
@@ -48,11 +56,11 @@ class Target:
             if required:
                 _identifier(value, key)
             elif value is not None:
-                raise ValueError(f"{key} is not valid for {self.scope} permissions")
+                raise Refusal(f"{key} is not valid for {self.scope} permissions")
         if self.object_type is not None and (
             self.scope != "object" or self.object_type not in _OBJECT_TYPES.values()
         ):
-            raise ValueError("object_type must be Table, View or StoredProcedure for object scope")
+            raise Refusal("object_type must be Table, View or StoredProcedure for object scope")
 
     @property
     def server_level(self):
@@ -86,7 +94,7 @@ def _rows(conn, sql, *params):
 def _one(conn, sql, *params):
     rows = _rows(conn, sql, *params)
     if len(rows) != 1:
-        raise ValueError("SQL principal or securable does not exist or is not visible")
+        raise Refusal("SQL principal or securable does not exist or is not visible")
     return rows[0]
 
 
@@ -98,7 +106,7 @@ def check_visibility(conn, target):
                   CAST(SERVERPROPERTY('EngineEdition') AS int) AS engine""",
     )
     if (server["major"] or 0) < 11 or server["engine"] not in (2, 3, 4):
-        raise ValueError("Requires a local SQL Server 2012 or later Database Engine")
+        raise Refusal("Requires a local SQL Server 2012 or later Database Engine")
     visibility = "SECURITY DEFINITION" if server["major"] >= 16 else "DEFINITION"
     if target.server_level:
         required = "VIEW ANY " + visibility
@@ -113,13 +121,13 @@ def check_visibility(conn, target):
             target.database,
         )
     if row["visible"] != 1:
-        raise PermissionError(f"{required} is required to inspect direct permissions")
+        raise VisibilityError(f"{required} is required to inspect direct permissions")
 
 
 def _catalog_id(row, field, *, allow_zero=False):
     value = row.get(field)
     if type(value) is not int or not (0 if allow_zero else 1) <= value <= 2147483647:
-        raise ValueError(f"Invalid or missing SQL catalog {field}")
+        raise Refusal(f"Invalid or missing SQL catalog {field}")
     return value
 
 
@@ -130,6 +138,9 @@ class _Identity:
     database_id: int | None
     schema_id: int | None
     object_code: str | None
+    principal_type: str
+    sid: str | None
+    created: str
 
     @property
     def kind(self):
@@ -138,7 +149,7 @@ class _Identity:
 
 def _exact_name(row, expected, field="name"):
     if row.get(field) != expected:
-        raise ValueError(f"Missing or mismatched SQL catalog {field}; use exact spelling")
+        raise Refusal(f"Missing or mismatched SQL catalog {field}; use exact spelling")
 
 
 def resolve(conn, target):
@@ -147,13 +158,13 @@ def resolve(conn, target):
     if target.server_level:
         principal = _one(
             conn,
-            "SELECT principal_id, name FROM sys.server_principals WHERE name = ?",
+            "SELECT principal_id, name, type, sid, create_date FROM sys.server_principals WHERE name = ?",
             target.principal,
         )
     else:
         principal = _one(
             conn,
-            """SELECT principal_id, name, DB_NAME() AS database_name, DB_ID() AS database_id
+            """SELECT principal_id, name, type, sid, create_date, DB_NAME() AS database_name, DB_ID() AS database_id
                FROM sys.database_principals WHERE name = ?""",
             target.principal,
         )
@@ -163,6 +174,18 @@ def resolve(conn, target):
     principal_id = _catalog_id(
         principal, "principal_id", allow_zero=not target.server_level and target.principal == "public"
     )
+    kind_code = principal.get("type")
+    if kind_code not in ("S", "U", "G", "R", "C", "K", "E", "X", "A"):
+        raise Refusal("Invalid principal type")
+    sid = principal["sid"]
+    if not (sid is None and principal_id == 0 and kind_code == "R"):
+        if not isinstance(sid, str) or not re.fullmatch(r"(?:[0-9a-f]{2}){1,85}", sid):
+            raise Refusal("Invalid principal SID")
+    created = principal.get("create_date")
+    try:
+        datetime.datetime.fromisoformat(created)
+    except (ValueError, TypeError):
+        raise Refusal("Invalid principal creation time") from None
     major_id = 0
     schema_id = object_code = None
     if target.scope == "endpoint":
@@ -194,8 +217,8 @@ def resolve(conn, target):
         object_code = code.rstrip(" ") if isinstance(code, str) else None
         kind = _OBJECT_TYPES.get(object_code)
         if not kind or (target.object_type and kind != target.object_type):
-            raise ValueError("Unsupported or mismatched object type")
-    return _Identity(principal_id, major_id, database_id, schema_id, object_code)
+            raise Refusal("Unsupported or mismatched object type")
+    return _Identity(principal_id, major_id, database_id, schema_id, object_code, kind_code, sid, created)
 
 
 def snapshot(conn, target, ids):
@@ -218,19 +241,19 @@ def snapshot(conn, target, ids):
             or _catalog_id(row, "major_id", allow_zero=True) != ids.major_id
             or _catalog_id(row, "grantee_principal_id", allow_zero=True) != ids.principal_id
         ):
-            raise ValueError("Permission row does not match the resolved principal or securable")
+            raise Refusal("Permission row does not match the resolved principal or securable")
         grantor = _catalog_id(row, "grantor_principal_id")
         minor = _catalog_id(row, "minor_id", allow_zero=True)
         name = row.get("permission_name")
         if not isinstance(name, str) or not _TOKEN.fullmatch(name):
-            raise ValueError("Invalid or missing SQL catalog permission_name")
+            raise Refusal("Invalid or missing SQL catalog permission_name")
         if minor:
             if target.scope != "object" or row["state"] not in (*_STATES, "R"):
-                raise ValueError("Invalid column permission row")
+                raise Refusal("Invalid column permission row")
             columns.add((name, minor, row["state"], grantor))
             continue
         if name in current or row["state"] not in _STATES:
-            raise ValueError(f"Ambiguous grantors or unsupported state for {name}")
+            raise Refusal(f"Ambiguous grantors or unsupported state for {name}")
         current[name] = _STATES[row["state"]]
     return current, columns
 
@@ -260,58 +283,66 @@ def available(conn, target, kind):
                 continue
         names[name.replace(" ", "").upper()] = name
     if not names:
-        raise ValueError("No supported permissions were reported for this scope")
+        raise Refusal("No supported permissions were reported for this scope")
     return names
 
 
 def _canonical(value, names):
     if not isinstance(value, str) or not _TOKEN.fullmatch(value):
-        raise ValueError("Expected a permission name, not a SQL expression")
+        raise Refusal("Expected a permission name, not a SQL expression")
     key = value.replace(" ", "").upper()
+    if names is None:
+        return key
     if key not in names:
-        raise ValueError(f"Unsupported permission for this target: {value}")
+        raise Refusal(f"Unsupported permission for this target: {value}")
     return names[key]
 
 
 def _groups(mapping, names, allow_revoke=False):
     if not isinstance(mapping, Mapping):
-        raise ValueError("Permission groups must be a mapping of states to lists")
+        raise Refusal("Permission groups must be a mapping of states to lists")
     grouped = {}
     seen = set()
     for group, values in mapping.items():
-        key = str(group).replace("_", "").lower()
-        state = "revoke" if allow_revoke and key == "revoke" else _GROUPS.get(key)
-        if not state or state in grouped or not isinstance(values, (list, tuple)):
-            raise ValueError("Unknown, duplicated or non-list permission group")
+        state = group
+        valid = state in _STATES.values() or (allow_revoke and state == "revoke")
+        if not valid or state in grouped or not isinstance(values, (list, tuple)):
+            raise Refusal("Unknown, duplicated or non-list permission group")
         grouped[state] = set()
         for value in values:
             permission = _canonical(value, names)
             if permission in seen:
-                raise ValueError(f"Duplicate or conflicting permission: {permission}")
+                raise Refusal(f"Duplicate or conflicting permission: {permission}")
             grouped[state].add(permission)
             seen.add(permission)
     return grouped
+
+
+def validate_policy(target, names, permissions, exclude, exact, allow_revoke, allow_cascade):
+    """Validate before connecting; resolve canonical names only with a catalog."""
+    if not all(isinstance(flag, bool) for flag in (exact, allow_revoke, allow_cascade)):
+        raise Refusal("exact, allow_revoke and allow_cascade must be booleans")
+    groups = _groups({} if permissions is None else permissions, names, allow_revoke=True)
+    exclusions = _groups({} if exclude is None else exclude, names)
+    if exact:
+        if target.scope == "endpoint" or set(groups) != set(_STATES.values()) or exclusions:
+            raise Refusal("exact requires grant, deny and grant_with_grant lists only")
+        if not allow_revoke:
+            raise Refusal("exact requires allow_revoke=True")
+    elif not all(groups.values()) or not all(exclusions.values()):
+        raise Refusal("Permission groups cannot be empty outside exact mode")
+    elif not any(groups.values()) and not any(exclusions.values()):
+        raise Refusal("Specify at least one permission")
+    return groups, exclusions
 
 
 def changes_for(
     target, current, columns, names, permissions, exclude, exact, allow_revoke, allow_cascade
 ):
     """Translate DSC include/exclude and exact sets into a minimal, deterministic diff."""
-    if not all(isinstance(flag, bool) for flag in (exact, allow_revoke, allow_cascade)):
-        raise ValueError("exact, allow_revoke and allow_cascade must be booleans")
-    groups = _groups({} if permissions is None else permissions, names, allow_revoke=True)
-    exclusions = _groups({} if exclude is None else exclude, names)
-    if exact:
-        if target.scope == "endpoint" or set(groups) != set(_STATES.values()) or exclusions:
-            raise ValueError("exact requires grant, deny and grant_with_grant lists only")
-        if not allow_revoke:
-            raise ValueError("exact requires allow_revoke=True")
-    elif target.scope == "database" and (
-        not all(groups.values()) or not all(exclusions.values())
-    ):
-        raise ValueError("Database permission groups cannot be empty outside exact mode")
-    elif not any(groups.values()) and not any(exclusions.values()):
-        raise ValueError("Specify at least one permission")
+    groups, exclusions = validate_policy(
+        target, names, permissions, exclude, exact, allow_revoke, allow_cascade
+    )
     desired = {
         permission: None if state == "revoke" else state
         for state, values in groups.items()
@@ -320,7 +351,7 @@ def changes_for(
     for state, values in exclusions.items():
         for permission in values:
             if permission in desired:
-                raise ValueError(f"Conflicting inclusion and exclusion: {permission}")
+                raise Refusal(f"Conflicting inclusion and exclusion: {permission}")
             if current.get(permission) == state:
                 desired[permission] = None
     if exact:
@@ -338,11 +369,11 @@ def changes_for(
         if old == new:
             continue
         if any(col[0] == permission for col in columns):
-            raise ValueError(f"Resolve column-level exceptions for {permission} first")
+            raise Refusal(f"Resolve column-level exceptions for {permission} first")
         if new is None and not allow_revoke:
-            raise ValueError("Removing direct permissions requires allow_revoke=True")
+            raise Refusal("Removing direct permissions requires allow_revoke=True")
         if old == "grant_with_grant" and not allow_cascade:
-            raise ValueError(f"Changing {permission} requires allow_cascade=True")
+            raise Refusal(f"Changing {permission} requires allow_cascade=True")
         changes[permission] = {"old": old, "new": new}
     return changes
 
@@ -382,7 +413,7 @@ def check_authority(conn, target, ids, changes):
             or change["new"] not in ("grant", "grant_with_grant")
             or change["old"] not in (None, "grant")
         ):
-            raise PermissionError(f"Insufficient authority to change {name} on this target")
+            raise Refusal(f"Insufficient authority to change {name} on this target")
 
 
 def statements(target, changes):

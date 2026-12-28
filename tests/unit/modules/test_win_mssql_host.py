@@ -142,7 +142,8 @@ class HostTests(unittest.TestCase):
         self.apply(None, None)
         result = firewall.present("test", _NET)
         self.assertFalse(result["result"])
-        self.assertEqual(result["changes"], {"write_completed": True})
+        self.assertEqual(result["changes"], {})
+        self.assertIn("Verification failed", result["comment"])
         self.assertEqual(self.run.call_count, 3)
 
     def test_concurrent_change_fails_closed(self):
@@ -176,6 +177,23 @@ class HostTests(unittest.TestCase):
         result = account.managed("DatabaseEngine", _USER, password_profile="erp", force=True)
         self.succeeded(result)
         self.assertEqual(result["changes"], {"password_refresh": True})
+
+    def test_observed_identity_and_required_action(self):
+        for status, pending, force, required in (("Running", False, True, True),
+                                                  ("Running", None, False, False),
+                                                  ("Running", True, False, True),
+                                                  ("Stopped", None, True, False)):
+            current = dict(_SERVICE, service_state=status, restart_pending=pending)
+            self.run.side_effect = None
+            if force:
+                self.apply(current, current)
+            else:
+                self.run.return_value = read(current)
+            result = account.managed("DatabaseEngine", _USER, password_profile="erp", force=force)
+            self.assertTrue(result["result"], result)
+            self.assertIs(result["restart_pending"], pending)
+            self.assertIs(result.get("restart_required", False), required)
+            self.assertNotIn(_CREDENTIAL, str(result))
 
     def test_unchanged_identity_does_not_fetch_secret(self):
         self.profiles.clear()

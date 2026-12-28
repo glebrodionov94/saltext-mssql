@@ -83,7 +83,7 @@ def test_pending_appears_during_write(db, step, monkeypatch):
     monkeypatch.setattr(db, "execute", drift)
     result = cfg.set_option(TARGET, 6, confirm=True)
     assert db.rows[OTHER]["value_in_use"] == 0, db.calls
-    assert not result["result"] and OTHER in result["error"]
+    assert not result["result"] and OTHER in result["error"]["message"]
     assert len(db.calls) == step and result["manual_intervention_required"]
 
 
@@ -99,7 +99,7 @@ def test_restore_does_not_retry_failed_reconfigure(db, monkeypatch):
     monkeypatch.setattr(db, "execute", refuse)
     result = cfg.set_option(TARGET, 6, confirm=True)
     assert db.rows[TARGET]["value_in_use"] == 5, db.calls
-    assert result["manual_intervention_required"] and "reconfigure refused" in result["error"]
+    assert result["manual_intervention_required"] and "RECONFIGURE failed" in result["error"]["message"] and "reconfigure refused" not in str(result)
     assert TARGET in result["cleanup_error"]
 
 
@@ -127,7 +127,8 @@ def test_deferred_odbc_errors(db, step, monkeypatch):
 
     monkeypatch.setattr(db, "nextset", nextset, raising=False)
     result = cfg.set_option(TARGET, 6, confirm=True)
-    assert result["result"] is False and "late ODBC error" in result["error"]
+    assert result["result"] is False and "late ODBC error" not in str(result)
+    assert ("sp_configure failed" if step % 2 else "RECONFIGURE failed") in result["error"]["message"]
     if step == 3:
         assert db.rows[TARGET]["value_in_use"] == 5
         assert result["manual_intervention_required"]
@@ -147,7 +148,7 @@ def test_reject_invalid_values(db, value, mode):
 @pytest.mark.parametrize("confirm", [1, 0, False, None, "true", "false"])
 def test_strict_execution_consent(db, confirm):
     result = cfg.set_option(TARGET, 6, confirm=confirm)
-    assert not result["result"] and "confirm=True" in result["error"] and not db.calls
+    assert not result["result"] and "confirm=True" in result["error"]["message"] and not db.calls
 
 
 def test_integer_string(db):
@@ -229,7 +230,7 @@ def test_flag_changed_before_enable_is_not_owned(db, monkeypatch):
     query = db.query
     reads = []
 
-    def concurrent_enable(conn, sql, params):
+    def concurrent_enable(conn, sql, params=()):
         reads.append(params)
         if len(reads) == 3:
             db.rows[FLAG].update(value=1, value_in_use=1)
@@ -283,7 +284,7 @@ def test_recheck_target_after_cleanup(db, monkeypatch):
 
     monkeypatch.setattr(db, "execute", drift)
     result = cfg.set_option(TARGET, 6, confirm=True)
-    assert not result["result"] and TARGET in result["error"]
+    assert not result["result"] and TARGET in result["error"]["message"]
     assert db.rows[FLAG]["value"] == db.rows[FLAG]["value_in_use"] == 0
 
 
@@ -297,7 +298,7 @@ def test_target_changes_while_enabling_advanced_options(db, monkeypatch):
 
     monkeypatch.setattr(db, "execute", drift)
     result = cfg.set_option(TARGET, 6, confirm=True)
-    assert not result["result"] and TARGET in result["error"]
+    assert not result["result"] and TARGET in result["error"]["message"]
     assert db.rows[TARGET]["value"] == 8
     assert db.calls == [(FLAG, 1), "RECONFIGURE", (FLAG, 0), "RECONFIGURE"]
 
@@ -328,3 +329,101 @@ def test_state_preserves_verified_progress_after_restore_refusal(db, monkeypatch
     assert result["result"] is False and "manual intervention" in result["comment"]
     assert db.rows[TARGET]["value"] == db.rows[TARGET]["value_in_use"] == 6
     assert result["changes"] == {"value": {"old": 5, "new": 6}}
+
+
+@pytest.mark.parametrize("test", [None, 0, "False", ""])
+def test_managed_strict_mode(db, test, monkeypatch):
+    monkeypatch.setitem(state.__opts__, "test", test)
+    monkeypatch.setitem(state.__salt__, "win_mssql_configuration.option_info", lambda *_: pytest.fail("read"))
+    assert state.managed(TARGET, 6)["result"] is False
+    assert not db.calls
+
+
+def test_catalog_case_and_bits(db):
+    db.rows[TARGET].update(is_dynamic=1, is_advanced=0)
+    observed = cfg.option_info(TARGET.upper())
+    assert observed["exists"] and observed["item"]["state"]["is_dynamic"] is True
+    assert cfg.diff(observed["item"]["settings"])["compliant"] is True
+    state.__salt__["win_mssql_configuration.settings"] = cfg.settings
+    assert state.settings("label", observed["item"]["settings"])["result"] is True
+    result = cfg.set_option(TARGET.upper(), 6, confirm=True)
+    assert result["result"] is True and db.calls == [(TARGET, 6), "RECONFIGURE"]
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_private_setter(db, monkeypatch, raises):
+    def fail(*args, **kwargs):
+        if raises:
+            raise ValueError("SECRET")
+        return {"result": False, "error": "SECRET", "changes": {"value": "SECRET"}}
+    monkeypatch.setitem(state.__opts__, "test", False)
+    monkeypatch.setitem(state.__salt__, "win_mssql_configuration.set_option", fail)
+    result = state.managed(TARGET, 6)
+    assert result["result"] is False and "SECRET" not in str(result) and not result["changes"]
+
+
+def test_advanced_flag_catalog_case(db):
+    name = FLAG.upper()
+    db.rows[name] = dict(db.rows.pop(FLAG), name=name)
+    assert cfg.set_option(TARGET.upper(), 6, confirm=True)["result"] is True
+    assert db.calls == [(name, 1), "RECONFIGURE", (TARGET, 6), "RECONFIGURE", (name, 0), "RECONFIGURE"]
+
+
+def test_pending_flag_has_no_replayable_settings(db):
+    db.rows[FLAG]["value"] = 1
+    assert not cfg.option_info(FLAG)["item"]["settings"]
+
+
+def test_invalid_bit_cannot_hide_unknown_memory_activation(db):
+    name = "min server memory (MB)"
+    db.rows[name] = option(name, 0, 16, dynamic="false")
+    assert name in cfg.pending()["unknown"]
+    assert cfg.set_option(TARGET, 6, confirm=True)["result"] is False
+    assert not db.calls
+
+
+def test_execution_batch_and_single(db):
+    row = cfg.options()["items"][0]
+    assert row == cfg.option_info(**row["id"], **row["scope"])["item"]
+    assert cfg.settings(row["settings"], test=True)["status"] == "noop"
+    assert cfg.settings({TARGET: 6})["status"] == "failed"
+    for result in (cfg.set_option(TARGET, 6, test=True), cfg.settings({TARGET: 6}, test=True)):
+        assert result["status"] == "planned" and result["result"] is True
+        assert result["changes"] == {} and result["plan"]
+    assert not db.calls
+    assert cfg.settings({TARGET: 6}, confirm=True)["status"] == "applied"
+    count = len(db.calls)
+    assert cfg.settings({TARGET: 6}, confirm=True)["status"] == "noop"
+    assert len(db.calls) == count > 0
+
+
+
+def test_partial_batch_cleanup_progress(db, monkeypatch):
+    execute = db.execute
+
+    def refuse_restore(sql, args=None):
+        if args == (FLAG, 0):
+            raise RuntimeError("SECRET")
+        execute(sql, args)
+
+    monkeypatch.setattr(db, "execute", refuse_restore)
+    result = cfg.settings({TARGET: 6, OTHER: 1}, confirm=True)
+    assert result["status"] == "partial" and result["result"] is False
+    assert result["changes"] == {TARGET: {"old": 5, "new": 6}}
+    assert result["manual_intervention_required"] is True
+    assert "SECRET" not in repr(result) and (OTHER, 1) not in db.calls
+
+
+def test_no_write_when_preflight_target_changed(db, monkeypatch):
+    db.rows[TARGET]["is_advanced"] = False
+    original = db.query
+
+    def drift(*args):
+        result = original(*args)
+        db.rows[TARGET].update(value=8, value_in_use=8)
+        return result
+
+    monkeypatch.setattr(cfg, "execute_query", drift)
+    result = cfg.set_option(TARGET, 6, confirm=True)
+    assert result["status"] == "failed" and result["error"]["stage"] == "preflight"
+    assert not db.calls and not result["changes"]

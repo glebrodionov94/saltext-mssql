@@ -18,19 +18,56 @@ salt-call --local win_mssql_role.info name=Reporting instance_name=ERP include_m
 salt-call --local win_mssql_database_role.list database=Sales instance_name=ERP include_members=True
 ```
 
-Сначала проверьте `result`. При успехе `list` возвращает `logins`, `users`
-или `roles`, а `info` — `exists` и соответствующее поле `login`, `user` или
-`role`. При `result=False` чтение не удалось, делать вывод об отсутствии нельзя.
-Даже при успешном чтении пустой список или `exists=False` не доказывают
-отсутствие объекта: SQL Server может скрывать метаданные от текущей учётной записи.
+Сначала проверьте `result`. При успехе `list` возвращает `items`,
+а `info` — `exists` и `item` (`null` при подтверждённом отсутствии).
+Каждая запись содержит `id.name`, `scope.instance_name`, для БД также
+`scope.database`, наблюдаемые свойства в `state` и `settings` (по умолчанию
+`null`). При `result=False` чтение не удалось, делать вывод об отсутствии нельзя.
+Список ограничен видимостью каталога. Точечное чтение требует `VIEW ANY DEFINITION`
+или `VIEW DEFINITION` соответствующего уровня; несовпадение типа, исключённое
+из списка системное имя и неверный регистр дают ошибку, а не `exists=False`.
+Локальные `DENY` могут по-прежнему скрывать объекты. Для `*_role_membership`
+нужны обе видимые и подходящие записи; `is_member=False` относится к прямой
+связи, не к существованию логина или роли.
+
+С `include_settings=True` в `list` и `info` каждая запись содержит `settings`
+для `present` или `null`, если нет безопасной проекции. Например, для
+`win_mssql_login.info name=AppLogin instance_name=ERP include_settings=True`
+передайте `item.settings` без преобразований в `settings` вызова
+`win_mssql_security.manage_principal` с `kind=login`, тем же `name`,
+`instance_name` и `test=True`. Не передавайте всю запись. `state.enabled` проверяется
+отдельно, пароль и согласие на изменения не экспортируются. У роли читается
+`owner`, а прямые связи запрашиваются отдельно и не становятся `exact`.
+У пользователя `state.authentication_type=0` и `state.login_name=null` для SQL_USER
+означают WITHOUT LOGIN. Такой `settings` не включает `login_name`. Для потерянной или невидимой привязки, внешней или
+автономной аутентификации `settings=null`: не используйте `{}` вместо `null`.
 
 Обе функции по умолчанию не запрашивают членство. С `include_roles=True`
-у каждого логина или пользователя появляется список `roles`, а с
-`include_members=True` у каждой роли — список `members`. В них входят только
+у каждого логина или пользователя появляется список `relationships.roles`, а с
+`include_members=True` у каждой роли — список `relationships.members`. В них входят только
 видимые прямые связи. Вложенные роли не раскрываются, эффективные права
 по этим спискам определить нельзя.
 
 ## Проверка цели перед изменением
+
+`manage_principal` принимает `action=present` по умолчанию. В `settings`
+передавайте только поля ресурса, как в примере ниже. Пропущенные поля при
+обновлении сохраняются. `null`, неизвестные ключи и числа вместо флагов
+не принимаются. `{}` обеспечивает наличие. `password_profile`, `allow_remap`,
+`allow_remove` и `exact` — отдельные параметры. Для `create_login` используйте
+те же `settings` и отдельный `password_profile`. Для удаления используйте
+`action=absent allow_drop=True`, для существующего логина — `action=enabled`
+или `action=disabled`, для связей существующей роли — `action=membership`
+и `settings` с `members` или `remove_members`. `members: [App, app]`
+отвергается до записи даже при разных ID.
+
+При `status=planned` Execution возвращает `result=true`, `plan` и `changes={}`.
+State показывает этот план в `changes` с `result=null`. Пример плана добавления:
+`members: {app: {old: false, new: true}}`. Создание и удаление отражает `exists`.
+При `applied` в `changes` только сверенные изменения, при `noop` — `{}`.
+При `failed` или `uncertain` смотрите `error.code` и `error.stage`.
+При `uncertain` проверьте каталог до повтора: предыдущие шаги могли сохраниться;
+`changes` содержит только сверенный префикс.
 
 `manage_principal` повторно проверяет план перед первой записью, а после
 каждого шага сверяет оставшиеся действия. В пределах вызова проверяются
@@ -48,29 +85,37 @@ salt-call --local win_mssql_database_role.list database=Sales instance_name=ERP 
 последующую сверку состояний. Например, `map_database_user` не создаёт
 отсутствующего пользователя. Не передавайте пустую строку вместо пропущенного
 имени владельца или логина. Для проверки результата используйте состояния.
+У прямых действий `attempted` означает передачу в путь записи, `verified` —
+проверенное соответствие при `noop`, но не результат DDL (`accepted`). Отказ до
+отправки имеет статус `failed`, неопределённый исход — `uncertain`. Поле `name`
+указывает цель, `rowcount` драйвера не подтверждает изменения и не возвращается
+для `map_database_user` даже при отсутствии изменений.
 
 ## Пример
 
 ```yaml
 app:
   win_mssql_login.present:
-    - login_type: sql
+    - settings:
+        login_type: sql
+        default_database: Lab
+        check_policy: true
+        check_expiration: false
     - password_profile: app
-    - default_database: Lab
-    - check_policy: true
-    - check_expiration: false
   win_mssql_database_user.present:
     - database: Lab
-    - login_name: app
-    - default_schema: dbo
+    - settings:
+        login_name: app
+        default_schema: dbo
     - require:
       - win_mssql_login: app
 
 report_readers:
   win_mssql_database_role.present:
     - database: Lab
-    - owner: dbo
-    - members: [app]
+    - settings:
+        owner: dbo
+        members: [app]
     - require:
       - win_mssql_database_user: app
 ```
@@ -81,7 +126,7 @@ report_readers:
 `win_mssql_security.manage_principal` по умолчанию только строит план;
 для записи нужны `test=False confirm=True`. Типы `kind`: `login`, `user`,
 `database_role`, `server_role`. Для пользователя и роли БД задайте `database`.
-В `options` передавайте управляемые параметры состояния без `name`, `database`
+В `settings` передавайте управляемые параметры состояния без `name`, `database`
 и `instance_name`. При ошибке в `changes` остаются подтверждённые операции;
 проверьте текущее состояние, автоматического отката и повтора нет.
 
@@ -127,10 +172,12 @@ membership. Fixed roles and protected principals are not supported in exact mode
 Reserve exclusive access. Changes are verified individually, not atomic.
 
 ```yaml
-app_readers:
+manage_report_readers:
   win_mssql_database_role.present:
+    - name: app_readers
     - database: ERP
-    - members: [app]
+    - settings:
+        members: [app]
     - exact: true
     - allow_remove: true
 ```
@@ -152,6 +199,6 @@ Use an account with server `VIEW ANY DEFINITION` and database `VIEW DEFINITION`
 and no individual metadata denials. The two scope checks cannot detect every
 object-level `DENY`; hidden logins could otherwise look missing. Avoid concurrent
 principal changes. Failed checks return `result: false` and `error`, not an empty
-inventory. On success, `database` identifies the target and `users` lists only
-`name` records in database sort order. An empty list means no matching orphans.
+inventory. On success, `database` identifies the target and `items` lists
+`id.name` with `state.orphaned: true` in database sort order. An empty list means no matching orphans.
 The bulk query returns no SIDs and never repairs mappings.

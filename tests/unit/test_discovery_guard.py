@@ -86,3 +86,23 @@ def test_lost_registration_during_scan_is_not_absent(reg):
     assert result["status"] == "unavailable" and result["installed"] is None
     assert not result["instances"]
     discovery._service.assert_not_called()
+
+
+def test_discovery_port_projection(reg):
+    register(reg, ("1#DEV", "MSSQL16.Main", 1))
+    discovery._value.side_effect = lambda path, key: {
+        "TcpPort": "01433,1500", "TcpDynamicPorts": ""}.get(key)
+    endpoints = api.discover()["instances"][0]["endpoints"]
+    assert endpoints["tcp_port"] == "01433,1500" and endpoints["tcp_dynamic_ports"] == ""
+    assert not {"TcpPort", "TcpDynamicPorts"}.intersection(endpoints)
+
+
+@pytest.mark.parametrize("value", [1, "false", None, []])
+def test_grain_refresh_is_strict(monkeypatch, value):
+    from saltext.mssql.grains import win_mssql_mod as grain
+
+    snapshot = Mock()
+    monkeypatch.setattr(grain, "_cached_snapshot", snapshot)
+    with pytest.raises(ValueError):
+        grain.win_mssql(refresh=value)
+    snapshot.assert_not_called()

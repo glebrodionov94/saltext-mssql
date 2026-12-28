@@ -13,12 +13,16 @@ _NAMES = {"data": "DefaultData", "log": "DefaultLog", "backup": "BackupDirectory
 _SERVER = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*(?:\\[a-zA-Z0-9_$-]+)?")
 
 
+class Refusal(ValueError):
+    """Fixed local validation or registry conflict diagnostic."""
+
+
 def alias_keys(name):
     if not isinstance(name, str) or not _SERVER.fullmatch(name) or len(name) > 128:
-        raise ValueError("Invalid SQL client alias")
+        raise Refusal("Invalid SQL client alias")
     host = name.partition("\\")[0].lower().rstrip(".")
     if host in ("localhost", "localhost.localdomain") or host.startswith("127."):
-        raise ValueError("Reserved local connection alias")
+        raise Refusal("Reserved local connection alias")
     machine = os.environ.get("PROCESSOR_ARCHITEW6432") or os.environ.get("PROCESSOR_ARCHITECTURE", "")
     views = ("64", "32") if machine.upper().endswith("64") else ("32",)
     return {view: (_ALIASES, name, view) for view in views}
@@ -26,31 +30,65 @@ def alias_keys(name):
 
 def alias_target(server_name, protocol, tcp_port, use_dynamic_tcp_port):
     if not isinstance(server_name, str) or not _SERVER.fullmatch(server_name) or len(server_name) > 255:
-        raise ValueError("Specify a server host or host\\instance")
+        raise Refusal("Specify a server host or host\\instance")
     if type(use_dynamic_tcp_port) is not bool:
-        raise ValueError("use_dynamic_tcp_port must be a boolean")
+        raise Refusal("use_dynamic_tcp_port must be a boolean")
     host, _, instance = server_name.partition("\\")
     if str(protocol).upper() == "NP":
         if tcp_port is not None or use_dynamic_tcp_port:
-            raise ValueError("TCP port options are incompatible with named pipes")
+            raise Refusal("TCP port options are incompatible with named pipes")
         prefix = "MSSQL$" + instance + "\\" if instance else ""
         return rf"DBNMPNTW,\\{host}\PIPE\{prefix}sql\query"
     if str(protocol).upper() != "TCP":
-        raise ValueError("protocol must be TCP or NP")
+        raise Refusal("protocol must be TCP or NP")
     if use_dynamic_tcp_port:
         if tcp_port is not None:
-            raise ValueError("Omit tcp_port for dynamic TCP")
+            raise Refusal("Omit tcp_port for dynamic TCP")
         return f"DBMSSOCN,{server_name}"
     port = 1433 if tcp_port is None else tcp_port
     if type(port) is not int or not 1 <= port <= 65535:
-        raise ValueError("tcp_port must be an integer from 1 to 65535")
+        raise Refusal("tcp_port must be an integer from 1 to 65535")
     return f"DBMSSOCN,{server_name},{port}"
+
+
+def alias_settings(views):
+    """Project only a single canonical, round-trippable target across all views."""
+    distinct = {v.casefold() if v is not None else None for v in views.values()}
+    if len(distinct) != 1:
+        return {"conflict": True}
+    result = {"conflict": False}
+    raw = next(iter(views.values()))
+    if raw is None:
+        return result
+    parts = raw.split(",")
+    if parts[0].upper() == "DBMSSOCN" and len(parts) in (2, 3):
+        settings = {"server_name": parts[1], "protocol": "TCP"}
+        if len(parts) == 2:
+            settings["use_dynamic_tcp_port"] = True
+        elif re.fullmatch(r"[1-9][0-9]{0,4}", parts[2]):
+            settings["tcp_port"] = int(parts[2])
+        else:
+            return result
+    else:
+        pipe = re.fullmatch(r"DBNMPNTW,\\\\([^\\]+)\\PIPE\\(?:MSSQL\$([^\\]+)\\)?sql\\query", raw, re.I)
+        if not pipe:
+            return result
+        host, instance = pipe.groups()
+        settings = {"server_name": host + ("\\" + instance if instance else ""), "protocol": "NP"}
+    try:
+        target = alias_target(settings["server_name"], settings["protocol"], settings.get("tcp_port"),
+                              settings.get("use_dynamic_tcp_port", False))
+    except Refusal:
+        return result
+    if target.casefold() == raw.casefold():
+        result["settings"] = settings
+    return result
 
 
 def location_key(instance, location_type):
     kind = str(location_type).lower()
     if kind not in _NAMES:
-        raise ValueError("location_type must be Data, Log or Backup")
+        raise Refusal("location_type must be Data, Log or Backup")
     ident = _discovery.validate_instance_id(instance.get("instance_id"))
     return (rf"SOFTWARE\Microsoft\Microsoft SQL Server\{ident}\MSSQLServer", _NAMES[kind], "64",
             instance["name"], ident)
@@ -58,13 +96,13 @@ def location_key(instance, location_type):
 
 def directory(path):
     if not isinstance(path, str) or not re.fullmatch(r'[A-Za-z]:[\\/][^:*?"<>|\x00-\x1f]*', path):
-        raise ValueError("An absolute local Windows directory is required")
+        raise Refusal("An absolute local Windows directory is required")
     parts = re.split(r"[\\/]", path[3:])
     if any(part.endswith((" ", ".")) for part in parts):
-        raise ValueError("Ambiguous directory component")
+        raise Refusal("Ambiguous directory component")
     path = ntpath.normpath(path)
     if not os.path.isdir(path):
-        raise ValueError("Create the target directory and set SQL Server service permissions first")
+        raise Refusal("Create the target directory and set SQL Server service permissions first")
     return path
 
 
@@ -90,7 +128,7 @@ def _value(key, name):
     except FileNotFoundError:
         return None
     if kind != winreg.REG_SZ:
-        raise ValueError("Refusing to overwrite an unexpected registry value type")
+        raise Refusal("Refusing to overwrite an unexpected registry value type")
     return value
 
 
@@ -101,7 +139,7 @@ def _check_registration(spec):
     matches = [row["instance_id"].casefold() for row in _discovery.discover_instances()
                if row["name"].casefold() == name.casefold()]
     if matches != [ident.casefold()]:
-        raise ValueError("SQL Server instance registration changed during planning")
+        raise Refusal("SQL Server instance registration changed during planning")
 
 
 def read(spec):
@@ -124,7 +162,7 @@ def replace(spec, old, new):
     create = spec[0] == _ALIASES and old is None and new is not None
     with _key(spec, write=True, create=create) as key:
         if _value(key, spec[1]) != old:
-            raise RuntimeError("Registry value changed during planning")
+            raise Refusal("Registry value changed during planning")
         _check_registration(spec)
         if new is None:
             winreg.DeleteValue(key, spec[1])
@@ -164,7 +202,7 @@ def apply(keys, changes):
             replace(keys[label], change["old"], change["new"])
             written.append(label)
             if read(keys[label]) != change["new"]:
-                raise RuntimeError("Registry verification failed")
+                raise Refusal("Registry verification failed")
     except Exception as exc:
         failed = []
         for label in reversed(written):
@@ -176,5 +214,5 @@ def apply(keys, changes):
             except Exception:
                 failed.append(label)
         if failed:
-            raise RuntimeError(f"Check registry values after incomplete rollback: {failed}") from exc
+            raise Refusal(f"Check registry values after incomplete rollback: {failed}") from exc
         raise

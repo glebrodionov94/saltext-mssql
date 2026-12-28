@@ -1,0 +1,1 @@
+Guard database ALTER and DROP against target replacement, distinguish uncertain writes, validate storage and snapshot replies, and expose reusable database, storage, isolation and TempDB settings. Compatibility levels now require integers; use min_size for storage floors.

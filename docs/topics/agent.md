@@ -48,6 +48,30 @@ operator with a valid address, and an enabled alert. Only SQL events written to
 the Windows application log can trigger these alerts. These states do not
 configure Database Mail, enable Agent XPs, restart services or send test mail.
 
+## Reading settings
+
+For reads use `operator_info`, `alert_info`, `notification_info` and
+`failsafe_info`. The four `manage_*` functions reject `ensure=info`.
+Single reads return `result`, `exists` and `item` (null when absent);
+lists return `result` and `items`. Check `result` first. Every item has `id`,
+`scope.instance_name`, `settings` and observed `state`. These simple resources
+use flat keywords: pass `**item["id"]`, `**item["scope"]` and non-null
+`**item["settings"]` to the corresponding execution manager. Notification
+identity uses `alert_name` and `operator_name`; its `ensure` reflects only email.
+For example, use the `id.name` and `settings` of the `IO825` entry from
+`alert_list` or `alert_info` with `manage_alert(name, **settings, test=True)`.
+The projection contains `enabled` and exactly one positive selector; the
+zero in the raw row is not an input. Null `settings` means unsupported,
+not an empty patch. `failsafe_info` similarly projects the method string
+in `item.settings`; masks 3, 5 and 6 have no supported input spelling.
+Do not treat the string `"None"` (mask zero) as omission.
+
+`notification_info` distinguishes `alert_exists`, `operator_exists`,
+`email_enabled` and `exists` (any notification bit). For example, mask 2
+means a subscription exists without email. `pending` lists missing parents
+(`alert`, `operator`) on reads and conditional create previews. Removing
+an already absent email subscription needs no parent creation.
+
 ## State behavior
 
 - `win_mssql_agent_operator.present` preserves omitted `email_address` and
@@ -66,8 +90,11 @@ configure Database Mail, enable Agent XPs, restart services or send test mail.
   Use `.email_absent` to unsubscribe only one address.
 - The execution functions `win_mssql_agent.manage_operator`, `manage_alert`
   and `manage_email_notification` support `ensure=present` or `ensure=absent`.
-  Use `test=True` to preview or `confirm=True` to write. A preview with pending
-  changes returns a null result. A converged state returns true with empty changes.
+  Use `test=True` to preview or `confirm=True` to write. Execution preview returns `status: planned`,
+  `result: true`, `plan` and empty `changes` for drift. Only State maps a nonempty
+  plan to a null result. Verified writes report `applied`; `noop` means no change.
+  On failure inspect `error.code` and `error.stage`. A registry `partial` reports
+  only confirmed fields; inspect `uncertain` outcomes before any retry. A converged state returns true with empty changes.
   Salt reports each resource separately. A failure does not roll back earlier states.
 
 ## Requirements and permissions
@@ -116,7 +143,11 @@ Fail-safe management requires sysadmin. It follows Microsoft's
 and [write](https://github.com/microsoft/sqlmanagementobjects/blob/main/src/Microsoft/SqlServer/Management/Smo/AlertSystemBase.cs)
 paths using the internal SQL Server procedures `xp_instance_regread` and
 `sp_MSsetalertinfo`. These interfaces can change between builds. The module
-checks for the setter before writing and reads back the name and mask.
+checks for the setter before writing and reads back **only the name and mask**.
+Changing an operator address alone does not rewrite the assignment. Cached
+addresses and delivery are not verified; check them on the target build.
+A missing operator blocks apply; if the assignment already matches but its
+operator is missing, preview fails rather than claiming an empty plan.
 Registry writes cannot be rolled back in a SQL transaction. Inspect the
 assignment after any verification failure.
 

@@ -63,16 +63,16 @@ def test_preview_and_consent(reg):
     before = copy.deepcopy((reg.data, SETTINGS))
     preview = reconcile(test=True)
     assert preview["result"] and preview["restart_required_if_applied"]
-    assert not preview["applied"] and not preview["restart_required"]
+    assert preview["status"] == "planned" and not preview["restart_required"]
     assert preview["service_name"] == "MSSQL$ERP"
-    assert preview["changes"] == module.plan(SETTINGS, "ERP")["changes"]
+    assert preview["plan"] == module.plan(SETTINGS, "ERP")["plan"]
     assert preview["rollback"] == {
         "instance_name": "ERP", "instance_id": IDENT,
         "settings": {"keep_alive_ms": 30000, "pipe_name": reg.data[NP]["PipeName"]},
     }
     for options in ({}, {"confirm": 1}, {"test": "False", "confirm": True}):
         refused = reconcile(**options)
-        assert not refused["result"] and "confirm" in refused["error"]
+        assert not refused["result"] and "confirm" in refused["error"]["message"]
     assert before == (reg.data, SETTINGS)
     assert not reg.handles and not reg.writes
 
@@ -113,30 +113,30 @@ def test_unsupported_layout(reg, key, field, value, reason):
     else:
         reg.data[key][field] = value
     refused = reconcile(confirm=True)
-    assert not refused["result"] and reason in refused["error"]
+    assert not refused["result"] and reason in refused["error"]["message"]
     assert not reg.handles and not reg.writes
 
 
 def test_cluster_or_ambiguous_registration(reg, monkeypatch):
     reg.data[BASE + r"\Cluster"] = {}
-    assert "Cluster" in reconcile(confirm=True)["error"]
+    assert "Cluster" in reconcile(confirm=True)["error"]["message"]
     del reg.data[BASE + r"\Cluster"]
     monkeypatch.setattr(_discovery, "discover_instances", lambda: [
         {"name": name, "instance_id": IDENT} for name in ("ERP", "OTHER")
     ])
-    assert "Ambiguous" in reconcile(confirm=True)["error"]
+    assert "Ambiguous" in reconcile(confirm=True)["error"]["message"]
     assert not reg.handles and not reg.writes
 
 
 def test_apply_verify_repeat_and_reverse(reg):
     saved = copy.deepcopy(reg.data)
     changed = reconcile(confirm=True)
-    assert changed["result"] and changed["applied"] and changed["restart_required"]
+    assert changed["result"] and changed["status"] == "applied" and changed["restart_required"]
     assert reg.writes == [(TCP, "KeepAlive", 45000), (NP, "PipeName", PIPE)]
     assert reg.data[NP]["Enabled"] == 0
     for options in ({"confirm": True}, {"test": True}, {"settings": {"pipe_name": PIPE.upper()}}):
         same = reconcile(**options)
-        assert same["result"] and not same["changes"] and not same["applied"]
+        assert same["result"] and not same["changes"] and same["status"] == "noop"
         assert not same["restart_required"] and not same["rollback"]
     assert reg.handles == [TCP, NP] and len(reg.writes) == 2
     assert module.set_protocol_settings(**changed["rollback"], confirm=True)["result"]
@@ -180,7 +180,7 @@ def test_preflight_both_handles_before_first_write(reg, fault):
 
     reg.OpenKey = intercept
     failed = reconcile(confirm=True)
-    assert not failed["result"] and failed["applied"] is False and not reg.writes
+    assert not failed["result"] and failed["status"] == "failed" and not reg.writes
     assert TCP in reg.handles and "secret" not in str(failed)
 
 
@@ -202,10 +202,10 @@ def test_uncertain_write_stops_without_replay(reg, fault):
 
     reg.SetValueEx = intercept
     failed = reconcile(confirm=True)
-    assert not failed["result"] and failed["applied"] is None
+    assert not failed["result"] and failed["status"] == "uncertain"
     assert failed["restart_required"] is None and not failed["changes"]
     assert failed["planned_changes"] and failed["rollback"]
-    assert "secret" not in str(failed) and "Unverified" in failed["error"]
+    assert "secret" not in str(failed) and "Unverified" in failed["error"]["message"]
     assert len(reg.writes) == (2 if fault == "final" else 1)
 
 
@@ -250,7 +250,7 @@ def test_malformed_registration_has_specific_failure(reg, monkeypatch, bad):
         {"name": "ERP", "instance_id": bad},
     ])
     failed = reconcile(confirm=True)
-    assert not failed["result"] and "instance ID" in failed["error"]
+    assert not failed["result"] and "instance ID" in failed["error"]["message"]
     assert not reg.handles and not reg.writes and "secret" not in str(failed)
 
 
@@ -265,3 +265,43 @@ def test_state_example_binds_without_dispatch():
     kwargs = {key: value for entry in args for key, value in entry.items()}
     bound = inspect.signature(state.protocol_settings).bind("erp-network", **kwargs)
     assert bound.arguments["confirm"] is False and bound.arguments["settings"] == SETTINGS
+
+
+def test_read_settings_and_previews(reg):
+    info = module.info("ERP", include_settings=True)
+    assert info["result"] and info["exists"]
+    item = info["item"]
+    assert item["scope"] == {"instance_name": "ERP"} and item["id"] == {"instance_id": IDENT}
+    settings = item["settings"]
+    assert module.plan(settings, **item["scope"])["status"] == "noop"
+    props = {key: settings[key] for key in ("keep_alive_ms", "pipe_name")}
+    assert reconcile(settings=props, test=True)["status"] == "noop"
+    preview = reconcile(test=True)
+    assert preview["status"] == "planned" and preview["changes"] == {}
+    assert preview["plan"] == module.plan(SETTINGS, "ERP")["plan"]
+    assert not reg.handles and not reg.writes
+
+
+def test_second_write_failure_keeps_verified_prefix(reg):
+    write = reg.SetValueEx
+    attempts = []
+
+    def fail_second(*args):
+        attempts.append(args[1])
+        if len(attempts) == 2:
+            raise PermissionError("private-marker")
+        write(*args)
+
+    reg.SetValueEx = fail_second
+    reply = reconcile(confirm=True)
+    assert reply["status"] == "uncertain" and reply["result"] is False
+    assert reply["changes"] == {"tcp": {"keep_alive_ms": {"old": 30000, "new": 45000}}}
+    assert attempts == ["KeepAlive", "PipeName"] and "private-marker" not in repr(reply)
+
+
+def test_invalid_input_never_reads_registry(reg, monkeypatch):
+    monkeypatch.setattr(_discovery, "discover_instances", lambda: pytest.fail("registry read"))
+    assert reconcile(settings={"keep_alive_ms": False}, test=True)["status"] == "failed"
+    bad = {"IP1": {"ip_address": "192.0.2.1", "enabled": None}}
+    assert module.set_tcp_bindings(bad, IDENT, "ERP", confirm=True)["status"] == "failed"
+    assert module.plan({"bindings": bad}, "ERP")["status"] == "failed"

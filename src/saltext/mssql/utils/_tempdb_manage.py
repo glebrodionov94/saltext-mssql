@@ -129,17 +129,19 @@ def _stable(files):
             for name, item in files.items()}
 
 
-def apply(conn, instance_name, reader, before, delta, changes):
+def apply(conn, instance_name, reader, before, delta, changes, status):
     expected = _stable(before)
     for name, fields in delta.items():
         for key, diff in fields.items():
             item = expected[name]
             value = diff["new"]
+            status.update(phase="write", uncertain=True)
             failed = False
             try:
                 _modify(conn, instance_name, item, key, value)
             except Exception:
                 failed = True
+            status["phase"] = "verify"
             after = snapshot(conn, instance_name, reader)
             if key == "size_mb":
                 item.update(configured_size_mb=value, current_size_mb=value)
@@ -147,9 +149,11 @@ def apply(conn, instance_name, reader, before, delta, changes):
                 item.update(growth_mb=value, growth_percent=None)
             if _stable(after) != expected:
                 raise Refusal("Tempdb readback mismatch")
-            changes.setdefault(name, {})[key] = diff
             if failed:
+                status["observed"] = {name: {key: diff}}
                 raise Refusal("Unconfirmed tempdb operation")
+            changes.setdefault(name, {})[key] = diff
+            status["uncertain"] = False
 
 
 def check_rows(rows):
@@ -162,3 +166,29 @@ def check_rows(rows):
                 or row["max_size"] < -1
                 or 0 < row["max_size"] < row["current_pages"]):
             raise Refusal("Invalid tempdb file metadata")
+
+
+def projection(files, instance):
+    """Never turn runtime growth, fractional pages or a percentage into a size request."""
+    settings, omitted = {}, {}
+    if (len({item["name"].casefold() for item in files}) != len(files)
+            or len({item["file_id"] for item in files}) != len(files)):
+        return {"settings": {}, "omitted": {"files": "ambiguous"}}
+    for item in files:
+        name = item["name"]
+        for field in ("size_mb", "growth_mb"):
+            value = item["configured_size_mb" if field == "size_mb" else field]
+            if value is None:
+                reason = "percent"
+            elif not value.is_integer():
+                reason = "fractional_mib"
+            else:
+                try:
+                    validate({name: {field: int(value)}}, instance, False, True)
+                except Refusal:
+                    reason = "unsupported"
+                else:
+                    settings.setdefault(name, {})[field] = int(value)
+                    continue
+            omitted.setdefault(name, {})[field] = reason
+    return {"settings": {"files": settings} if settings else {}, "omitted": omitted}

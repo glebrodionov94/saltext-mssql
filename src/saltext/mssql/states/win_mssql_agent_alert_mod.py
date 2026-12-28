@@ -1,6 +1,7 @@
 """Manage local SQL Agent event alerts."""
 
-from saltext.mssql.utils._agent_state import apply_agent_state as _apply
+from saltext.mssql.utils import _agent_plans
+from saltext.mssql.utils import _operation
 
 __virtualname__ = "win_mssql_agent_alert"
 _FUNCTION = "win_mssql_agent.manage_alert"
@@ -14,10 +15,10 @@ def __virtual__():
 
 def present(name, instance_name="MSSQLSERVER", severity=None, message_id=None, enabled=None):
     """Ensure an event alert exists with exactly one selector."""
-    return _apply(
-        name,
+    test = __opts__.get("test", False)
+    reply = _agent_plans.submit(
         __salt__[_FUNCTION],
-        __opts__,
+        test,
         "present",
         name=name,
         instance_name=instance_name,
@@ -25,16 +26,18 @@ def present(name, instance_name="MSSQLSERVER", severity=None, message_id=None, e
         message_id=message_id,
         enabled=enabled,
     )
+    return _operation.state(name, reply, test)
 
 
 def absent(name, instance_name="MSSQLSERVER", allow_drop=False):
     """Remove an event alert and its associated notifications with explicit consent."""
-    return _apply(
-        name,
+    test = __opts__.get("test", False)
+    reply = _agent_plans.submit(
         __salt__[_FUNCTION],
-        __opts__,
+        test,
         "absent",
         allow_drop,
         name=name,
         instance_name=instance_name,
     )
+    return _operation.state(name, reply, test)

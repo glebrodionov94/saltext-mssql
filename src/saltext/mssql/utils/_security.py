@@ -4,6 +4,7 @@ import datetime
 import re
 from typing import NamedTuple
 
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils._sql import quote_identifier
 
 
@@ -101,6 +102,8 @@ def login_plan(name, row, options):
     actual = ("sql" if row["type"] == "S" else "windows") if row else kind or "windows"
     if kind and actual != kind:
         raise Refusal("Cannot change login type")
+    if actual != "sql" and options.get("password_profile") is not None:
+        raise Refusal("Password and policy require SQL logins")
     defaults = {"default_database": "master", "check_policy": True, "check_expiration": False}
     columns = {"default_database": "default_database_name", "check_policy": "is_policy_checked",
                "check_expiration": "is_expiration_checked"}
@@ -122,6 +125,7 @@ def login_plan(name, row, options):
         else:
             if actual != "sql" or type(new) is not bool:
                 raise Refusal("Policy and expiration require SQL logins and boolean values")
+            old = _bit(old)
             literal = "ON" if new else "OFF"
         values[key] = new
         if old is None:
@@ -132,6 +136,8 @@ def login_plan(name, row, options):
     if actual == "sql" and values["check_expiration"] and not values["check_policy"]:
         raise Refusal("Disabling policy requires expiration off; manage both explicitly")
     if not row:
+        if actual == "windows":
+            values = {"default_database": values["default_database"]}
         # Only the CREATE boundary may retrieve a password, never the plan.
         return [("created", {"name": name, "login_type": actual, **values}, None)]
     if not changes:
@@ -163,7 +169,7 @@ def user_plan(query, name, row, options, identities, created):
         sql += f" FOR LOGIN {ident(login)}" if login is not None else " WITHOUT LOGIN"
         if schema is not None:
             sql += f" WITH DEFAULT_SCHEMA = {ident(schema)}"
-        return [("created", {"name": name, "login": login, "schema": schema}, sql)]
+        return [("created", {"name": name, "login_name": login, "default_schema": schema}, sql)]
     changes = {}
     clauses = []
     if login is not None and row["login_name"] != login:
@@ -173,7 +179,7 @@ def user_plan(query, name, row, options, identities, created):
             # SQL Server can implicitly rename a Windows principal on remap.
             clauses.append(f"NAME = {ident(name)}")
         clauses.append(f"LOGIN = {ident(login)}")
-        changes["login"] = {"old": row["login_name"], "new": login}
+        changes["login_name"] = {"old": row["login_name"], "new": login}
     if schema is not None and row["default_schema_name"] != schema:
         clauses.append(f"DEFAULT_SCHEMA = {ident(schema)}")
         changes["default_schema"] = {"old": row["default_schema_name"], "new": schema}
@@ -271,11 +277,10 @@ def role_plan(query, name, row, database, options, noun, identities):
                 continue
             todo.append((f"{action.lower()}:{member}", {"member": member, "present": action == "ADD"},
                          f"ALTER {noun} {ident(name)} {action} MEMBER {ident(member)}"))
-    if exact:
-        if len({member.casefold() for member in seen}) != len(seen):
-            raise Refusal("Ambiguous role member spelling")
-        if direct_members(query, row, database) != members:
-            raise Refusal("Direct membership changed during planning")
+    if len({member.casefold() for member in seen}) != len(seen):
+        raise Refusal("Ambiguous role member spelling")
+    if exact and direct_members(query, row, database) != members:
+        raise Refusal("Direct membership changed during planning")
     return todo
 
 
@@ -300,6 +305,84 @@ _FIELDS = {
     "database_role": _ROLE_OPTIONS,
 }
 _NOUN = {"login": "LOGIN", "user": "USER", "server_role": "SERVER ROLE", "database_role": "ROLE"}
+
+
+def requested(kind, settings, action, password_profile, allow_drop, allow_remap, allow_remove, exact):
+    """Keep operation authorizations out of reusable principal settings."""
+    if not isinstance(kind, str) or kind not in _FIELDS or not isinstance(settings, dict):
+        raise Refusal("Invalid principal kind or settings mapping")
+    if any(type(value) is not bool for value in (allow_drop, allow_remap, allow_remove, exact)):
+        raise Refusal("Principal operation flags must be booleans")
+    if action not in ("present", "absent", "enabled", "disabled", "membership"):
+        raise Refusal("Unknown principal action")
+    if action == "absent":
+        if settings or password_profile is not None or allow_remap or allow_remove or exact:
+            raise Refusal("Removal does not accept settings or unrelated controls")
+        return {"absent": True, "allow_drop": allow_drop}
+    if (allow_drop or (allow_remap and kind != "user")
+            or ((allow_remove or exact) and not kind.endswith("_role"))
+            or (password_profile is not None and kind != "login")):
+        raise Refusal("Unrelated principal operation controls")
+    if action in ("enabled", "disabled"):
+        if kind != "login" or settings or password_profile is not None:
+            raise Refusal("Enable or disable an existing login separately")
+        return {"enabled": action == "enabled"}
+    if action == "membership" and (not kind.endswith("_role") or not settings or exact or "owner" in settings):
+        raise Refusal("Expected direct role membership settings only")
+    allowed = _FIELDS[kind] - {"password_profile", "enabled", "allow_remap", "allow_remove", "membership_only", "exact"}
+    if settings.keys() - allowed:
+        raise Refusal("Unknown principal setting")
+    options = dict(settings)
+    seen = set()
+    for key, value in settings.items():
+        if key in ("members", "remove_members"):
+            if not isinstance(value, (list, tuple)):
+                raise Refusal("Members must be lists")
+            for member in value:
+                ident(member)
+                if member.casefold() in seen:
+                    raise Refusal("Ambiguous or duplicate membership")
+                seen.add(member.casefold())
+        elif key in ("check_policy", "check_expiration"):
+            if type(value) is not bool:
+                raise Refusal("Policy and expiration require boolean values")
+        elif key == "login_type":
+            if not isinstance(value, str) or value.lower() not in ("windows", "sql"):
+                raise Refusal("login_type must be windows or sql")
+        else:
+            ident(value)
+    if kind == "login":
+        if password_profile is not None:
+            ident(password_profile)
+            options["password_profile"] = password_profile
+        if settings.get("login_type", "").lower() == "windows" and (
+                {"check_policy", "check_expiration"} & settings.keys() or password_profile is not None):
+            raise Refusal("Password and policy require SQL logins")
+        if settings.get("check_expiration") and settings.get("check_policy") is False:
+            raise Refusal("Expiration requires policy")
+    elif kind == "user":
+        options["allow_remap"] = allow_remap
+    else:
+        if exact and ("members" not in settings or "remove_members" in settings):
+            raise Refusal("Exact membership requires members and excludes remove_members")
+        options.update(allow_remove=allow_remove, exact=exact, membership_only=action == "membership")
+    return options
+
+
+def record(delta, key, diff):
+    """Add one planned or independently verified principal step."""
+    if key in ("created", "removed"):
+        delta["exists"] = {"old": key == "removed", "new": key == "created"}
+        if key == "created":
+            for field, value in diff.items():
+                if field != "name" and value is not None:
+                    delta[field] = {"old": None, "new": value}
+    elif key == "updated":
+        delta.update(diff)
+    elif key.startswith(("add:", "drop:")):
+        delta.setdefault("members", {})[diff["member"]] = {"old": not diff["present"], "new": diff["present"]}
+    else:
+        delta[key] = diff
 
 
 def plan(query, name, kind, database, options, identities, *, created=False):
@@ -356,14 +439,55 @@ def plan(query, name, kind, database, options, identities, *, created=False):
 def state(salt, opts, name, kind, instance_name, database=None, **options):
     """Route preview and apply through the same confirmed execution boundary."""
     test = opts.get("test", False)
-    result = salt["win_mssql_security.manage_principal"](
-        name, kind, database=database, options=options, instance_name=instance_name,
-        test=test, confirm=test is False,
-    )
-    changes = result["changes"]
-    ok = result["result"]
-    message = "Principal already in desired state"
-    if changes:
-        message = "Principal would change" if test else "Principal changes verified"
-    return {"name": name, "result": None if ok and test and changes else ok,
-            "changes": changes, "comment": result.get("error", message)}
+    if type(test) is not bool:
+        return dict(name=name, result=False, changes={}, comment="test must be a boolean")
+    try:
+        reply = salt["win_mssql_security.manage_principal"](
+            name, kind, database=database, instance_name=instance_name,
+            test=test, confirm=not test, **options,
+        )
+    except Exception:
+        return dict(name=name, result=False, changes={}, comment="Principal operation failed; inspect before retrying")
+    return _operation.state(name, reply, test)
+
+
+def settings(kind, row):
+    """Project present options only, never infer authority or exact membership."""
+    mapped = row.pop("mapped_type", None)
+    try:
+        ident(row["name"])
+        if kind == "role":
+            ident(row["owner"])
+            return {"owner": row["owner"]}
+        if kind == "login":
+            row["enabled"] = not _bit(row["is_disabled"])
+            ident(row["default_database_name"])
+            sql = row["login_type"] == "SQL_LOGIN"
+            if not sql and row["login_type"] not in ("WINDOWS_LOGIN", "WINDOWS_GROUP"):
+                return None
+            result = {"login_type": "sql" if sql else "windows",
+                      "default_database": row["default_database_name"]}
+            if sql:
+                result.update(check_policy=_bit(row["is_policy_checked"]),
+                              check_expiration=_bit(row["is_expiration_checked"]))
+                if result["check_expiration"] and not result["check_policy"]:
+                    return None
+            return result
+        auth, login = row["authentication_type"], row["login_name"]
+        expected = {"SQL_USER": (1, "S"), "WINDOWS_USER": (3, "U"), "WINDOWS_GROUP": (3, "G")}
+        if type(auth) is not int:
+            return None
+        if login is None:
+            if auth != 0 or row["user_type"] != "SQL_USER":
+                return None
+        else:
+            ident(login)
+            if expected.get(row["user_type"]) != (auth, mapped):
+                return None
+        result = {"login_name": login} if login is not None else {}
+        if row["default_schema_name"] is not None:
+            ident(row["default_schema_name"])
+            result["default_schema"] = row["default_schema_name"]
+        return result
+    except (Refusal, KeyError):
+        return None

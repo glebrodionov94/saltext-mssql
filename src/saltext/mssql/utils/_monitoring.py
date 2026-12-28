@@ -5,6 +5,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from decimal import Decimal
 from threading import BoundedSemaphore
+from time import perf_counter
+
+from saltext.mssql.utils._sql import execute_query
 
 from saltext.mssql.utils import _connection, _health
 
@@ -33,17 +36,18 @@ def _policy(name, config, defaults):
         opts.update(item)
     if opts["beacon_module"] != name:
         raise ValueError("Invalid beacon module")
-    for key, pattern in (("instance_name", r"[A-Za-z_][A-Za-z0-9_$]{0,15}"),
-                         ("_beacon_name", r"[A-Za-z0-9_-]{1,64}")):
-        if not isinstance(opts[key], str) or not re.fullmatch(pattern, opts[key]):
-            raise ValueError(f"Invalid {key}")
+    _connection._local_server(opts["instance_name"])
+    label = opts["_beacon_name"]
+    if not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", label):
+        raise ValueError("Invalid _beacon_name")
     if type(opts["interval"]) is not int or not 1 <= opts["interval"] <= 86400:
         raise ValueError("Invalid interval")
     return opts
 
 
 def history_options(name, config, **defaults):
-    """Validate Salt metadata and policy for synchronous history readers."""
+    """Validate Salt metadata and policy for background probes."""
+    defaults.update(timeout=5)
     opts = _policy(name, config, defaults)
     for key, default in defaults.items():
         value = opts[key]
@@ -51,6 +55,8 @@ def history_options(name, config, **defaults):
             raise ValueError(f"Expected boolean {key}")
         if type(default) is int and (type(value) is not int or value < 1):
             raise ValueError(f"Expected positive integer {key}")
+    if opts["timeout"] > 30:
+        raise ValueError("Invalid timeout")
     database = opts.get("database_name")
     if database is not None and (not isinstance(database, str) or not database.strip()
                                  or len(database) > 128 or "\0" in database):
@@ -114,6 +120,50 @@ _POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mssql-monitor")
 _SLOTS = BoundedSemaphore(16)
 
 
+_S3 = """
+    SELECT TOP (1000) bs.backup_finish_date, LEFT(bmf.physical_device_name, 5) AS device_prefix
+    FROM msdb.dbo.backupset AS bs
+    LEFT JOIN msdb.dbo.backupmediafamily AS bmf ON bs.media_set_id = bmf.media_set_id
+"""
+
+
+def _read_probe(conn, kind, opts, started):
+    if kind == "connection":
+        rows = execute_query(conn, "SELECT CAST(1 AS int) AS connected")["rows"]
+        return {"result": True, "connected": rows == [{"connected": 1}],
+                "latency_ms": round((perf_counter() - started) * 1000, 2)}
+    database = opts["database_name"]
+    if kind == "backup":
+        sql, params = _health.backup_freshness_query(database)
+        rows = execute_query(conn, sql, params)["rows"]
+        return {"result": True, "databases": rows}
+    params = () if database is None else (database,)
+    clause = " WHERE bs.database_name = ?" if params else ""
+    rows = execute_query(conn, _S3 + clause + " ORDER BY bs.backup_finish_date DESC", params)["rows"]
+    return {"result": True, "backups": rows}
+
+
+def read_sample(kind, opts, context, salt):
+    """Return (ready, observation); failed reads never expose provider exceptions."""
+    key = f"mssql.probe:{kind}:{opts['_beacon_name']}:{opts['instance_name']}"
+    entry = context.setdefault(key, {})
+    if entry.get("policy") != opts:
+        entry.clear()
+        entry["policy"] = opts
+    future = entry.get("future")
+    if future is not None and not future.done():
+        return False, None
+    ready = "future" in entry
+    result = {}
+    if future is not None:
+        try:
+            result = future.result()
+        except Exception:
+            pass  # Never log driver or connection details.
+    entry["future"] = _submit(kind, opts, salt)
+    return ready or entry["future"] is None, result
+
+
 def _sample(kind, opts, pillar):
     sql = _QUERIES.get(kind)
     names = opts.get("databases", ())
@@ -131,9 +181,12 @@ def _sample(kind, opts, pillar):
                  THROW 50000, 'Monitoring permission required', 1;
                  """ + sql
     timeout = opts["timeout"]
+    started = perf_counter()
     with closing(_connection.connect(instance_name=opts["instance_name"], pillar=pillar,
                                      timeout=timeout)) as conn:
         conn.timeout = timeout
+        if kind in ("connection", "backup", "s3"):
+            return _read_probe(conn, kind, opts, started)
         with closing(conn.cursor()) as cursor:
             if kind in _health.CHECKS:
                 return {"instance": _health.read(cursor, kind, opts)}
@@ -164,7 +217,15 @@ def _submit(kind, opts, salt):
         return None
     try:
         name = opts["instance_name"]
-        root = _connection.read_root(salt["pillar.get"])
+        from functools import partial
+        from inspect import signature
+
+        get = salt["pillar.get"]
+        # Salt 3008 masks even the authentication mode in a beacon context.
+        # Only the internal connection resolver may see the resolved profile.
+        if "unmask" in signature(get).parameters:
+            get = partial(get, unmask=True)
+        root = _connection.read_root(get)
         pillar = _connection.profile_snapshot(root, name)
         future = _POOL.submit(_sample, kind, opts, pillar)
     except Exception:
