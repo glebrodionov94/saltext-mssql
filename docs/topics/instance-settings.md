@@ -113,13 +113,14 @@ operations_mail:
   win_mssql_database_mail.managed:
     - name: Operations
     - profile_name: OpsProfile
-    - email_address: ops@example.org
-    - display_name: SQL Operations
-    - reply_to_address: dba@example.org
-    - mail_server_name: smtp.example.org
-    - tcp_port: 587
-    - enable_ssl: true
-    - use_default_credentials: true
+    - settings:
+        email_address: ops@example.org
+        display_name: SQL Operations
+        reply_to_address: dba@example.org
+        mail_server_name: smtp.example.org
+        tcp_port: 587
+        enable_ssl: true
+        use_default_credentials: true
     - require:
       - win_mssql_configuration: enable_database_mail
 ```

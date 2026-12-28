@@ -83,10 +83,9 @@ class InstanceIntegrationTests(unittest.TestCase):
         options = dict(profile_name=self.name + "Profile", instance_name=_INSTANCE)
         before = mail_api.info(self.name, **options)
         self.assertTrue(before["result"], before)
-        self.assertIsNone(before["account"])
-        self.assertIsNone(before["profile"])
+        self.assertIs(before["exists"], False)
+        self.assertIsNone(before["item"])
         self.addCleanup(self._cleanup, mail, **options)
-        self._apply(mail.managed, email_address="test@example.invalid",
-                    mail_server_name="smtp.example.invalid", **options)
-        self._apply(mail.managed, email_address="test@example.invalid",
-                    mail_server_name="smtp.example.invalid", display_name="Test", **options)
+        settings = dict(email_address="test@example.invalid", mail_server_name="smtp.example.invalid")
+        self._apply(mail.managed, settings=settings, **options)
+        self._apply(mail.managed, settings=dict(settings, display_name="Test"), **options)

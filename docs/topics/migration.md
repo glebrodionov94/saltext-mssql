@@ -38,7 +38,8 @@ fabrikam_database:
   win_mssql_database.present:
     - name: Fabrikam
     - instance_name: DSC
-    - compatibility_level: 130
+    - settings:
+        compatibility_level: 130
 ```
 
 Save the example as `migration/fabrikam.sls` under the approved file root.

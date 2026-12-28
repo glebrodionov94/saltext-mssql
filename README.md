@@ -128,7 +128,8 @@ lab_database:
   win_mssql_database.present:
     - name: SaltLab_Example
     - instance_name: MSSQLSERVER
-    - compatibility_level: 150
+    - settings:
+        compatibility_level: 150
 ```
 
 Render first. Check that the only state targets the approved instance and
