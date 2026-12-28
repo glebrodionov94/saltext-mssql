@@ -55,6 +55,12 @@ class ReplicationTests(unittest.TestCase):
             self.answers.append(("MSdistpublishers", pubs if pubs is not None else ([_PUB] if stage == 3 else [])))
 
     def query(self, conn, sql, params):
+        data = self.answer(conn, sql, params)
+        default = _PUB if "MSdistpublishers" in sql else _DB
+        data["columns"] = list(data["rows"][0] if data["rows"] else default)
+        return data
+
+    def answer(self, conn, sql, params):
         self.queries.append(sql)
         if "MSsubscriptions" in sql:
             return {"rows": [{"dependencies": self.dependencies}]}
@@ -74,6 +80,39 @@ class ReplicationTests(unittest.TestCase):
     def stages(self, *stages):
         for stage in stages:
             self.data(stage)
+
+    def test_missing_result_set(self):
+        with patch.object(rep, "execute_query", return_value={"rows": [], "columns": []}):
+            with self.assertRaises(rep.ReplicationError):
+                rep._rows(None, "SELECT name FROM sys.databases")
+
+    def test_progress(self):
+        self.stages(0, 0, 1, 1)
+        self.cursor.execute.side_effect = [None, RuntimeError(_SECRET)]
+        result = api.manage(working_directory=_PATH, confirm=True)
+        self.assertFalse(result["result"])
+        self.assertEqual(result["progress"]["verified"], ["sp_adddistributor"])
+        self.assertEqual(len(result["progress"]["attempted"]), 2)
+        self.assertNotIn(_SECRET, str(result))
+
+    def test_lost_publisher_description(self):
+        self.stages(2, 2, 1, 1, 0)
+
+        def query(conn, sql, params):
+            data = self.query(conn, sql, params)
+            if "MSdistpublishers" in sql:
+                data["columns"] = []
+            return data
+
+        with patch.object(rep, "execute_query", query):
+            self.assertFalse(state.absent("ERP", allow_drop=True)["result"])
+        self.cursor.execute.assert_not_called()
+
+    def test_reuse_settings(self):
+        self.stages(3, 3)
+        fields = api.info()["settings"]
+        self.assertEqual(api.manage(**fields, test=True)["changes"], {})
+        self.cursor.execute.assert_not_called()
 
     def test_external_failures_never_reach_returns(self):
         self.connect.side_effect = ValueError(_SECRET)
@@ -303,6 +342,8 @@ class ReplicationTests(unittest.TestCase):
         self.assertIs(result["result"], False)
         self.assertEqual(result["changes"], {"completed": ["sp_adddistributor"]})
         self.assertIn("permission_denied", result["comment"])
+        self.assertEqual(result["status"], "permission_denied")
+        self.assertEqual(result["progress"]["verified"], ["sp_adddistributor"])
         self.assertIn("sp_adddistributiondb", result["comment"])
         self.assertNotIn(_SECRET, str(result))
         self.assertEqual(self.cursor.execute.call_count, 2)
@@ -468,10 +509,10 @@ class ReportTests(unittest.TestCase):
             [{"installed": 1, "distribution server": _SERVER}], [{"installed": 1}],
             [{"name": "a]b", "is_distributor": 1}], [{"name": "peer"}],
             [{"publication": "orders"}], [{"subscriber_db": "copy"}],
-            [{"runstatus": 2, "age_seconds": 10, "lag_ms": 43},
-             {"runstatus": 3, "age_seconds": 901, "lag_ms": None},
-             {"runstatus": 6, "age_seconds": 20, "lag_ms": None},
-             {"runstatus": None, "age_seconds": None, "lag_ms": None}], [], [], [],
+            [dict(runstatus=status, sampled_at="2026-01-01T10:00:00", lag_ms=lag,
+                  event_time="2026-01-01T" + stamp if stamp else None)
+             for status, stamp, lag in [(2, "09:59:50", 43), (3, "09:44:59", None),
+                                        (6, "09:59:40", None), (None, None, None)]], [], [], [],
         ]
         data = api.report()
         self.assertEqual(data["status"], "configured")
@@ -487,6 +528,20 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn("peer", sql)
         self.assertNotIn("password", sql.lower())
         self.connect.assert_called_once()
+
+    def test_bad_history(self):
+        for bad in (dict(runstatus=2, event_time="bad", sampled_at="bad"), {},
+                    dict(runstatus=2, event_time="2026-01-01", sampled_at="2026-01-01T10:00:00"),
+                    dict(runstatus=2, event_time="2026-01-01T09:30:00", sampled_at="2026-01-01")):
+            self.rows.side_effect = [
+                [{"observed_at_utc": "now", "is_admin": 1, "unsafe_link": 0}], self.status,
+                [{"installed": 1}], [_DB], [], [{"publication": "orders"}], [], [bad], [], [], [],
+            ]
+            data = api.report()
+            self.assertEqual(data["status"], "partial")
+            self.assertTrue(data["publications"])
+            self.assertEqual(data["issues"][0]["section"], "distribution")
+            self.assertFalse(data["agents"])
 
     def test_partial(self):
         self.rows.side_effect = [[{"observed_at_utc": "now", "is_admin": 0}],

@@ -7,6 +7,18 @@ or a service automatically.
 
 ## Local replication distribution
 
+For a dedicated trusted Publisher with a validated local path, pass the
+`settings` returned by `info` as named arguments to `manage` on the same
+instance. No profile or password is exported. A missing SQL result set does
+not prove an empty catalog. In `report`, malformed agent timestamps or status
+fields invalidate that section: inspect `status: partial` and `issues` even
+when `result` is true. Other sections remain available.
+
+For changes, execution `progress.delta` records planned old/new values.
+Compare `progress.planned`, `attempted`, `completed` and `verified` by
+procedure name. Only `verified` includes the metadata check; do not replay
+an attempted procedure automatically after a failure.
+
 This initial port of SqlReplication manages a single dedicated local
 Distributor, its distribution database and the local Publisher registration.
 Publications, articles, subscriptions and remote Distributors are outside scope.

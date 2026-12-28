@@ -25,6 +25,23 @@ class AuditTests(unittest.TestCase):
                          is_admin=1)
         self.read.return_value = self.data
 
+    def test_present_shape(self):
+        spec = dict(name="Spec", scope="server", database=None, actions=["FAILED_LOGIN_GROUP"],
+                    enabled=True, target="Trail", guid="guid", individual=False)
+        self.data["items"] = [self.item, spec]
+        for args in (dict(actions=[]), dict(target=7), dict(actions=["INVALID"])):
+            self.assertFalse(state.present("Spec", scope="server", **args)["result"])
+        self.assertFalse(state.present("Trail", target="relative")["result"])
+        self.assertTrue(state.present("Spec", scope="server")["result"])
+        self.write.assert_not_called()
+
+    def test_progress(self):
+        self.data["items"] = [self.item]
+        result = api.manage("Trail", target="D:/New", allow_change=True, test=True)
+        self.assertEqual(result["progress"]["planned"], ["disable", "alter", "enable"])
+        self.assertEqual(result["progress"]["attempted"], [])
+        self.assertEqual(result["progress"]["delta"]["target"]["old"], self.item["target"])
+
     def test_preview_and_apply(self):
         self.assertIsNone(state.present("Trail", target="C:/Logs")["result"])
         self.write.assert_not_called()

@@ -44,7 +44,14 @@ SalesChanges:
       - win_mssql_audit: Trail
 ```
 
-`present` creates missing resources but preserves existing settings. `managed`
+`present` creates missing resources but preserves existing settings. Even on
+an existing object it validates the shape of explicit targets and action lists.
+Omitting creation fields is valid for an existing object; `actions: []` is not.
+Execution `progress.delta` describes planned old/new values. Compare `planned`,
+`attempted`, `completed` and `verified` in `progress`: only `verified` includes
+successful catalog readback. On `error_code: unknown_outcome` inspect the
+actual resource before retrying. No filter expression is included.
+ `managed`
 compares the directory or audit reference, enabled flag and unordered group set.
 Database groups: `DATABASE_OBJECT_ACCESS_GROUP`, `DATABASE_OBJECT_CHANGE_GROUP`,
 `DATABASE_PRINCIPAL_CHANGE_GROUP`, `SCHEMA_OBJECT_ACCESS_GROUP`,

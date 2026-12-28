@@ -117,8 +117,10 @@ def reconcile(conn, name, guid, desired, allow_change, test):
         return dict(result=True, changes={}, comment="Audit options already satisfied")
     if allow_change is not True:
         raise Refusal("Changing audit options requires allow_change=True")
+    progress = dict(identity=dict(name=name, guid=current["guid"]), planned=["alter"],
+                    attempted=[], completed=[], verified=[], delta=changes)
     if test:
-        return dict(result=None, changes=changes, comment="Audit options preview")
+        return dict(result=None, changes=changes, progress=progress, comment="Audit options preview")
     sql = f"ALTER SERVER AUDIT {quote_identifier(name)}"
     files = []
     if "max_size_mb" in changes:
@@ -136,10 +138,14 @@ def reconcile(conn, name, guid, desired, allow_change, test):
     if read(conn, name) != current:
         raise Refusal("Audit identity or options changed before ALTER")
     try:
+        progress["attempted"].append("alter")
         execute(conn, sql)
+        progress["completed"].append("alter")
         if read(conn, name) == {**current, **desired}:
-            return dict(result=True, changes=changes, comment="Verified disabled FILE audit options")
+            progress["verified"].append("alter")
+            return dict(result=True, changes=changes, progress=progress, comment="Verified disabled FILE audit options")
     except Exception:
         pass
     return dict(result=False, changes={"attempted": sorted(changes)},
+                error_code="unknown_outcome", progress=progress,
                 error="Audit change or verification failed; inspect before retrying")

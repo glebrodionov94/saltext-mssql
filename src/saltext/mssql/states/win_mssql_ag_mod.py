@@ -1,5 +1,6 @@
 """Manage a WSFC group and its local primary replica."""
 
+from saltext.mssql.utils import _ha
 from saltext.mssql.utils._ha_state import apply as _apply
 
 __virtualname__ = "win_mssql_ag"
@@ -71,9 +72,12 @@ def joined(name, instance_name="MSSQLSERVER"):
 
 def ready(name, instance_name="MSSQLSERVER", role=None, retry_count=30, retry_interval=5):
     """Wait for WSFC visibility or a local role. Preview performs just one read."""
-    preview = bool(__opts__.get("test"))
+    preview = __opts__.get("test", False)
     ret = {"name": name, "result": False, "changes": {}, "comment": ""}
     try:
+        if type(preview) is not bool:
+            raise ValueError
+        _ha.number(retry_count, "retry_count", 1, 3600)
         status = __salt__["win_mssql.wait_for_ag"](
             name,
             instance_name=instance_name,
@@ -87,6 +91,6 @@ def ready(name, instance_name="MSSQLSERVER", role=None, retry_count=30, retry_in
             ret.update(result=None, comment="Would wait for availability group")
         else:
             ret["comment"] = status["error"]
-    except Exception as exc:
-        ret["comment"] = str(exc)
+    except Exception:
+        ret["comment"] = "Local SQL Server operation failed; check the target before retrying"
     return ret

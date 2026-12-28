@@ -286,3 +286,16 @@ def test_conflicting_availability_modes_within_one_replica(api, caps, catalog):
     catalog[1]["availability_mode"] = "ASYNCHRONOUS_COMMIT"
     record(api, [caps], catalog)
     assert api.info("SalesAG")["result"] is False
+
+
+def test_routing_settings(api, caps, catalog):
+    for row in catalog:
+        row.update(routing_priority=None, read_only_replica_id=None)
+        if row["replica_id"] == "r3":
+            row["read_only_routing_url"] = None
+    unique = list({row["replica_id"]: dict(row, catalog_rows=3) for row in catalog}.values())
+    record(api, [caps], unique, [caps], unique)
+    snapshot = api.info("SalesAG")
+    settings = snapshot["settings"]
+    assert "read_only_routing_url" not in settings["replicas"]["SQL03"]
+    assert api.plan("SalesAG", settings)["status"] == "matched"

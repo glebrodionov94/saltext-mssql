@@ -178,6 +178,27 @@ sales_listener:
 
 ## Inspection and safeguards
 
+`win_mssql_ha.info` reports **local** visibility. For a replica, database or
+listener check `parent_exists` as well as `exists`: a missing local parent is
+not evidence of cluster-wide absence. An incomplete result set fails the read.
+On supported objects pass `settings` as `properties` to `win_mssql_ha.manage`
+with the same selectors and `test=True`. Group settings include the local
+replica; pre-2016 settings omit seeding mode. DHCP settings omit addresses.
+The endpoint state spells `state` as `endpoint_state`. Membership has no
+settings. The role and all other prerequisites still apply.
+
+`win_mssql_ag.ready` validates both retry arguments as integers from 1 to 3600
+before limiting preview to one probe. `restart_required` reports the current
+configuration/runtime mismatch. `restart_required_after` predicts the mismatch
+if the requested Always On setting were applied without a restart.
+
+Use exclusive administration. Before each AG statement the provider checks
+identity, role and the remaining plan, then guards existing IDs in the SQL
+batch. These checks are not a lock. Readback must retain earlier static IPs,
+even on port-only changes. Execution `progress` lists `planned`, `attempted`,
+`completed` and `verified` statement numbers starting at one. Only the last
+list proves readback. `delta` is the plan, not proof of rollback on failure.
+
 ```powershell
 salt-call --local win_mssql_ha.info group SalesAG
 salt-call --local win_mssql_ha.info replica SQL02 group=SalesAG

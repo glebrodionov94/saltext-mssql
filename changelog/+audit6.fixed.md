@@ -1,0 +1,1 @@
+Guard availability group identities and listener addresses across writes, reject incomplete HA and replication reads, and distinguish verified progress from attempted changes. Validate audit and readiness previews and expose reusable settings and restart projections.

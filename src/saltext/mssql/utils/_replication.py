@@ -57,9 +57,16 @@ def validate(database, working_directory, ensure, allow_drop):
     return ntpath.normpath(path)
 
 
-def _rows(conn, query, *params):
-    rows = execute_query(conn, query, params)["rows"]
-    return [{key.lower(): value for key, value in row.items()} for row in rows]
+def _rows(conn, query, *params, required=()):
+    data = execute_query(conn, query, params)
+    columns = data.get("columns") or []
+    names = {key.lower() for key in columns}
+    if (not columns or len(names) != len(columns) or not set(required).issubset(names)
+            or any(set(row) != set(columns) for row in data["rows"])):
+        raise ReplicationError("Incomplete replication result set")
+    # Report queries have a fixed projection. Never return unexpected columns.
+    return [{key.lower(): value for key, value in row.items()
+             if not required or key.lower() in required} for row in data["rows"]]
 
 
 def _one(conn, query):
@@ -181,7 +188,12 @@ def snapshot(conn, server, database):
         FROM sys.databases
         WHERE is_distributor = 1 OR name = ? OR is_published = 1 OR is_merge_published = 1
               OR source_database_id IS NOT NULL
-    """, database, database)
+    """, database, database, required=("name", "is_distributor", "state_desc", "is_published",
+                                      "is_merge_published", "target", "source_database_id",
+                                      "database_id", "create_date"))
+    if any(row[key] not in (0, 1) for row in dbs for key in (
+            "is_distributor", "is_published", "is_merge_published", "target")):
+        raise ReplicationError("Incomplete database flags")
     databases = [d for d in dbs if d["is_distributor"]]
     if len(databases) > 1:
         raise ReplicationError("Only a dedicated local distribution database is supported")
@@ -208,7 +220,8 @@ def snapshot(conn, server, database):
     publishers = _rows(conn, """
         SELECT name, distribution_db, security_mode, working_directory,
                publisher_type, third_party FROM msdb.dbo.MSdistpublishers ORDER BY name
-    """) if db else []
+    """, required=("name", "distribution_db", "security_mode", "working_directory",
+                   "publisher_type", "third_party")) if db else []
     local = [row for row in publishers if row["name"].casefold() == server.casefold()]
     if len(local) > 1:
         raise ReplicationError("Ambiguous Publisher metadata")
@@ -290,6 +303,37 @@ def _agent_sql(db, kind):
     """
 
 
+_REPORT_COLUMNS = {
+    "components": ("installed",),
+    "distributor": ("installed", "distribution server"),
+    "databases": ("name", "is_distributor", "is_published", "is_merge_published", "is_subscribed"),
+    "publishers": ("name", "distribution_db"),
+    "publications": ("publisher_id", "publisher_db", "publication_id", "publication", "publication_type"),
+    "subscriptions": ("publisher_id", "publisher_db", "publication_id", "subscriber_id",
+                      "subscriber_db", "subscription_type", "status", "agent_id"),
+}
+_AGENT_COLUMNS = ("id", "name", "publisher_id", "publisher_db", "publication", "runstatus",
+                  "event_time", "lag_ms", "sampled_at")
+
+
+def _local_time(value):
+    # SQL datetime from _sql.json_safe, never a date-only value or UTC instant.
+    if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?", value):
+        raise ReplicationError("Invalid local history timestamp")
+    return datetime.datetime.fromisoformat(value)
+
+
+def _history(row):
+    sample = _local_time(row["sampled_at"])
+    event = row["event_time"]
+    age = None if event is None else (sample - _local_time(event)).total_seconds()
+    status = row["runstatus"]
+    if status is not None and type(status) is not int:
+        raise ReplicationError("Invalid agent run status")
+    return {**{k: v for k, v in row.items() if k != "sampled_at"}, "age_seconds": age}
+
+
 def report(conn):
     stamp = _one(conn, _LINK_CHECK)
     issues = []
@@ -302,7 +346,15 @@ def report(conn):
             issues.append(dict(section=section, database=database, reason=reason))
 
         try:
-            rows = _rows(conn, sql)
+            rows = _rows(conn, sql, required=_REPORT_COLUMNS.get(section, _AGENT_COLUMNS))
+            if section not in _REPORT_COLUMNS:
+                rows = [_history(row) for row in rows]
+            if section == "databases":
+                for row in rows:
+                    if row["is_distributor"] not in (0, 1):
+                        raise ReplicationError("Invalid Distributor flag")
+                    if row["is_distributor"]:
+                        quote_identifier(row["name"])
         except Exception as exc:
             reason = failure_status(exc, components=section == "components")
             if reason == "missing_components":
@@ -367,12 +419,7 @@ def report(conn):
         for kind in ("distribution", "logreader", "snapshot", "merge"):
             for row in read(kind, _agent_sql(db, kind), name):
                 # DATEDIFF(second) counts boundaries and can overflow on old history.
-                sampled = row.pop("sampled_at", None)
-                age = row.get("age_seconds")
-                if sampled and row.get("event_time"):
-                    age = (datetime.datetime.fromisoformat(sampled)
-                           - datetime.datetime.fromisoformat(row["event_time"])).total_seconds()
-                row["age_seconds"] = age
+                age = row["age_seconds"]
                 result["agents"].append(dict(
                     row, kind=kind, distribution_db=name,
                     outcome=outcomes.get(row["runstatus"], "unknown"),

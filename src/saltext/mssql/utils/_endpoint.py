@@ -11,7 +11,7 @@ def _address(value):
     if value == "ALL":
         return value
     if not isinstance(value, str) or "%" in value:
-        raise ValueError("Use ALL or a literal IP address")
+        raise ha.Refusal("Use ALL or a literal IP address")
     address = ip_address(value)
     return "ALL" if address.is_unspecified else str(address)
 
@@ -37,14 +37,14 @@ _BROKER = "EXISTS (SELECT 1 FROM sys.dm_broker_connections)"
 
 def _require_unused(current):
     if current.get("in_use") != 0:
-        raise RuntimeError("Cannot exclude endpoint dependencies")
+        raise ha.Refusal("Cannot exclude endpoint dependencies")
 
 
 def _guard(current, disruptive, raw_address):
     # HA writes autocommit. Check the original snapshot in the DDL batch too.
     address = "IS NULL" if raw_address is None else "= " + ha.literal(raw_address)
     if not current.get("owner"):
-        raise RuntimeError("Cannot verify endpoint owner")
+        raise ha.Refusal("Cannot verify endpoint owner")
     dependencies = _BROKER if current["endpoint_type"] == "SERVICE_BROKER" else _MIRRORING
     unused = f"AND NOT {dependencies}" if disruptive else ""
     return f"""IF NOT EXISTS (
@@ -82,9 +82,12 @@ def read(conn, name, dropped_id=None, endpoint_type=None):
            LEFT JOIN sys.service_broker_endpoints b ON e.endpoint_id = b.endpoint_id
            WHERE {lookup}""",
         *params,
+        required=("name", "endpoint_id", "endpoint_type", "state", "port", "ip_address",
+                  "owner", "mirroring_role", "forwarding", "forwarding_size")
+                 + (("in_use",) if endpoint_type else ()),
     )
     if current is not None and current.get("name") != name:
-        raise RuntimeError("Cannot verify exact endpoint name")
+        raise ha.Refusal("Cannot verify exact endpoint name")
     return current
 
 
@@ -105,7 +108,7 @@ def plan(
     dropped_id = caps.get("_endpoint_dropped_id")
     current = read(conn, name, dropped_id, None if ensure == "info" else endpoint_type)
     if dropped_id is not None and current is not None and current.get("endpoint_id") != dropped_id:
-        raise RuntimeError("Another endpoint replaced the dropped endpoint")
+        raise ha.Refusal("Another endpoint replaced the dropped endpoint")
     raw_address = None
     if current is not None:
         raw_address = current["ip_address"]
@@ -113,29 +116,31 @@ def plan(
     result = ha.Plan(current)
     if ensure == "info":
         return result
+    if type(allow_disruption) is not bool:
+        raise ha.Refusal("allow_disruption must be a boolean")
     if endpoint_type not in _TYPES:
-        raise ValueError("endpoint_type must be DatabaseMirroring or ServiceBroker")
+        raise ha.Refusal("endpoint_type must be DatabaseMirroring or ServiceBroker")
     kind = _TYPES[endpoint_type]
     if current and current["endpoint_type"] != kind:
-        raise ValueError("An endpoint of another type already uses this name")
+        raise ha.Refusal("An endpoint of another type already uses this name")
     if current is not None:
         if caps.get("_endpoint_created") and kind == "DATABASE_MIRRORING":
             if current.get("mirroring_role") != "ALL":
-                raise RuntimeError("Cannot verify created endpoint role ALL")
+                raise ha.Refusal("Cannot verify created endpoint role ALL")
         ha.number(current.get("endpoint_id"), "endpoint_id", 1, 2147483647)
         ha.number(current.get("port"), "port")
         if current.get("state") not in ("STARTED", "STOPPED", "DISABLED"):
-            raise RuntimeError("Cannot verify endpoint state")
+            raise ha.Refusal("Cannot verify endpoint state")
     # The HA executor reuses this invocation's capabilities for readback only.
     expected = caps.get("_endpoint_expected")
     if expected is not None and (
         current is None or any(current.get(key) != value for key, value in expected.items())
     ):
-        raise RuntimeError("Endpoint identity or unmanaged properties changed during ALTER")
+        raise ha.Refusal("Endpoint identity or unmanaged properties changed during ALTER")
     if ensure == "absent":
         if current:
             if current["state"] == "STARTED":
-                raise ValueError("Explicitly stop the endpoint before removal")
+                raise ha.Refusal("Explicitly stop the endpoint before removal")
             _require_unused(current)
             caps["_endpoint_dropped_id"] = current["endpoint_id"]
             result.remove(_guard(current, True, raw_address) + f"DROP ENDPOINT {quoted}")
@@ -150,15 +155,15 @@ def plan(
         desired["state"] = ha.choice(state, ("STARTED", "STOPPED", "DISABLED"), "state")
     if forwarding is not None or forwarding_size is not None:
         if not broker or (forwarding is not None and type(forwarding) is not bool):
-            raise ValueError("Only ServiceBroker supports boolean forwarding and forwarding_size")
+            raise ha.Refusal("Only ServiceBroker supports boolean forwarding and forwarding_size")
         if forwarding is not None:
             desired["forwarding"] = forwarding
         if forwarding_size is not None:
             desired["forwarding_size"] = ha.number(forwarding_size, "forwarding_size", 1, 2147483647)
     if not current:
-        other = ha.one(conn, "SELECT name FROM sys.endpoints WHERE type_desc = ?", kind)
+        other = ha.one(conn, "SELECT name FROM sys.endpoints WHERE type_desc = ?", kind, required=("name",))
         if other:
-            raise ValueError(f"An endpoint of this type already exists: {other['name']}")
+            raise ha.Refusal("An endpoint of this type already exists")
         desired.setdefault("port", 4022 if broker else 5022)
         desired.setdefault("ip_address", "ALL")
         desired.setdefault("state", "STARTED")
@@ -189,7 +194,7 @@ def plan(
     disruptive = rebind or ("state" in result.changes and desired["state"] != "STARTED")
     if disruptive:
         if allow_disruption is not True:
-            raise ValueError("Stopping or rebinding an endpoint requires allow_disruption=True")
+            raise ha.Pending("Stopping or rebinding an endpoint requires allow_disruption=True")
         _require_unused(current)
     if "state" in result.changes:
         params.append("STATE = " + desired["state"])
@@ -200,3 +205,16 @@ def plan(
     sql = f"ALTER ENDPOINT {quoted} " + " ".join(params)
     result.statements.append(_guard(current, disruptive, raw_address) + sql)
     return result
+
+
+def settings(row):
+    kind = next((name for name, sql in _TYPES.items() if sql == row["endpoint_type"]), None)
+    if not kind:
+        return {}
+    values = dict(endpoint_type=kind, ip_address=row["ip_address"], port=row["port"], state=row["state"])
+    if kind == "ServiceBroker":
+        if row["forwarding"] is not None:
+            values["forwarding"] = bool(row["forwarding"])
+        if row["forwarding_size"]:
+            values["forwarding_size"] = row["forwarding_size"]
+    return values

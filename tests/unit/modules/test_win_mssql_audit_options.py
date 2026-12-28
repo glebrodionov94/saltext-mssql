@@ -284,3 +284,13 @@ def test_close_failure_preserves_uncertain_write(catalog):
     assert result["result"] is False and "private" not in str(result)
     assert len(writes(cursor)) == 1
     assert result.get("changes") == {"attempted": ["queue_delay"]}
+
+
+def test_options_settings(catalog):
+    api, row, cursor = catalog
+    settings = api.info("Trail")["settings"]
+    assert settings == {"queue_delay": 1000}
+    assert api.manage("Trail", GUID, test=True, **settings)["changes"] == {}
+    result = api.manage("Trail", GUID, queue_delay=2000, allow_change=True, confirm=True)
+    assert result["progress"]["attempted"] == ["alter"]
+    assert result["progress"]["verified"] == []

@@ -13,7 +13,7 @@ def row(**overrides):
     return {
         "name": "HADR", "endpoint_id": 65536, "endpoint_type": "DATABASE_MIRRORING",
         "state": "STOPPED", "port": 5022, "ip_address": None, "mirroring_role": "ALL",
-        "owner": "sa", "in_use": 0, **overrides,
+        "owner": "sa", "in_use": 0, "forwarding": None, "forwarding_size": None, **overrides,
     }
 
 
@@ -32,6 +32,11 @@ def catalog(monkeypatch):
     cursor.execute.reads = []
 
     def query(connection, sql, params):
+        result = answer_query(connection, sql, params)
+        result["columns"] = list(result["rows"][0] if result["rows"] else row())
+        return result
+
+    def answer_query(connection, sql, params):
         cursor.execute.reads.append(sql)
         assert connection is conn and sql.count("?") == len(params)
         if "SERVERPROPERTY" in sql:

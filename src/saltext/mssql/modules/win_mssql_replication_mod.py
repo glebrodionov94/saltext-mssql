@@ -31,6 +31,7 @@ def info(instance_name="MSSQLSERVER", database="distribution"):
     """
     Return credential-free metadata for the local Distributor.
     Component probe failures return result=False, status and a sanitized error.
+    settings is present only for a reusable local Publisher configuration.
 
     CLI Example:
 
@@ -41,7 +42,17 @@ def info(instance_name="MSSQLSERVER", database="distribution"):
     try:
         _rep.validate(database, None, "absent", True)
         with closing(connect(instance_name, __pillar__, 15, "master")) as conn:
-            return {"result": True, **_rep.snapshot(conn, _rep.check(conn), database)}
+            current = _rep.snapshot(conn, _rep.check(conn), database)
+            result = {"result": True, **current}
+            if current["publisher"] and current["trusted"] and not current["shared"]:
+                try:
+                    directory = _rep.validate(current["database"], current["working_directory"],
+                                              "present", False)
+                except (ValueError, OSError):
+                    pass
+                else:
+                    result["settings"] = dict(database=current["database"], working_directory=directory)
+            return result
     except Exception as exc:
         return {"result": False, **_failure(exc)}
 
@@ -88,7 +99,7 @@ def manage(
     """
     Reconcile a dedicated local Distributor. Removal drops the distribution database.
     Component probe failures stop both preview and apply with result=False and a
-    diagnostic status. Inspect completed procedures before retrying a failed write.
+    diagnostic status. Inspect progress.verified and progress.attempted before retrying.
 
     CLI Example:
 
@@ -96,7 +107,8 @@ def manage(
 
         salt-call --local win_mssql_replication.manage working_directory=C:/ReplData test=True
     """
-    completed = []
+    progress = dict(planned=[], attempted=[], completed=[], verified=[])
+    completed = progress["completed"]
     try:
         if not all(isinstance(flag, bool) for flag in (test, confirm, allow_drop)):
             raise _rep.ReplicationError("test, confirm and allow_drop must be booleans")
@@ -124,8 +136,15 @@ def manage(
             if path:
                 changes["working_directory"] = path
             changes["distribution_database"] = database
+            present = ensure == "present"
+            target = dict(distributor=present, database=database if present else None,
+                          publisher=present, working_directory=path)
+            progress.update(identity=dict(instance_name=instance_name, database=database),
+                            planned=changes["procedures"],
+                            delta={key: dict(old=current[key], new=value) for key, value in target.items()
+                                   if current[key] != value})
             if test:
-                return {"result": None, "changes": changes, "comment": "Would change local distribution"}
+                return {"result": None, "changes": changes, "progress": progress, "comment": "Would change local distribution"}
             for index, (action, params) in enumerate(steps):
                 # Replication procedures commit independently. Never replay a completed procedure.
                 before = _rep.snapshot(conn, server, database)
@@ -133,6 +152,7 @@ def manage(
                     raise _rep.ReplicationError("Distribution configuration changed during planning")
                 if action in ("adddistpublisher", "changedistpublisher"):
                     _rep.validate(database, path, ensure, allow_drop)
+                progress["attempted"].append("sp_" + action)
                 _execute(conn, action, params, password)
                 password = None
                 completed.append("sp_" + action)
@@ -145,9 +165,13 @@ def manage(
                     raise _rep.ReplicationError("Distribution database identity changed")
                 if _rep.plan(current, database, path, ensure) != steps[index + 1:]:
                     raise _rep.ReplicationError("Unexpected distribution state after " + completed[-1])
-            return {"result": True, "changes": changes, "comment": "Verified local distribution"}
+                progress["verified"].append(completed[-1])
+            return {"result": True, "changes": changes, "progress": progress,
+                    "comment": "Verified local distribution"}
     except Exception as exc:
         return {"result": False, "changes": {"completed": completed} if completed else {},
+                "progress": progress,
+                "error_code": "unknown_outcome" if progress["attempted"] else "preflight_failed",
                 **_failure(exc)}
 
 

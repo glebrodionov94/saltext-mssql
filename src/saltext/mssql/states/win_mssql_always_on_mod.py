@@ -15,7 +15,9 @@ def managed(name, enabled=True, allow_disable=False):
     try:
         if type(enabled) is not bool:
             raise ValueError("enabled must be a boolean")
-        preview = bool(__opts__.get("test"))
+        preview = __opts__.get("test", False)
+        if type(preview) is not bool:
+            raise ValueError
         status = __salt__["win_mssql.always_on"](
             instance_name=name,
             enabled=enabled,
@@ -28,6 +30,8 @@ def managed(name, enabled=True, allow_disable=False):
         ret["comment"] = status.get("error") or status["comment"]
         if "restart_required" in status:
             ret["restart_required"] = status["restart_required"]
-    except Exception as exc:
-        ret.update(result=False, comment=str(exc))
+        if "restart_required_after" in status:
+            ret["restart_required_after"] = status["restart_required_after"]
+    except Exception:
+        ret.update(result=False, comment="Local SQL Server operation failed; check the target before retrying")
     return ret

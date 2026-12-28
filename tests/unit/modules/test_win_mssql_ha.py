@@ -33,7 +33,7 @@ def _group(**overrides):
 
 def _replica(**overrides):
     return {
-        "name": "SQL02",
+        "name": "SQL02", "replica_id": "replica-id",
         "endpoint_url": "TCP://sql02.test:5022",
         "availability_mode": "SYNCHRONOUS_COMMIT",
         "failover_mode": "MANUAL",
@@ -48,7 +48,7 @@ def _endpoint(**overrides):
         "name": "HADR",
         "endpoint_type": "DATABASE_MIRRORING",
         "endpoint_id": 65536,
-        "owner": "sa",
+        "owner": "sa", "forwarding": None, "forwarding_size": None,
         "mirroring_role": "ALL",
         "in_use": 0,
         "state": "STARTED",
@@ -60,7 +60,7 @@ def _endpoint(**overrides):
 
 def _db(**overrides):
     return {
-        "database_id": 7,
+        "database_id": 7, "create_date": "2025-01-01T00:00:00",
         "state_desc": "ONLINE",
         "recovery_model_desc": "FULL",
         "is_read_only": 0,
@@ -71,8 +71,13 @@ def _db(**overrides):
     }
 
 
+def _member(joined=1):
+    return dict(joined=joined, database_name="ERP", database_id=7,
+                create_date="2025-01-01T00:00:00", group_database_id="member-id")
+
+
 def _listener(**overrides):
-    return {"listener_id": "L", "port": 1433, "is_conformant": 1, **overrides}
+    return {"listener_id": "L", "dns_name": "ag-sql", "port": 1433, "is_conformant": 1, **overrides}
 
 
 def _address(ip):
@@ -117,6 +122,23 @@ class HATests(unittest.TestCase):
         self.reads = []
 
     def query(self, conn, sql, params=()):
+        data = self.answer(conn, sql, params)
+        if data["rows"]:
+            data["columns"] = list(data["rows"][0])
+        else:
+            schemas = {
+                "FROM sys.dm_hadr_cluster": {"cluster_name": "WSFC"},
+                "FROM sys.availability_groups_cluster": _CLUSTER,
+                "FROM sys.availability_groups g": _group(),
+                "FROM sys.availability_replicas r": _replica(),
+                "FROM sys.availability_databases_cluster d": _member(),
+                "FROM sys.availability_group_listeners l": _listener(),
+                "FROM sys.endpoints e": _endpoint(),
+            }
+            data["columns"] = next((list(row) for key, row in schemas.items() if key in sql), ["name"])
+        return data
+
+    def answer(self, conn, sql, params=()):
         self.assertIs(conn, self.conn)
         self.assertEqual(sql.count("?"), len(params))
         self.reads.append((sql, params))
@@ -132,9 +154,137 @@ class HATests(unittest.TestCase):
     def sql(self):
         return [call.args[0] for call in self.cursor.execute.call_args_list]
 
+    def ddl(self):
+        for sql in self.sql():
+            self.assertIn("THROW 51000", sql)
+            self.assertIn("group-id", sql)
+        return [sql.splitlines()[-1] for sql in self.sql()]
+
     def success(self, result):
         self.assertIs(result["result"], True, result)
         self.assertFalse(self.answers, self.answers)
+
+    def test_budget_and_projection(self):
+        self.opts["test"] = True
+        self.answers = [_CLUSTER]
+        for count in (False, 0, "1", 3601):
+            self.assertIs(ag.ready("AG", retry_count=count)["result"], False)
+        self.connect.assert_not_called()
+        for active in (False, True):
+            self.caps["hadr"] = int(active)
+            self.wmi.return_value = dict(configured=active, admin=True, cluster=True)
+            self.answers = [None] if active else []
+            result = service.managed("MSSQLSERVER", not active, True)
+            self.assertIs(result["restart_required"], False)
+            self.assertIs(result["restart_required_after"], True)
+
+    def test_secret_and_invalid_test(self):
+        self.connect.side_effect = ValueError("marker-42")
+        for call in (api.info("group", "AG"), ag.present("AG"), ag.ready("AG"),
+                     service.managed("MSSQLSERVER")):
+            self.assertNotIn("marker-42", str(call))
+        self.connect.reset_mock()
+        self.opts["test"] = 0
+        ag.present("AG")
+        self.connect.assert_not_called()
+
+    def test_missing_result_set(self):
+        for columns in ([], ["name", "name"], ["wrong"]):
+            with patch.object(_ha, "execute_query", return_value=dict(columns=columns, rows=[])):
+                with self.assertRaises(ValueError):
+                    core._availability.cluster_group(self.conn, "AG")
+
+    def test_same_role_replacement(self):
+        self.answers = [_group(), _group(group_id="different"), None, None]
+        self.assertFalse(ag.absent("AG", allow_drop=True)["result"])
+        self.cursor.execute.assert_not_called()
+        self.answers = [_group(), _replica(), _group(), _replica(replica_id="different")]
+        self.assertFalse(replica.present("SQL02", "AG", backup_priority=30)["result"])
+        self.cursor.execute.assert_not_called()
+
+    def test_join_and_readback_identity(self):
+        self.answers = [None, _CLUSTER, None, dict(group_id="different")]
+        self.assertFalse(ag.joined("AG")["result"])
+        self.cursor.execute.assert_not_called()
+        self.answers = [_group(), _replica()] * 2 + [
+            _group(), _replica(replica_id="different", backup_priority=30)]
+        result = replica.present("SQL02", "AG", backup_priority=30)
+        self.assertFalse(result["result"])
+        self.assertEqual(result["progress"]["verified"], [])
+        self.cursor.execute.assert_called_once()
+        self.assertIn("replica-id", self.sql()[0])
+
+    def test_lost_description_after_drop(self):
+        self.answers = [_group(), _group()]
+
+        def query(conn, sql, params):
+            if self.cursor.execute.called:
+                return dict(rows=[], columns=[])
+            return self.query(conn, sql, params)
+
+        with patch.object(_ha, "execute_query", query):
+            result = ag.absent("AG", allow_drop=True)
+        self.assertFalse(result["result"])
+        self.assertEqual(result["progress"]["completed"], [1])
+        self.assertEqual(result["progress"]["verified"], [])
+        self.cursor.execute.assert_called_once()
+
+    def test_marker_in_state_provider(self):
+        from saltext.mssql.states import win_mssql_endpoint_permission_mod as permission
+        from unittest.mock import Mock
+
+        provider = Mock(side_effect=RuntimeError("marker-42"))
+        for module, key, call, args in (
+                (ag, "win_mssql.wait_for_ag", ag.ready, ("AG",)),
+                (ag, "win_mssql_ha.manage", ag.present, ("AG",)),
+                (service, "win_mssql.always_on", service.managed, ("MSSQLSERVER",)),
+                (permission, "win_mssql_permission.manage", permission.present, ("HADR", "user"))):
+            with patch.object(module, "__opts__", self.opts, create=True), patch.object(
+                    module, "__salt__", {key: provider}, create=True):
+                result = call(*args)
+                self.assertIs(result["result"], False)
+                self.assertNotIn("marker-42", str(result))
+        self.assertEqual(provider.call_count, 4)
+
+    def test_missing_local_id_on_create_readback(self):
+        self.answers = [None, None, {"port": 5022}] * 2 + [
+            _group(group_id=None), _LOCAL, {"port": 5022}]
+        self.assertFalse(ag.present("AG", endpoint_url=_URL)["result"])
+        self.cursor.execute.assert_called_once()
+
+    def test_listener_address_loss(self):
+        before = [_listener(), [_address("10.2.0.4")], _group()]
+        after = [_listener(port=1444), [_address("10.3.0.4")], _group()]
+        for options in (dict(port=1444), dict(addresses=["10.3.0.4/24"])):
+            self.answers = before * 2 + after * 6
+            result = api.manage("listener", "ag-sql", "AG", options, confirm=True)
+            self.assertFalse(result["result"])
+            self.assertEqual(result["progress"]["completed"], [1])
+            self.assertEqual(result["progress"]["verified"], [])
+
+    def test_ha_settings(self):
+        self.caps["major"] = 12
+        self.answers = [_group(), _LOCAL, _group(), _LOCAL, {"port": 5022}]
+        fields = api.info("group", "AG")["settings"]
+        self.assertIs(fields["basic"], False)
+        self.assertNotIn("seeding_mode", fields)
+        self.assertEqual(fields["endpoint_url"], _URL)
+        self.success(api.manage("group", "AG", properties=fields, test=True))
+        self.answers = [_endpoint(), _endpoint()]
+        fields = api.info("endpoint", "HADR")["settings"]
+        self.assertEqual(fields["endpoint_type"], "DatabaseMirroring")
+        self.success(api.manage("endpoint", "HADR", properties=fields, test=True))
+        dhcp = [_listener(), [dict(is_dhcp=True, ip_address=None, ip_subnet_mask=None)], _group()]
+        self.answers = dhcp * 2
+        fields = api.info("listener", "ag-sql", "AG")["settings"]
+        self.assertNotIn("addresses", fields)
+        self.success(api.manage("listener", "ag-sql", "AG", fields, test=True))
+        for parent in (None, _group()):
+            self.answers = [None, parent]
+            result = api.info("listener", "ag-sql", "AG")
+            self.assertIs(result["parent_exists"], bool(parent))
+            self.assertFalse(result["exists"])
+        self.cursor.execute.assert_not_called()
 
     def test_virtual(self):
         with patch.object(api, "is_windows", return_value=False):
@@ -243,7 +393,7 @@ class HATests(unittest.TestCase):
 
     def test_basic_group_empty_local_primary(self):
         self.caps.update(engine=2, edition="Standard Edition")
-        self.answers = [None, None, {"port": 5022}, _group(basic_features=1), _LOCAL, {"port": 5022}]
+        self.answers = [None, None, {"port": 5022}] * 2 + [_group(basic_features=1), _LOCAL, {"port": 5022}]
         self.success(ag.present("AG", endpoint_url=_URL))
         sql = self.sql()[0]
         self.assertIn("WITH (BASIC) FOR REPLICA ON N'SQL01'", sql)
@@ -257,9 +407,9 @@ class HATests(unittest.TestCase):
         self.cursor.execute.assert_not_called()
 
     def test_group_update_preserves_unmanaged_fields(self):
-        self.answers = [_group(), _LOCAL, _group(), _group(health_check_timeout=45000), _LOCAL]
+        self.answers = [_group(), _LOCAL] * 2 + [_group(health_check_timeout=45000), _LOCAL]
         self.success(ag.present("AG", health_check_timeout=45000))
-        self.assertEqual(self.sql(), ["ALTER AVAILABILITY GROUP [AG] SET (HEALTH_CHECK_TIMEOUT = 45000)"])
+        self.assertEqual(self.ddl(), ["ALTER AVAILABILITY GROUP [AG] SET (HEALTH_CHECK_TIMEOUT = 45000)"])
 
     def test_group_cannot_drop_from_secondary_or_unsupported_cluster(self):
         for current in (_SECONDARY, _group(is_distributed=1), _group(cluster_type=1),
@@ -269,10 +419,10 @@ class HATests(unittest.TestCase):
         self.cursor.execute.assert_not_called()
 
     def test_group_join_only_on_secondary(self):
-        self.answers = [None, _CLUSTER, _SECONDARY, _SECONDARY]
+        self.answers = [None, _CLUSTER] * 2 + [_SECONDARY, _SECONDARY]
         self.assertTrue(ag.joined("AG")["result"])
         self.assertEqual(ag.joined("AG")["changes"], {})
-        self.assertEqual(self.sql(), ["ALTER AVAILABILITY GROUP [AG] JOIN"])
+        self.assertEqual(self.ddl(), ["ALTER AVAILABILITY GROUP [AG] JOIN"])
 
     def test_wait_for_cluster_before_join(self):
         self.answers = [None, None, _CLUSTER]
@@ -299,7 +449,7 @@ class HATests(unittest.TestCase):
 
     def test_add_replica_uses_local_connection_only(self):
         url = "TCP://sql02.test:5022"
-        self.answers = [_group(), None, _group(), _group(), _replica()]
+        self.answers = [_group(), None] * 2 + [_group(), _replica()]
         self.success(replica.present("SQL02", "AG", endpoint_url=url))
         self.connect.assert_called_once_with("MSSQLSERVER", {}, 15, "master")
         self.assertIn("ADD REPLICA ON N'SQL02'", self.sql()[0])
@@ -307,7 +457,7 @@ class HATests(unittest.TestCase):
     def test_safe_order_from_automatic_to_async(self):
         old = _replica(failover_mode="AUTOMATIC")
         new = _replica(availability_mode="ASYNCHRONOUS_COMMIT")
-        self.answers = [_group(), old, _group(), _group(), _group(), new]
+        self.answers = [_group(), old] * 2 + [_group(), _replica()] * 2 + [_group(), new]
         self.success(replica.present("SQL02", "AG", availability_mode="ASYNCHRONOUS_COMMIT",
                                      failover_mode="MANUAL"))
         self.assertIn("FAILOVER_MODE = MANUAL", self.sql()[0])
@@ -319,7 +469,7 @@ class HATests(unittest.TestCase):
         self.cursor.execute.assert_not_called()
 
     def test_partial_completion_on_role_change(self):
-        self.answers = [_group(), _replica(), _group(), _SECONDARY]
+        self.answers = [_group(), _replica()] * 2 + [_SECONDARY, _replica()]
         result = replica.present("SQL02", "AG", backup_priority=20, seeding_mode="AUTOMATIC")
         self.assertIs(result["result"], False)
         self.assertEqual(result["changes"], {"completed_statements": 1})
@@ -333,21 +483,20 @@ class HATests(unittest.TestCase):
         self.cursor.execute.assert_not_called()
 
     def test_database_add_remove(self):
-        member = {"joined": 1}
-        self.answers = [_group(), None, _db(), _group(), _group(), member,
-                        _group(), member, _group(), _group(), None]
+        member = _member()
+        self.answers = [_group(), None, _db()] * 2 + [_group(), member] * 3 + [_group(), None]
         self.assertTrue(database.present("ERP", "AG")["result"])
         self.success(database.absent("ERP", "AG", allow_drop=True))
-        self.assertEqual(self.sql(), [
+        self.assertEqual(self.ddl(), [
             "ALTER AVAILABILITY GROUP [AG] ADD DATABASE [ERP]",
             "ALTER AVAILABILITY GROUP [AG] REMOVE DATABASE [ERP]",
         ])
 
     def test_database_secondary_join(self):
-        self.answers = [_SECONDARY, {"joined": 0}, _db(state_desc="RESTORING"),
-                        _SECONDARY, {"joined": 1}]
+        self.answers = [_SECONDARY, _member(0), _db(state_desc="RESTORING")] * 2 + [
+            _SECONDARY, _member()]
         self.success(database.joined("ERP", "AG"))
-        self.assertEqual(self.sql(), ["ALTER DATABASE [ERP] SET HADR AVAILABILITY GROUP = [AG]"])
+        self.assertEqual(self.ddl(), ["ALTER DATABASE [ERP] SET HADR AVAILABILITY GROUP = [AG]"])
 
     def test_reject_ineligible_database(self):
         for item in (_db(recovery_model_desc="SIMPLE"), _db(database_id=3),
@@ -357,13 +506,13 @@ class HATests(unittest.TestCase):
         self.cursor.execute.assert_not_called()
 
     def test_listener_multisubnet(self):
-        self.answers = [None, _group(), _group(), _listener(),
+        self.answers = [None, _group()] * 2 + [_listener(),
                         [_address("10.2.0.4"), _address("10.1.0.4")], _group()]
         self.success(listener.present("ag-sql", "AG", addresses=["10.1.0.4/24", "10.2.0.4/24"]))
         self.assertIn("('10.2.0.4', '255.255.255.0')", self.sql()[0])
 
     def test_listener_retains_unlisted_addresses(self):
-        self.answers = [_listener(), [_address("10.2.0.4")], _group(), _group(),
+        self.answers = [_listener(), [_address("10.2.0.4")], _group()] * 2 + [
                         _listener(), [_address("10.2.0.4"), _address("10.3.0.4")], _group()]
         self.success(listener.present("ag-sql", "AG", addresses=["10.3.0.4/24"]))
         self.assertIn("ADD IP", self.sql()[0])
@@ -399,13 +548,14 @@ class HATests(unittest.TestCase):
         self.answers = [_group(), _group(), None, _CLUSTER, None, None]
         self.success(ag.absent("AG", allow_drop=True))
         self.sleep.assert_called_once()
-        self.assertEqual(self.sql(), ["DROP AVAILABILITY GROUP [AG]"])
+        self.assertEqual(self.ddl(), ["DROP AVAILABILITY GROUP [AG]"])
 
     def test_dhcp_listener_custom_port(self):
-        self.answers = [None, _group(), _group(), _group(), _listener(port=1444),
-                        [{"is_dhcp": True}], _group()]
+        self.answers = [None, _group()] * 2 + [
+            _listener(), [dict(is_dhcp=True, ip_address=None, ip_subnet_mask=None)], _group()] * 2 + [
+            _listener(port=1444), [dict(is_dhcp=True, ip_address=None, ip_subnet_mask=None)], _group()]
         self.success(listener.present("ag-sql", "AG", dhcp=True, port=1444))
-        self.assertEqual(self.sql(), [
+        self.assertEqual(self.ddl(), [
             "ALTER AVAILABILITY GROUP [AG] ADD LISTENER N'ag-sql' (WITH DHCP)",
             "ALTER AVAILABILITY GROUP [AG] MODIFY LISTENER N'ag-sql' (PORT = 1444)",
         ])

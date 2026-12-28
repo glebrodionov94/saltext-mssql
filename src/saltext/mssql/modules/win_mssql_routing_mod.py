@@ -19,6 +19,7 @@ def __virtual__():
 def info(group, instance_name="MSSQLSERVER"):
     """
     Return local AG policy inventory, or disabled/absent status. Never contact peers.
+    For comparison pass settings as properties; unset URLs are not a reset request.
 
     CLI Example:
 
@@ -30,7 +31,18 @@ def info(group, instance_name="MSSQLSERVER"):
         _ha.identifier(group, "group")
         with closing(connect(instance_name, __pillar__, 10, "master")) as conn:
             conn.timeout = 10
-            return _routing.inventory(conn, group, instance_name)
+            snapshot = _routing.inventory(conn, group, instance_name)
+            if snapshot.get("exists"):
+                fields = snapshot["properties"]
+                replicas = fields["replicas"]
+                snapshot["settings"] = {**fields, "replicas": {
+                    name: {key: value for key, value in options.items() if value is not None}
+                    for name, options in replicas.items()
+                }}
+                snapshot["unset_routing_urls"] = [
+                    name for name, options in replicas.items() if options["read_only_routing_url"] is None
+                ]
+            return snapshot
     except Exception:
         return {"result": False, "error": "Cannot read local AG policy metadata"}
 

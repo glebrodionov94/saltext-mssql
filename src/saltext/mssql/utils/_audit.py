@@ -99,10 +99,10 @@ def execute(conn, sql):
             pass
 
 
-def _directory(value):
+def _directory(value, *, check_exists=True):
     if (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z]:[\\/][A-Za-z0-9_ .\\/-]+", value)
             or len(value) > 230 or any(part.endswith((".", " ")) for part in re.split(r"[\\/]", value))
-            or not os.path.isdir(value)):
+            or (check_exists and not os.path.isdir(value))):
         raise Refusal("Provide an existing local audit directory")
     return ntpath.normpath(value) + "\\"
 
@@ -131,6 +131,23 @@ def _groups(actions):
             or not all(isinstance(a, str) for a in actions)):
         raise Refusal("Supply a nonempty list of audit groups")
     return {a.strip().upper() for a in actions}
+
+
+def validate_present(scope, target, actions):
+    """Validate explicitly supplied creation fields without enforcing drift."""
+    if scope == "audit":
+        if actions is not None:
+            raise Refusal("Invalid audit scope")
+        if target is not None:
+            _directory(target, check_exists=False)
+        return
+    if target is not None and (not isinstance(target, str) or not target.strip()
+                               or target != target.strip() or "\x00" in target
+                               or len(target.encode("utf-16-le")) > 256):
+        raise Refusal("Invalid target audit name")
+    allowed = _DATABASE_GROUPS if scope == "database" else _SERVER_GROUPS
+    if actions is not None and _groups(actions) - allowed:
+        raise Refusal("Unsupported audit groups")
 
 
 def _incremental(current, scope, target, actions, enabled, ensure, add_groups, remove_groups):
@@ -288,10 +305,22 @@ def reconcile(conn, name, scope, database, target, actions, enabled, ensure,
             raise Refusal("Audit enabled but runtime is not STARTED")
         return dict(result=True, changes={}, enabled=current and current["enabled"],
                     comment="Audit resource already satisfied")
+    desired = {} if ensure == "absent" else dict(enabled=enabled, target=target)
+    if desired and scope != "audit":
+        desired["actions"] = sorted(_groups(actions))
+    if scope == "audit" and desired:
+        desired["target"] = ntpath.normpath(target) + "\\"
+    old = current or {}
+    fields = ("enabled", "target") if scope == "audit" else ("enabled", "target", "actions")
+    difference = {key: dict(old=old.get(key), new=desired.get(key)) for key in fields
+                  if old.get(key) != desired.get(key)}
+    progress = dict(identity=dict(name=name, scope=scope, database=database),
+                    planned=[label for label, _ in steps], attempted=[], completed=[],
+                    verified=[], delta=difference)
     if test:
-        return dict(result=None, changes={"planned": [label for label, _ in steps], **delta},
+        return dict(result=None, progress=progress, changes={"planned": progress["planned"], **delta},
                     comment="Audit preview only")
-    completed = []
+    completed = progress["completed"]
     changes = dict(completed=completed, enabled=None)
     verify = list(args)
     if ensure == "present":
@@ -311,6 +340,7 @@ def reconcile(conn, name, scope, database, target, actions, enabled, ensure,
             if database:
                 statement = sql.replace("'", "''")
                 sql = f"EXEC {quote_identifier(database)}.sys.sp_executesql N'{statement}'"
+            progress["attempted"].append(label)
             execute(conn, sql)
         except Exception:
             failed = label
@@ -334,11 +364,12 @@ def reconcile(conn, name, scope, database, target, actions, enabled, ensure,
             # Recheck dependencies and refuse a different plan; never replay DDL.
             if _plan(final, row, *verify) != steps[index + 1:]:
                 break
+            progress["verified"].append(label)
             current = row
         except Exception:
             break
     else:
         changes.update(delta)
-        return dict(result=True, changes=changes, comment="Verified audit configuration")
-    return dict(result=False, changes=changes,
+        return dict(result=True, changes=changes, progress=progress, comment="Verified audit configuration")
+    return dict(result=False, changes=changes, progress=progress, error_code="unknown_outcome",
                 error=f"Audit {failed or 'verification'} failed; inspect before retrying")

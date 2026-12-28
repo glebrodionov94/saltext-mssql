@@ -614,7 +614,8 @@ def inventory(max_workers=4):
 
 def always_on(instance_name="MSSQLSERVER", enabled=None, allow_disable=False, confirm=False, test=False):
     """
-    Inspect or configure the local Always On setting without restarting SQL Server.
+    Inspect or configure Always On without restarting SQL Server.
+    restart_required_after compares the desired setting with current SQL runtime.
 
     CLI Example:
 
@@ -623,33 +624,35 @@ def always_on(instance_name="MSSQLSERVER", enabled=None, allow_disable=False, co
         salt-call --local win_mssql.always_on enabled=True test=True
     """
     try:
+        if type(allow_disable) is not bool or type(confirm) is not bool:
+            raise _ha.Refusal("allow_disable and confirm must be booleans")
         if enabled is not None and type(enabled) is not bool:
-            raise ValueError("enabled must be a boolean")
+            raise _ha.Refusal("enabled must be a boolean")
         if type(test) is not bool or (enabled is not None and not test and confirm is not True):
-            raise ValueError("Use test=True or confirm=True")
+            raise _ha.Refusal("Use test=True or confirm=True")
         with closing(connect(instance_name, __pillar__, 10, "master")) as conn:
             caps = _ha.capabilities(conn, "always_on")
             local = caps["instance_name"]
             if instance_name.casefold() != local.casefold():
-                raise RuntimeError("The SQL instance does not match the requested WMI instance")
+                raise _ha.Refusal("The SQL instance does not match the requested WMI instance")
             status = _ha_service.setting(local)
             before, active = status["configured"], bool(caps["hadr"])
             changes = {}
             if enabled is not None and enabled != before:
                 if not status["admin"]:
-                    raise PermissionError("Local Administrator rights are required")
+                    raise _ha.Refusal("Local Administrator rights are required")
                 if enabled and not status["cluster"]:
-                    raise ValueError("Start the local WSFC service before enabling Always On")
+                    raise _ha.Refusal("Start the local WSFC service before enabling Always On")
                 if not enabled:
                     if allow_disable is not True:
-                        raise ValueError("Disabling Always On requires allow_disable=True")
-                    if _ha.one(conn, "SELECT TOP (1) name FROM sys.availability_groups"):
-                        raise ValueError("Refusing to disable Always On while groups are hosted here")
+                        raise _ha.Refusal("Disabling Always On requires allow_disable=True")
+                    if _ha.one(conn, "SELECT TOP (1) name FROM sys.availability_groups", required=("name",)):
+                        raise _ha.Refusal("Refusing to disable Always On while groups are hosted here")
                 changes["configured"] = {"old": before, "new": enabled}
                 if not test:
                     status = _ha_service.setting(local, enabled)
                     if status["configured"] != enabled:
-                        raise RuntimeError("The WMI setting did not converge")
+                        raise _ha.Refusal("The WMI setting did not converge")
             pending = status["configured"] != active
             comment = "SQL Server restart required" if pending else "Always On configuration verified"
             if test and changes:
@@ -659,11 +662,12 @@ def always_on(instance_name="MSSQLSERVER", enabled=None, allow_disable=False, co
                 "configured": status["configured"],
                 "active": active,
                 "restart_required": pending,
+                "restart_required_after": pending if enabled is None else enabled != active,
                 "changes": changes,
                 "comment": comment,
             }
     except Exception as exc:
-        return {"result": False, "changes": {}, "error": str(exc)}
+        return {"result": False, "changes": {}, "error": _ha.message(exc)}
 
 
 def wait_for_ag(name, instance_name="MSSQLSERVER", role=None, retry_count=30, retry_interval=5):
@@ -696,4 +700,4 @@ def wait_for_ag(name, instance_name="MSSQLSERVER", role=None, retry_count=30, re
                     time.sleep(retry_interval)
         return {"result": False, "attempts": retry_count, "error": "Availability group wait timed out"}
     except Exception as exc:
-        return {"result": False, "error": str(exc)}
+        return {"result": False, "error": _ha.message(exc)}
