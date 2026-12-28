@@ -59,6 +59,29 @@ def test_offline_and_suppressed_recovery(data):
     assert not tags()
 
 
+@pytest.mark.parametrize("database", [None, "renamed"])
+def test_beacon_matches_execution_backup_history(monkeypatch, database):
+    calls = []
+
+    def query(sql, params, **kwargs):
+        calls.append((sql, params))
+        return {"rows": []}
+
+    monkeypatch.setattr(api, "_query", query)
+    monkeypatch.setattr(beacon._monitoring, "execute_query", lambda conn, *args: query(*args))
+    assert api.backup_freshness(database_name=database)["result"]
+    beacon._monitoring._read_probe(None, "backup", {"database_name": database}, 0)
+    execution, probe = calls
+    sql, params = probe
+    assert "b.database_guid = r.database_guid" in sql
+    assert "r.database_guid IS NULL" in sql and "THEN 'UNKNOWN'" in sql
+    assert ("d.name = ?" in sql) == (database is not None)
+    assert params == (() if database is None else (database,))
+    assert "b.is_snapshot = 0" in sql
+    assert "b.database_name" not in sql
+    assert probe == execution
+
+
 def test_large_history_not_downloaded(monkeypatch):
     history = [("busy", i) for i in range(501)] + [("quiet", 90000)]
 

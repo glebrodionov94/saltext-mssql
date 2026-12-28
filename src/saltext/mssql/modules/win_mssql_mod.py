@@ -13,6 +13,7 @@ from saltext.mssql.utils import _preflight
 from saltext.mssql.utils import _availability
 from saltext.mssql.utils import _ha
 from saltext.mssql.utils import _ha_service
+from saltext.mssql.utils import _health
 from saltext.mssql.utils import _connection
 from saltext.mssql.utils._connection import connect
 from saltext.mssql.utils._discovery import snapshot as _snapshot, s3_capability as _s3_capability
@@ -434,28 +435,8 @@ def backup_freshness(database_name=None, instance_name="MSSQLSERVER"):
     """
     if database_name is not None and (not isinstance(database_name, str) or not database_name.strip()):
         return {"result": False, "error": "Expected a non-empty database name"}
-    clause = " AND d.name = ?" if database_name is not None else ""
-    sql = """
-        SELECT d.name AS database_name, d.recovery_model_desc AS recovery_model,
-               CASE WHEN d.state_desc = 'ONLINE' AND r.database_guid IS NULL
-                    THEN 'UNKNOWN' ELSE d.state_desc END AS state,
-               h.full_finish, h.log_finish,
-               DATEDIFF_BIG(second, h.full_finish, GETDATE()) AS full_age,
-               DATEDIFF_BIG(second, h.log_finish, GETDATE()) AS log_age
-        FROM sys.databases AS d
-        LEFT JOIN sys.database_recovery_status AS r ON r.database_id = d.database_id
-        OUTER APPLY (
-            SELECT MAX(CASE WHEN b.type = 'D' THEN b.backup_finish_date END) AS full_finish,
-                   MAX(CASE WHEN b.type = 'L' THEN b.backup_finish_date END) AS log_finish
-            FROM msdb.dbo.backupset AS b
-            WHERE b.database_guid = r.database_guid AND b.is_snapshot = 0
-              AND b.type IN ('D', 'L') AND b.backup_finish_date IS NOT NULL
-              AND b.is_copy_only = 0 AND b.is_damaged = 0
-        ) AS h
-        WHERE d.database_id > 4 AND d.source_database_id IS NULL
-    """ + clause + " ORDER BY d.name"
     try:
-        params = () if database_name is None else (database_name,)
+        sql, params = _health.backup_freshness_query(database_name)
         rows = _query(sql, params, instance_name=instance_name)["rows"]
         return {"result": True, "instance_name": instance_name, "databases": rows}
     except Exception:
