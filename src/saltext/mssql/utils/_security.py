@@ -102,6 +102,8 @@ def login_plan(name, row, options):
     actual = ("sql" if row["type"] == "S" else "windows") if row else kind or "windows"
     if kind and actual != kind:
         raise Refusal("Cannot change login type")
+    if actual != "sql" and options.get("password_profile") is not None:
+        raise Refusal("Password and policy require SQL logins")
     defaults = {"default_database": "master", "check_policy": True, "check_expiration": False}
     columns = {"default_database": "default_database_name", "check_policy": "is_policy_checked",
                "check_expiration": "is_expiration_checked"}

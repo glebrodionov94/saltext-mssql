@@ -679,8 +679,8 @@ def manage_principal(name, kind, database=None, settings={}, instance_name="MSSQ
                 identities.pop((database, name))
             elif kind == "user" and key == "updated" and "login_name" in diff:
                 # ALTER USER WITH LOGIN changes only the SID of the pinned identity.
-                target = identities[None, diff["login_name"]["new"]]
-                identities[database, name] = identities[database, name]._replace(sid=target.sid)
+                login_identity = identities[None, diff["login_name"]["new"]]
+                identities[database, name] = identities[database, name]._replace(sid=login_identity.sid)
             remaining = _security.plan(query, name, kind, database, verify, identities,
                                        created=key == "created")
             if remaining != todo[index + 1:]:

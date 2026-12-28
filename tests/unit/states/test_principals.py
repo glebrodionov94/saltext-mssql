@@ -58,6 +58,20 @@ def principal(catalog, name="app", kind="S", db="master", **properties):
     return row
 
 
+@pytest.mark.parametrize("test", [True, False])
+@pytest.mark.parametrize("kind,expected", [(None, "failed"), ("U", "failed"), ("S", "noop")])
+def test_password_profile_requires_resolved_sql_login(catalog, test, kind, expected):
+    if kind:
+        principal(catalog, kind=kind)
+    result = security.manage_principal("app", "login", password_profile="not-needed",
+                                       test=test, confirm=not test)
+    assert not catalog["writes"] and not result["changes"] and "plan" not in result
+    assert result["status"] == expected
+    if expected == "failed":
+        assert result["error"]["code"] == "planning_failed"
+        assert "require SQL logins" in result["comment"]
+
+
 def test_login_drift_and_repeat(catalog):
     row = principal(catalog, default_database_name="old", is_policy_checked=0,
                     is_expiration_checked=0)
@@ -93,6 +107,20 @@ def test_mapping_requires_explicit_consent(catalog, value):
     principal(catalog, "new")
     result = user.present("app", "Lab", {"login_name": "new", "default_schema": "sales"}, allow_remap=value)
     assert result["result"] is False and not catalog["writes"]
+
+
+@pytest.mark.parametrize("status", ["applied", "uncertain"])
+def test_remap_preserves_public_user_target(catalog, status):
+    row = principal(catalog, db="Lab", login_name="old", authentication_type=1)
+    login_row = principal(catalog, "new")
+    if status == "applied":
+        catalog["apply"] = lambda sql: row.update(login_name="new", sid=login_row["sid"])
+    target = dict(name="app", kind="user", database="Lab", instance_name="Named")
+    result = security.manage_principal(**target, settings={"login_name": "new"},
+                                       allow_remap=True, test=False, confirm=True)
+    assert result["status"] == status
+    assert len(catalog["writes"]) == 1
+    assert result["target"] == target
 
 
 def test_user_remap_and_schema(catalog):
