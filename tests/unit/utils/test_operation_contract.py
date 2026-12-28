@@ -28,7 +28,17 @@ def test_translation(status, test, expected):
 @pytest.mark.parametrize("test,status", [(1, "planned"), (False, "planned"),
                                          (True, "applied"), (True, "partial"), (False, "accepted")])
 def test_inconsistent_response(test, status):
+    """Reject wrong-mode and asynchronous replies."""
     op = importlib.import_module("saltext.mssql.utils._operation")
     reply = op.outcome(status, "canary", {} if status == "accepted" else DELTA)
     ret = op.state("label", reply, test)
     assert ret["result"] is False and ret["changes"] == {} and "canary" not in repr(ret)
+
+
+@pytest.mark.parametrize("status", ["planned", "noop", "applied"])
+def test_success_with_error_is_not_a_valid_provider_response(status):
+    op = importlib.import_module("saltext.mssql.utils._operation")
+    reply = op.outcome(status, "canary", {} if status == "noop" else DELTA)
+    reply["error"] = {"code": "provider_failed"}
+    ret = op.state("label", reply, status == "planned")
+    assert ret["result"] is False and not ret["changes"] and "canary" not in repr(ret)

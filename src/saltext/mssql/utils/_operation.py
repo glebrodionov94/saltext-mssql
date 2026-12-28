@@ -39,6 +39,8 @@ def state(name, reply, test):
         return invalid
     if (status == "planned") != ("plan" in reply) or (test and reply.get("changes") != {}):
         return invalid
+    if status in _SUCCESS and "error" in reply:
+        return invalid
     delta = reply.get("plan", reply.get("changes"))
     if not isinstance(delta, dict):
         return invalid
