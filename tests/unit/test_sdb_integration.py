@@ -87,7 +87,8 @@ def compile_profile(local, caplog):
             pillar = compiler.compile_pillar()
         finally:
             compiler.destroy()
-        yield pillar, salt.loader.minion_mods(opts, pillar=pillar)
+        opts["pillar"] = pillar
+        yield pillar, salt.loader.minion_mods(opts)
         assert lookup.call_count == 1
         assert lookup.call_args.args[0] == URI
         args, kwargs = lookup.call_args
@@ -106,18 +107,22 @@ def test_local_sdb_ping_beacon_and_returner(local, monkeypatch, caplog):
         from concurrent.futures import Future
         from saltext.mssql.utils import _monitoring
 
+        probes = []
+
         def submit(fn, *args):
             future = Future()
             try:
                 future.set_result(fn(*args))
             except Exception as exc:
                 future.set_exception(exc)
+            probes.append(type(future.exception()).__name__ if future.exception() else future.result().get("connected"))
             return future
 
         monkeypatch.setattr(_monitoring._POOL, "submit", submit)
         beacon = salt.beacons.Beacon(opts, modules)
         config = {"win_mssql_connection": []}
         assert beacon.process(config, {}) == []
+        assert probes == [True]
         driver.connect.side_effect = RuntimeError(driver.connect.call_args.args[0])
         failure = modules["win_mssql.ping"]()
         assert failure["result"] is False and failure["error_type"] == "ODBCError"
