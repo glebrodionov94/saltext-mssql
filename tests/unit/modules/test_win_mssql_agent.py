@@ -88,9 +88,9 @@ class AgentTests(unittest.TestCase):
     def test_info(self):
         self.rows = [None, dict(name="A", severity=17, message_id=0, enabled=True), {"alert_name": "A", "operator_name": "O", "notification_method": 2}]
         self.assertFalse(agent.operator_info("O")["exists"])
-        self.assertEqual(agent.alert_info("A")["alert"]["severity"], 17)
+        self.assertEqual(agent.alert_info("A")["item"]["state"]["severity"], 17)
         info = agent.notification_info("A", "O")
-        self.assertEqual(info["notification"]["notification_method"], 2)
+        self.assertEqual(info["item"]["state"]["notification_method"], 2)
         self.cursor.execute.assert_not_called()
 
     def test_unsupported_version_and_edition(self):

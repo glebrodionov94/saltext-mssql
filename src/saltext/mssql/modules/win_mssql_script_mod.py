@@ -47,12 +47,12 @@ def test(database, test_sql, parameters=None, instance_name="MSSQLSERVER", timeo
 
 def apply(database, test_sql, set_sql, test_parameters=None, set_parameters=None,
           instance_name="MSSQLSERVER", timeout=5, statement_timeout=30, test=True, confirm=False):
-    """Return result and planned or verified changes for a unique marker.
+    """Return result with plan or verified changes for a unique marker.
 
     Use a restricted count and matching parameterized INSERT or UPDATE, as text
     or separate pinned local files. Only test=False and confirm=True authorize
     one transactional write with a locked recheck; no retries. Inspect phase
-    and outcome before retrying. A count of one is a no-op.
+    and status before retrying. A count of one is a no-op.
 
     CLI Example:
 
@@ -60,12 +60,8 @@ def apply(database, test_sql, set_sql, test_parameters=None, set_parameters=None
 
         salt-call --local win_mssql_script.apply database=Reports test_sql="SELECT COUNT(*) AS value FROM dbo.Markers WHERE id = ?" set_sql="INSERT INTO dbo.Markers (id) VALUES (?)" test_parameters='[7]' set_parameters='[7]' test=True
     """
-    report = _script.run(__salt__, "apply", instance_name, database, timeout, statement_timeout,
-                         test_sql, test_parameters, set_sql, set_parameters, test, confirm, __pillar__)
-    if not report["result"] and "phase" not in report:
-        report["phase"] = "validate" if report["error_type"] == "InvalidInput" else "read"
-        report["outcome"] = "failed"
-    return report
+    return _script.run(__salt__, "apply", instance_name, database, timeout, statement_timeout,
+                       test_sql, test_parameters, set_sql, set_parameters, test, confirm, __pillar__)
 
 
 def execute_file(source, database="master", instance_name="MSSQLSERVER", saltenv="base",
@@ -83,7 +79,7 @@ def execute_file(source, database="master", instance_name="MSSQLSERVER", saltenv
     Otherwise confirm=True executes arbitrary SQL immediately on one autocommit
     session. No automatic rollback or retry. Timeout is a shared ODBC budget
     in seconds (1 to 86400), not a hard process deadline. Returns a dictionary
-    with result, sha256, phase, outcome, batches_completed and comment; batches counts planned executions,
+    with result, sha256, phase, status, batches_completed and comment; batches counts planned executions,
     not committed writes. No SQL text, provider errors or row data are returned.
 
     CLI Example:

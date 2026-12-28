@@ -11,6 +11,7 @@ from pathlib import Path, PureWindowsPath
 from time import monotonic
 
 from saltext.mssql.utils import _connection
+from saltext.mssql.utils import _operation
 
 _LIMIT = 8 * 1024 * 1024
 _ENCODINGS = {"auto", "utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be"}
@@ -148,8 +149,14 @@ def _remaining(start, timeout):
 def run(salt, pillar, source, database, instance_name, saltenv, encoding, timeout,
         source_hash, confirm, test):
     """Return only fixed diagnostics and metadata, never file or provider text."""
-    result = dict(result=False, sha256="", batches=0, batches_completed=0, phase="validate",
-                  outcome="failed", comment="Invalid SQL file arguments.")
+    result = dict(sha256="", batches=0, batches_completed=0, phase="validate")
+    message = "Invalid SQL file arguments."
+    attempted = False
+
+    def reject():
+        return _operation.outcome("uncertain" if attempted else "failed", message,
+                                  stage=result["phase"], code="file_" + result["phase"], **result)
+
     try:
         if (type(test) is not bool or type(confirm) is not bool
                 or type(timeout) is not int or not 1 <= timeout <= 86400
@@ -157,47 +164,48 @@ def run(salt, pillar, source, database, instance_name, saltenv, encoding, timeou
                 or len(database) > 128 or "\0" in database
                 or not re.fullmatch(r"[A-Za-z0-9_$#]{1,16}", instance_name)
                 or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", saltenv)):
-            return result
+            return reject()
         encoding = encoding.lower().replace("_", "-")
         if encoding not in _ENCODINGS:
-            return result
+            return reject()
         if not test and not confirm:
-            result["comment"] = "Execution requires confirm=True. Use test=True to preview."
-            return result
-        result["comment"] = "Cannot read a trusted local SQL file (maximum 8 MiB)."
+            message = "Execution requires confirm=True. Use test=True to preview."
+            return reject()
+        message = "Cannot read a trusted local SQL file (maximum 8 MiB)."
         data = _read(salt, source, saltenv)
         if len(data) > _LIMIT:
-            return result
+            return reject()
         result["sha256"] = hashlib.sha256(data).hexdigest()
         if source_hash is not None:
-            result["comment"] = "Invalid or mismatched source_hash."
+            message = "Invalid or mismatched source_hash."
             if not isinstance(source_hash, str) or source_hash.lower() != result["sha256"]:
-                return result
-        result["comment"] = "Invalid SQL encoding, quoting, batch limit or unsupported directive."
+                return reject()
+        message = "Invalid SQL encoding, quoting, batch limit or unsupported directive."
         batches = _batches(_decode(data, encoding))
         result["batches"] = len(batches)
+        action = {"file": {"action": "execute", "sha256": result["sha256"], "batches": len(batches)}}
         if test:
-            result.update(result=True, phase="preview", outcome="planned", comment="SQL file parsed; no SQL executed.")
-            return result
-        result["comment"] = "SQL session could not be opened; no batches submitted."
+            result["phase"] = "preview"
+            return _operation.outcome("planned", "SQL file parsed; no SQL executed.", action, **result)
+        message = "SQL session could not be opened; no batches submitted."
         result["phase"] = "connect"
         start = monotonic()
         with closing(_connection.connect(instance_name, pillar, timeout, database)) as conn:
             for index, batch in enumerate(batches, 1):
-                result["comment"] = (
+                message = (
                     f"SQL file failed at batch {index}; partial execution possible. "
                     "Verify server state before retrying."
                 )
                 # pyodbc copies the statement timeout at cursor creation.
                 conn.timeout = _remaining(start, timeout)
                 with closing(conn.cursor()) as cursor:
-                    result.update(phase="execute", outcome="uncertain")
+                    result["phase"] = "execute"
+                    attempted = True
                     cursor.execute(batch)
                     while cursor.nextset():
                         _remaining(start, timeout)
                     result["batches_completed"] = index
                     _remaining(start, timeout)
     except Exception:
-        return result
-    result.update(result=True, phase="execute", outcome="applied", comment="SQL file executed successfully.")
-    return result
+        return reject()
+    return _operation.outcome("applied", "SQL file executed successfully.", action, **result)

@@ -52,9 +52,9 @@ class AgentGuardTests(unittest.TestCase):
         self.assertIs(result["result"], False)
         self.assertEqual(result["changes"], {})
         self.assertNotIn("private", str(result))
-        self.assertIn("ODBC statement failed", result["error"])
-        self.assertIn("permission_denied", result["error"])
-        self.assertIn("rollback outcome uncertain", result["error"])
+        self.assertIn("ODBC statement failed", result["error"]["message"])
+        self.assertIn("permission_denied", result["error"]["message"])
+        self.assertIn("rollback outcome uncertain", result["error"]["message"])
 
 
     def test_operator_delete_keeps_lock_through_verification(self):
@@ -125,10 +125,10 @@ class AgentGuardTests(unittest.TestCase):
     def test_alert_settings_roundtrip(self):
         row = dict(name="IO", enabled=False, severity=0, message_id=825)
         self.rows = [row, row, dict(row, message_id=0)]
-        settings = agent.alert_info("IO")["alert"]["settings"]
+        settings = agent.alert_info("IO")["item"]["settings"]
         self.assertEqual(settings, dict(enabled=False, message_id=825))
-        self.assertEqual(agent.manage_alert("IO", **settings, test=True)["changes"], {})
-        self.assertIsNone(agent.alert_info("IO")["alert"]["settings"])
+        self.assertEqual(agent.manage_alert("IO", **settings, test=True)["status"], "noop")
+        self.assertIsNone(agent.alert_info("IO")["item"]["settings"])
         self.cursor.execute.assert_not_called()
 
     def test_ambiguous_alert_is_not_managed(self):

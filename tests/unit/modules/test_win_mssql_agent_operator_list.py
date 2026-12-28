@@ -30,7 +30,10 @@ def test_bulk_operator_projection(inventory, count):
     ]
     query.side_effect = [CAPS, {"rows": rows}]
     result = agent.operator_list("OPS")
-    assert json.loads(json.dumps(result)) == {"result": True, "operators": rows}
+    assert json.loads(json.dumps(result)) == {"result": True, "items": [
+        dict(id=dict(name=row["name"]), scope=dict(instance_name="OPS"),
+             settings={k: v for k, v in row.items() if k != "name" and v is not None},
+             state=dict(email_address=row["email_address"], enabled=row["enabled"])) for row in rows]}
     connect.assert_called_once_with("OPS", {}, 10, "msdb")
     connect.return_value.close.assert_called_once_with()
     connect.return_value.cursor.assert_not_called()
@@ -59,7 +62,7 @@ def test_failure_never_reports_empty_or_driver_details(inventory, stage):
         connect.return_value.close.side_effect = failure
     result = agent.operator_list()
     assert result["result"] is False
-    assert "operators" not in result
+    assert "items" not in result
     assert "private" not in json.dumps(result)
     assert "SELECT" in result["error"]
     connect.assert_called_once_with("MSSQLSERVER", {}, 10, "msdb")
@@ -78,6 +81,6 @@ def test_projection_matches_operator_info(inventory):
     _, query = inventory
     row = {"name": "Support", "email_address": None, "enabled": False}
     query.side_effect = [CAPS, {"rows": [row]}, CAPS, {"rows": [row]}]
-    assert agent.operator_list()["operators"] == [agent.operator_info("Support")["operator"]]
+    assert agent.operator_list()["items"] == [agent.operator_info("Support")["item"]]
     bulk, single = (call.args[1].split("FROM")[0] for call in query.call_args_list[1::2])
     assert bulk.split() == single.split()

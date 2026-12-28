@@ -2,6 +2,7 @@
 
 import re
 
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils import _script_marker as _marker
 
 __virtualname__ = "win_mssql_script"
@@ -87,42 +88,43 @@ def applied(name, database=None, test_sql=None, set_sql=None, test_parameters=No
             test_parameters=test_parameters, set_parameters=set_parameters, timeout=timeout,
             statement_timeout=statement_timeout, test=test, confirm=confirm,
         )
-        if report["result"] is False:
-            kind = report.get("error_type")
-            if kind == "VerificationError":
-                evidence = report.get("changes")
-                if test or not isinstance(evidence, dict) or evidence.get("set_executed") is not True:
-                    return ret
-                if report.get("outcome") == "failed":
-                    ret["comment"] = "Marker verification failed; rollback returned without error"
-                    return ret
-                ret["changes"] = {"set_executed": True}
-            ret["comment"] = _ERRORS.get(kind, ret["comment"])
-            return ret
-        if report["result"] is not True or not isinstance(report["changes"], dict):
-            return ret
-        changes = {}
-        if report["changes"]:
-            delta = report["changes"]["compliant"]
-            if (set(report["changes"]) != {"compliant"} or not isinstance(delta, dict)
+        status = report["status"]
+        if status in ("planned", "applied"):
+            changes = report["plan" if status == "planned" else "changes"]
+            delta = changes["compliant"]
+            if (set(changes) != {"compliant"} or not isinstance(delta, dict)
                     or set(delta) != {"old", "new"}
                     or delta["old"] is not False or delta["new"] is not True):
                 return ret
-            changes = {"compliant": {"old": False, "new": True}}
+            comment = "Marker change planned" if test else "Marker change verified"
+        elif status == "noop":
+            comment = "Marker already matches"
+        elif status in ("failed", "uncertain") and report["changes"] == {}:
+            code = report["error"]["code"]
+            comment = _ERRORS.get(code, ret["comment"])
+            if code == "VerificationError":
+                if test or report.get("set_executed") is not True:
+                    return ret
+                if status == "failed":
+                    comment = "Marker verification failed; rollback returned without error"
+        else:
+            return ret
+        return _operation.state(name, dict(report, comment=comment), test)
     except Exception:
         return ret
-    comment = "Marker already matches"
-    if changes:
-        comment = "Marker change planned" if test else "Marker change verified"
-    return {"name": name, "result": None if test and changes else True, "changes": changes,
-            "comment": comment}
 
 
-def _digest(report):
-    if (report["result"] is not True or type(report["batches"]) is not int
-            or report["batches"] < 1 or not re.fullmatch("[0-9a-f]{64}", report["sha256"])):
+def _digest(report, test):
+    digest, batches = report["sha256"], report["batches"]
+    action = {"file": {"action": "execute", "sha256": digest, "batches": batches}}
+    if (report["result"] is not True or type(batches) is not int or batches < 1
+            or not re.fullmatch("[0-9a-f]{64}", digest)
+            or report["status"] != ("planned" if test else "applied")
+            or type(report["batches_completed"]) is not int
+            or report["batches_completed"] != (0 if test else batches)
+            or _operation.state("file", report, test)["changes"] != action):
         raise ValueError("Invalid execution report")
-    return report["sha256"]
+    return digest
 
 
 def _file(ret, test, run_on_change, **options):
@@ -140,23 +142,24 @@ def _file(ret, test, run_on_change, **options):
             ret["comment"] = "SQL file preview failed; check the source, hash and parameters"
             execute = __salt__["win_mssql_script.execute_file"]
             plan = execute(**options, test=True, confirm=False)
-            digest = _digest(plan)
+            digest = _digest(plan, True)
             if previous and (not run_on_change or previous == digest):
-                ret.update(result=True, comment="SQL file already applied for this identity")
-                return ret
-            changes = {"sha256": {"old": previous, "new": digest}, "batches": plan["batches"]}
+                reply = _operation.outcome("noop", "SQL file already applied for this identity")
+                return _operation.state(ret["name"], reply, test)
+            changes = {"sha256": {"old": previous, "new": digest},
+                       "file": {"action": "execute", "batches": plan["batches"]}}
             if test:
-                ret.update(result=None, changes=changes, comment="SQL file execution planned")
-                return ret
+                reply = _operation.outcome("planned", "SQL file execution planned", changes)
+                return _operation.state(ret["name"], reply, test)
             ret["comment"] = "Cannot persist the pending SQL file marker"
             _marker.write(path, "uncertain", digest)
             ret["comment"] = f"SQL outcome uncertain. Verify SQL before clearing {path.name}"
             options["source_hash"] = digest
             result = execute(**options, test=False, confirm=True)
-            if _digest(result) != digest or result["batches"] != plan["batches"]:
+            if _digest(result, False) != digest or result["batches"] != plan["batches"]:
                 return ret
             _marker.write(path, "applied", digest)
     except Exception:
         return ret
-    ret.update(result=True, changes=changes, comment="SQL file applied")
-    return ret
+    reply = _operation.outcome("applied", "SQL file applied", changes)
+    return _operation.state(ret["name"], reply, test)

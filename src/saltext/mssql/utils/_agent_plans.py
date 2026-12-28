@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from dataclasses import field
 from datetime import datetime
 
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils._sql import execute_query
 
 
@@ -480,3 +481,15 @@ def failsafe(conn, ensure, name=None, notification_method=None, allow_replace=Fa
             failsafenetsendaddress=operator.get("netsend_address") or "",
         )
     return plan
+
+def submit(function, test, ensure, allow_drop=False, **kwargs):
+    """Guard destructive intent before invoking a public Agent execution function."""
+    if type(test) is not bool or type(allow_drop) is not bool or ensure not in ("present", "absent"):
+        return _operation.outcome("failed", "Invalid ensure, test or allow_drop", stage="validate")
+    if ensure == "absent" and not allow_drop:
+        return _operation.outcome("failed", "Removing SQL Agent configuration requires allow_drop=True",
+                                  stage="validate")
+    try:
+        return function(ensure=ensure, confirm=not test, test=test, **kwargs)
+    except Exception:
+        return _operation.outcome("failed", "SQL Agent operation failed; inspect before retrying.")

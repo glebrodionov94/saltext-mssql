@@ -3,6 +3,7 @@
 from contextlib import closing
 
 from saltext.mssql.utils import _agent_mail as _mail
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils._connection import connect
 from saltext.mssql.utils._platform import is_windows
 
@@ -42,9 +43,11 @@ def info(instance_name="MSSQLSERVER"):
                                 save_in_sent_folder=row["save_in_sent_folder"])
             elif not row["enabled"] and row["profile_name"] is None:
                 settings = dict(enabled=False, save_in_sent_folder=row["save_in_sent_folder"])
-            return {"result": True, "settings": settings, "enabled": row["enabled"], "profile_name": row["profile_name"],
-                    "profile_exists": row["active_id"] is not None,
-                    "save_in_sent_folder": row["save_in_sent_folder"]}
+            observed = dict(enabled=row["enabled"], profile_name=row["profile_name"],
+                            profile_exists=row["active_id"] is not None,
+                            save_in_sent_folder=row["save_in_sent_folder"])
+            return dict(result=True, exists=True, item=dict(id={}, scope=dict(instance_name=instance_name),
+                                                           settings=settings, state=observed))
     except Exception as exc:
         return {"result": False, "error": _error(exc)}
 
@@ -77,11 +80,11 @@ def manage(enabled, profile_name=None, instance_name="MSSQLSERVER", save_in_sent
     """
     Select an existing Database Mail profile or clear the Agent association.
 
-    Use test=True for a preview (result=None on drift) or confirm=True for a
+    Use test=True for a preview (status=planned on drift) or confirm=True for a
     verified update. A match returns True without writes. Omit profile_name
     when disabling. Omit save_in_sent_folder to preserve that Agent property.
     Changes require a separately scheduled SQL Server Agent restart. Check
-    phase, outcome and activation before acting: uncertain means inspect first.
+    phase, status and activation before acting: uncertain means inspect first.
 
     CLI Example:
 
@@ -102,13 +105,12 @@ def manage(enabled, profile_name=None, instance_name="MSSQLSERVER", save_in_sent
             before = _mail.snapshot(conn, profile_name)
             target, changes = _mail.plan(before, enabled, save_in_sent_folder)
             if not changes:
-                return {"result": True, "changes": {}, "restart_required": False,
-                        "phase": "read", "outcome": "noop", "activation": "unknown",
-                        "comment": "Configured Agent mail settings already match"}
+                return _operation.outcome("noop", "Configured Agent mail settings already match",
+                                          phase="read", restart_required=False, activation="unknown")
             if test:
-                return {"result": None, "changes": changes, "restart_required": True,
-                        "phase": "preview", "outcome": "planned", "activation": "restart_after_apply",
-                        "comment": "Would update mail settings; restart SQL Server Agent after apply"}
+                return _operation.outcome(
+                    "planned", "Would update mail settings; restart SQL Server Agent after apply",
+                    changes, phase="preview", restart_required=True, activation="restart_after_apply")
             phase = "write"
             attempted = True
             _write(conn, changes, before)
@@ -117,17 +119,17 @@ def manage(enabled, profile_name=None, instance_name="MSSQLSERVER", save_in_sent
             if after["active_id"] == after["requested_id"] == before["requested_id"]:
                 confirmed = {key: delta for key, delta in changes.items() if after[key] == delta["new"]}
             _mail.verify(before, after, target)
-            return {"result": True, "changes": changes, "restart_required": True,
-                    "phase": "verify", "outcome": "applied", "activation": "restart_required",
-                    "comment": "Verified configured mail settings. Restart SQL Server Agent separately"}
+            return _operation.outcome(
+                "applied", "Verified configured mail settings. Restart SQL Server Agent separately",
+                changes, phase="verify", restart_required=True, activation="restart_required")
     except Exception as exc:
         error = _error(exc)
         if attempted:
             error += " Changes may be partial; inspect settings before restarting SQL Server Agent."
         outcome = "uncertain" if attempted else "failed"
-        return {"result": False, "changes": confirmed, "error": error, "restart_required": attempted,
-                "phase": phase, "outcome": "partial" if confirmed else outcome,
-                "activation": "inspect" if attempted else "unknown"}
+        return _operation.outcome("partial" if confirmed else outcome, error, confirmed,
+                                  stage=phase, phase=phase, restart_required=attempted,
+                                  activation="inspect" if attempted else "unknown")
 
 
 def disable(instance_name="MSSQLSERVER", confirm=False, test=False):

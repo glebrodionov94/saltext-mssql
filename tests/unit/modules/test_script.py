@@ -115,12 +115,15 @@ def test_preview_write_verify_repeat(api):
     module, sql = api
     sql.query.side_effect = [row(0), row(0), row(1), row(1)]
     preview = module.apply(**OPTIONS)
-    assert preview == {"result": True, "phase": "preview", "outcome": "planned",
-                       "changes": {"compliant": {"old": False, "new": True}}}
+    assert preview["result"] is True and preview["status"] == "planned" and preview["phase"] == "preview"
+    assert preview["changes"] == {} and preview["plan"] == {"compliant": {"old": False, "new": True}}
     sql.execute.assert_not_called()
-    assert module.apply(**OPTIONS, test=False, confirm=True) == dict(preview, phase="verify", outcome="applied")
-    assert module.apply(**OPTIONS, test=False, confirm=True) == {"result": True, "changes": {},
-                                                               "phase": "read", "outcome": "noop"}
+    result = module.apply(**OPTIONS, test=False, confirm=True)
+    assert result["result"] is True and result["status"] == "applied" and result["phase"] == "verify"
+    assert result["changes"] == preview["plan"]
+    repeat = module.apply(**OPTIONS, test=False, confirm=True)
+    assert repeat["result"] is True and repeat["status"] == "noop" and repeat["phase"] == "read"
+    assert not repeat["changes"]
     sql.execute.assert_called_once_with(statement=WRITE, parameters=(7,), confirm=True, **TARGET)
     assert sql.query.call_args_list == [call(statement=READ, parameters=(7,), **TARGET)] * 4
 
@@ -164,7 +167,7 @@ def test_no_replay_or_leaks(api, caplog, outcome):
     verified = outcome in ("unreadable", "missing")
     assert sql.query.call_count == (2 if verified else 1)
     if verified:
-        assert result["changes"] == {"set_executed": True}
+        assert result["set_executed"] is True and result["status"] == "uncertain" and not result["changes"]
 
 
 @pytest.mark.parametrize("count", [0, 2, None])
@@ -177,7 +180,7 @@ def test_update_requires_one_existing_key_before_plan_or_write(api, count, previ
     result = module.apply("Reports", probe, update, ["ok", 7], ["ok", 7],
                           test=preview, confirm=True)
     sql.execute.assert_not_called()
-    assert result["result"] is False and result["error_type"] == "ReadError"
+    assert result["result"] is False and result["error"]["code"] == "ReadError"
     assert sql.query.call_args_list == [
         call(statement=probe, parameters=("ok", 7), **TARGET),
         call(statement=READ, parameters=(7,), **TARGET),
@@ -197,13 +200,15 @@ def test_bound_update_has_a_one_row_limit(api, caplog):
     assert not sql.mock_calls
     sql.query.side_effect = [row(0), row(1), row(0), row(1), row(1), row(1)]
     preview = module.apply(**{**args, "test": True}, set_sql=update)
-    assert preview == {"result": True, "phase": "preview", "outcome": "planned",
-                       "changes": {"compliant": {"old": False, "new": True}}}
+    assert preview["result"] is True and preview["status"] == "planned" and preview["phase"] == "preview"
+    assert preview["changes"] == {} and preview["plan"] == {"compliant": {"old": False, "new": True}}
     sql.execute.assert_not_called()
     result = module.apply(**args, set_sql=update)
-    assert result == dict(preview, phase="verify", outcome="applied")
-    assert module.apply(**args, set_sql=update) == {"result": True, "changes": {},
-                                                               "phase": "read", "outcome": "noop"}
+    assert result["result"] is True and result["status"] == "applied" and result["phase"] == "verify"
+    assert result["changes"] == preview["plan"]
+    repeat = module.apply(**args, set_sql=update)
+    assert repeat["result"] is True and repeat["status"] == "noop" and repeat["phase"] == "read"
+    assert not repeat["changes"]
     assert sql.query.call_count == 6
     sql.execute.assert_called_once_with(statement=update, parameters=tuple(data), confirm=True,
                                        **TARGET)
@@ -347,7 +352,7 @@ def test_ambiguous_probe_cannot_authorize_write(api, probe):
     module, sql = api
     sql.query.side_effect = [probe, row(1)]
     report = module.apply(**OPTIONS, test=False, confirm=True)
-    assert report["result"] is False and report["error_type"] == "ReadError"
+    assert report["result"] is False and report["error"]["code"] == "ReadError"
     assert "sentinel" not in repr(report)
     sql.execute.assert_not_called()
 
@@ -359,8 +364,8 @@ def test_readback_cannot_override_contradictory_write_count(api, count):
     sql.query.side_effect = [row(0), row(1)]
     sql.execute.return_value = {"result": True, "rowcount": count}
     result = module.apply(**OPTIONS, test=False, confirm=True)
-    assert result["result"] is False and result["error_type"] == "VerificationError"
-    assert result["changes"] == {"set_executed": True}
+    assert result["result"] is False and result["error"]["code"] == "VerificationError"
+    assert result["set_executed"] is True and result["status"] == "failed" and not result["changes"]
     assert sql.query.call_count == 1 and sql.execute.call_count == 1
     sql.connect.return_value.rollback.assert_called_once()
     sql.connect.return_value.commit.assert_not_called()
@@ -379,7 +384,7 @@ def test_control_separators_are_not_stripped_for_preview(api, options):
     module, sql = api
     sql.query.return_value = row(0)
     result = module.apply(**{**OPTIONS, **options})
-    assert result["result"] is False and result["error_type"] == "InvalidInput"
+    assert result["result"] is False and result["error"]["code"] == "InvalidInput"
     assert not sql.mock_calls
 
 
@@ -399,7 +404,7 @@ def test_transaction_failure_has_no_replay(api, stage):
             conn.rollback.side_effect = RuntimeError("private")
     result = module.apply(**OPTIONS, test=False, confirm=True)
     assert result["result"] is False and "private" not in str(result)
-    assert result["outcome"] == ("uncertain" if stage in ("commit", "rollback") else "failed")
+    assert result["status"] == ("uncertain" if stage in ("commit", "rollback") else "failed")
     assert sql.execute.call_count == (0 if stage == "lock" else 1)
     conn.rollback.assert_called_once()
     sql.query.assert_called_once()
@@ -448,5 +453,5 @@ def test_two_clients_recheck_the_marker_after_lock(api):
     sql.query.side_effect = query
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda _: module.apply(**OPTIONS, test=False, confirm=True), range(2)))
-    assert sorted(result["outcome"] for result in results) == ["applied", "noop"]
+    assert sorted(result["status"] for result in results) == ["applied", "noop"]
     assert writes == [(7,)] and len(sessions) == 2 and not lock.locked()

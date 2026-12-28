@@ -9,7 +9,13 @@ from saltext.mssql.utils import _database_mail as mail
 
 _ADDRESS = "ops@example.org"
 _HOST = "smtp.example.org"
-_CONFIG = dict(name="Ops", profile_name="Alerts", email_address=_ADDRESS, mail_server_name=_HOST)
+def config(**values):
+    controls = {k: values.pop(k) for k in ("username", "password", "update_password") if k in values}
+    return dict(name="Ops", profile_name="Alerts", **controls,
+                settings=dict(dict(email_address=_ADDRESS, mail_server_name=_HOST), **values))
+
+
+_CONFIG = config()
 _ACCOUNT = dict(account_id=7, name="Ops", email_address=_ADDRESS, display_name=_ADDRESS,
                 replyto_address=_ADDRESS, description="", servername=_HOST, port=25, username=None,
                 use_default_credentials=0, enable_ssl=1)
@@ -121,7 +127,7 @@ class DatabaseMailTests(unittest.TestCase):
         old = dict(_ACCOUNT, display_name="O'Brien", port=2525, enable_ssl=0)
         self.data(old, _PROFILE, [_LINK])
         self.data(dict(old, use_default_credentials=1), _PROFILE, [_LINK])
-        result = state.managed(**_CONFIG, use_default_credentials=True)
+        result = state.managed(**config(use_default_credentials=True))
         self.assertTrue(result["result"], result)
         self.assertEqual(set(result["changes"]), {"account"})
         sql, params = self.commands()[0]
@@ -135,7 +141,7 @@ class DatabaseMailTests(unittest.TestCase):
         description = "SQL reports"
         self.existing()
         self.data(dict(_ACCOUNT, description=description), dict(_PROFILE, description=description), [_LINK])
-        result = state.managed(**_CONFIG, description=description)
+        result = state.managed(**config(description=description))
         self.assertTrue(result["result"], result)
         self.assertEqual(set(result["changes"]), {"profile", "account"})
         self.assertIn("update_profile", self.commands()[1][0])
@@ -143,7 +149,7 @@ class DatabaseMailTests(unittest.TestCase):
     def test_global_logging_only_if_explicit(self):
         self.existing()
         self.existing(level="3")
-        result = state.managed(**_CONFIG, logging_level="Verbose")
+        result = state.managed(**config(logging_level="Verbose"))
         self.assertTrue(result["result"], result)
         self.assertEqual(set(result["changes"]), {"logging_level"})
         self.assertEqual(self.commands()[0][1], ("LoggingLevel", "3"))
@@ -181,16 +187,16 @@ class DatabaseMailTests(unittest.TestCase):
         for _ in range(2):
             self.data(dict(_ACCOUNT, username="private-user"), _PROFILE, [_LINK])
         info = api.info("Ops", "Alerts")
-        self.assertTrue(info["external_credentials"])
+        self.assertTrue(info["item"]["state"]["external_credentials"])
         self.assertNotIn("private-user", str(info))
-        result = state.managed(**_CONFIG, tcp_port=465)
+        result = state.managed(**config(tcp_port=465))
         self.assertFalse(result["result"])
         self.assertNotIn("private-user", str(result))
         self.assertFalse(self.commands())
 
     def test_shared_account_change_refused(self):
         self.data(_ACCOUNT, _PROFILE, [_LINK, dict(_LINK, profile_id=9)])
-        result = state.managed(**_CONFIG, tcp_port=2525)
+        result = state.managed(**config(tcp_port=2525))
         self.assertFalse(result["result"])
         self.assertIn("another profile", result["comment"])
         self.assertFalse(self.commands())
@@ -222,7 +228,7 @@ class DatabaseMailTests(unittest.TestCase):
                         dict(reply_to_address="b@x\nbcc:evil"), dict(display_name=" "),
                         dict(mail_server_name="bad ;"), dict(use_default_credentials="true")):
             self.data()
-            result = state.managed(**{**_CONFIG, **invalid})
+            result = state.managed(**config(**invalid))
             self.assertFalse(result["result"], invalid)
         self.assertFalse(self.commands())
 
@@ -282,7 +288,7 @@ class DatabaseMailTests(unittest.TestCase):
                 self.existing()
                 account = dict(_ACCOUNT, port=587, **changed)
                 self.data(account, _PROFILE, [dict(_LINK, account_id=account["account_id"])])
-                result = state.managed(**_CONFIG, tcp_port=587)
+                result = state.managed(**config(tcp_port=587))
                 self.assertIs(result["result"], False)
                 self.assertIn("verification", result["comment"])
                 self.assertFalse(result["changes"])
@@ -322,7 +328,7 @@ class DatabaseMailTests(unittest.TestCase):
                 for preview in (True, False):
                     self.opts["test"] = preview
                     self.data(_ACCOUNT, _PROFILE, links, grants)
-                    response = state.managed(**_CONFIG, **changes)
+                    response = state.managed(**config(**changes))
                     self.assertIs(response["result"], False)
                     self.assertFalse(response["changes"])
                     self.assertFalse(self.commands())
@@ -380,10 +386,12 @@ class DatabaseMailTests(unittest.TestCase):
         with patch.object(mail, "snapshot", traced):
             result = api.info("Ops", "Alerts")
         self.assertIs(result["result"], True)
-        self.assertEqual(set(result), {
-            "result", "enabled", "broker", "account", "profile", "external_credentials",
+        self.assertEqual(set(result), {"result", "exists", "item"})
+        self.assertEqual(set(result["item"]), {"id", "scope", "state", "settings"})
+        self.assertEqual(set(result["item"]["state"]), {
+            "enabled", "broker", "account", "profile", "external_credentials",
             "linked", "other_accounts", "other_profiles", "granted", "next_sequence",
-            "settings", "logging_level", "sequence_number", "public_profile", "default_profile", "private_grants",
+            "logging_level", "sequence_number", "public_profile", "default_profile", "private_grants",
         })
 
     def test_deferred_provider_failure_rolls_back_without_disclosure(self):
@@ -400,7 +408,7 @@ class DatabaseMailTests(unittest.TestCase):
     def test_conflicting_global_logging_evidence_is_not_a_noop(self):
         self.existing()
         self.answers[3][1].append({"paramname": "LoggingLevel", "paramvalue": "3"})
-        response = api.manage(**_CONFIG, logging_level="Extended", test=True)
+        response = api.manage(**config(logging_level="Extended"), test=True)
         self.assertIs(response["result"], False)
         self.assertFalse(response["changes"])
         self.cursor.execute.assert_not_called()
@@ -419,3 +427,39 @@ class DatabaseMailTests(unittest.TestCase):
                 self.assertIn("unambiguous", result["comment"])
                 self.assertFalse(self.commands())
         self.conn.commit.assert_not_called()
+
+    def test_absence_requires_both_objects_missing(self):
+        self.data()
+        self.answers.append(("help_principalprofile", []))
+        missing = api.info("Ops", "Alerts")
+        self.assertTrue(missing["result"])
+        self.assertFalse(missing["exists"])
+        self.assertIsNone(missing["item"])
+        self.data(profile=_PROFILE)
+        survivor = api.info("Ops", "Alerts")
+        self.assertTrue(survivor["exists"])
+        self.assertIsNone(survivor["item"]["settings"])
+        self.assertFalse(survivor["item"]["state"]["linked"])
+
+    def test_commit_error_is_not_an_applied_plan(self):
+        self.data()
+        self.existing()
+        self.conn.commit.side_effect = TimeoutError("private-marker")
+        reply = api.manage(**_CONFIG, confirm=True)
+        self.assertEqual(reply["status"], "uncertain")
+        self.assertEqual(reply["error"]["stage"], "commit")
+        self.assertNotIn("private-marker", str(reply))
+        self.assertEqual(reply["changes"], {})
+        self.conn.commit.assert_called_once()
+
+    def test_settings_preview_is_immutable_and_secret_free(self):
+        self.existing()
+        args = config(tcp_port=587, enable_ssl=False)
+        original = args["settings"].copy()
+        preview = api.manage(**args, test=True)
+        self.assertEqual(args["settings"], original)
+        self.assertEqual(preview["status"], "planned")
+        self.assertEqual(preview["changes"], {})
+        self.assertEqual(preview["plan"]["account"]["new"]["tcp_port"], 587)
+        self.assertIs(preview["plan"]["account"]["new"]["enable_ssl"], False)
+        self.cursor.execute.assert_not_called()

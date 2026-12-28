@@ -19,8 +19,13 @@ install-admin-procedures:
 
 Direct calls with `confirm=True` execute each time. The state records success locally in the minion cache by instance, database and state name. A changed file runs again only with `run_on_change: true`. Cache loss can replay SQL; a restored database can still have an old marker. Protect the cache. Use independently idempotent scripts. A failure can leave completed batches committed. Inspect the database before clearing an uncertain marker; never blindly retry. `GO` separates batches on one session, preserving temporary tables and Agent tokens. The ODBC budget is not a hard process deadline.
 
+Execution previews return `result: true`, a `plan` and empty `changes`.
+On success `changes.file` describes the one-shot `execute` action, digest and
+batch count. This is not a database diff. Failures include `error.code` and
+`error.stage`; batch counters stay outside `changes`.
+
 `phase` identifies validation, preview, connection or execution (`validate`,
-`preview`, `connect`, `execute`). `outcome` is `planned`, `applied`, `failed`
+`preview`, `connect`, `execute`). `status` is `planned`, `applied`, `failed`
 before submission or `uncertain` after a possible submission. `batches` counts
 planned batches; `batches_completed` counts those whose ODBC results were
 fully drained. Neither counter proves commit or application-level success.
@@ -80,7 +85,7 @@ DSC, `sqlcmd` или оболочку. Это границы API, а не под
 | --- | --- | --- |
 | `win_mssql_script.get` | `get_sql`, `parameters` | `result: true`, `value` — число строк |
 | `win_mssql_script.test` | `test_sql`, `parameters` | `compliant: true` при одной строке, `false` при нуле; больше одной — ошибка |
-| `win_mssql_script.apply` | `test_sql`, `set_sql`, `test_parameters`, `set_parameters` | `changes` — план или проверенное изменение; `{}` при соответствии |
+| `win_mssql_script.apply` | `test_sql`, `set_sql`, `test_parameters`, `set_parameters` | `plan` — план, `changes` — проверенное изменение; `{}` при соответствии |
 | `win_mssql_script.applied` (state) | те же поля и `name` (метка Salt) | `result: null` только для запланированного изменения, `true` при успехе и повторе |
 
 Общие тайм-ауты в секундах: `timeout=5` на подключение, `statement_timeout=30`
@@ -183,10 +188,10 @@ reports-marker:
 Состояние возвращает только проверенный переход `compliant` от `false` к
 `true` или пустой `changes`; в предварительном просмотре оно никогда не
 сообщает о выполнении Set. При отказе возвращается `result: false`; после
-выполненного Set при неопределённом исходе — также `changes: {set_executed: true}`.
-Это свидетельство исполнения, не подтверждение фиксации. Если откат после
-ошибки проверки завершился без ошибки, State оставляет `changes` пустым.
-В execution поле `phase` указывает этап, `outcome` — `planned`, `noop`,
+выполненного Set execution сообщает `set_executed: true` вне `changes`.
+Это свидетельство исполнения, не подтверждение фиксации. При неопределённом исходе и после
+отката State оставляет `changes` пустым.
+В execution поле `phase` указывает этап, `status` — `planned`, `noop`,
 `applied`, `failed` или `uncertain` (например, при ошибке фиксации,
 отката или контрольного чтения после фиксации).
 Ошибка драйвера или тайм-аут не доказывают откат. Проверьте запись вручную

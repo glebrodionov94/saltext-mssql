@@ -33,9 +33,14 @@ def test_bulk_alerts(provider, count):
     query.side_effect = [CAPS, {"rows": rows}]
     for row in expected:
         key = "severity" if row["severity"] else "message_id"
-        row["settings"] = {key: row[key], "enabled": row["enabled"]}
+        name = row.pop("name")
+        settings = {key: row[key], "enabled": row["enabled"]}
+        row_copy = row.copy()
+        row.clear()
+        row.update(id=dict(name=name), scope=dict(instance_name="MSSQLSERVER"),
+                   settings=settings, state=row_copy)
     result = agent.alert_list()
-    assert json.loads(json.dumps(result)) == {"result": True, "alerts": expected}
+    assert json.loads(json.dumps(result)) == {"result": True, "items": expected}
     connect.assert_called_once_with("MSSQLSERVER", {}, 10, "msdb")
     connect.return_value.close.assert_called_once_with()
     assert query.call_count == 2
@@ -55,7 +60,7 @@ def test_matches_alert_info_for_non_message_alert(provider):
     result = agent.alert_list("LAB")
     connect.assert_called_once_with("LAB", {}, 10, "msdb")
     info = agent.alert_info("Counter", "LAB")
-    assert result["alerts"] == [info["alert"]]
+    assert result["items"] == [info["item"]]
     queries = [" ".join(call.args[1].split()).partition(" FROM")[0] for call in query.call_args_list]
     assert queries[1] == queries[3]
 
@@ -84,7 +89,7 @@ def test_no_partial_inventory_or_driver_diagnostics(provider, failure):
         connect.return_value.close.side_effect = error
     result = agent.alert_list()
     assert result["result"] is False and result["error"]
-    assert "alerts" not in result and "private" not in json.dumps(result)
+    assert "items" not in result and "private" not in json.dumps(result)
     if failure != "connect":
         connect.return_value.close.assert_called_once_with()
     if failure == "unsupported":

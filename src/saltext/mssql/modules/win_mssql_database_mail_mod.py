@@ -3,6 +3,7 @@
 from contextlib import closing
 
 from saltext.mssql.utils import _database_mail as _mail
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils._connection import connect
 from saltext.mssql.utils._platform import is_windows
 
@@ -25,8 +26,9 @@ def info(name, profile_name, instance_name="MSSQLSERVER"):
     """
     Return account and profile settings without SMTP credentials.
 
-    ``settings`` is reusable for a linked pair without external credentials,
-    otherwise null. It excludes grants and global logging.
+    ``item.settings`` is reusable for a linked pair without external credentials,
+    otherwise null. It excludes grants and global logging. Both objects
+    missing returns exists=False and item=None; survivors remain visible.
     ``sequence_number`` is null without a link. ``public_profile`` and
     ``default_profile`` describe the direct public grant only; ``private_grants``
     reports other principals without naming them. Reads are not atomic.
@@ -49,14 +51,19 @@ def info(name, profile_name, instance_name="MSSQLSERVER"):
                 "account", "profile", "external_credentials", "linked", "other_accounts",
                 "other_profiles", "granted", "next_sequence", "logging_level",
             )
-            return {"result": True, "enabled": status["enabled"], "broker": status["broker"],
-                    "settings": _mail.settings(current["account"], current["external_credentials"],
-                                               current["profile"]) if current["linked"] else None,
+            if not current["account"] and not current["profile"]:
+                return dict(result=True, exists=False, item=None, **status)
+            settings = _mail.settings(current["account"], current["external_credentials"],
+                                      current["profile"]) if current["linked"] else None
+            observed = {**status,
                     "sequence_number": current["associations"].get((current["account_id"], pid)),
                     "public_profile": (pid, 0) in grants,
                     "default_profile": grants.get((pid, 0), False),
                     "private_grants": any(p == pid and principal != 0 for p, principal in grants),
                     **{key: current[key] for key in public}}
+            return dict(result=True, exists=True, item=dict(
+                id=dict(name=name, profile_name=profile_name), scope=dict(instance_name=instance_name),
+                settings=settings, state=observed))
     except Exception as exc:
         return {"result": False, "error": _error(exc)}
 
@@ -78,21 +85,19 @@ def _execute(conn, plan, username, password):
 
 
 def manage(
-    name, profile_name, instance_name="MSSQLSERVER", ensure="present",
-    email_address=None, mail_server_name=None, display_name=None, reply_to_address=None,
-    description=None, tcp_port=None, use_default_credentials=None, enable_ssl=None,
-    logging_level=None, allow_drop=False, confirm=False, test=False,
+    name, profile_name, settings=None, instance_name="MSSQLSERVER", ensure="present",
+    allow_drop=False, confirm=False, test=False,
     username=None, password=None, update_password=False,
-    public_profile=None, default_profile=None, account_description=None, profile_description=None,
 ):
     """
     Reconcile an account, its profile and membership in one msdb transaction.
 
-    A preview returns result=None for changes and True on a no-op. Apply
+    Preview returns status=planned with a plan or noop. Apply
     requires confirm=True. Removal also requires allow_drop=True and a
     private, dedicated pair. Failures return result=False and empty changes;
     check the target after a provider failure before retrying.
 
+    The settings mapping requires email_address and mail_server_name.
     Use account_description and profile_description independently, or description
     for both. Rotation reports planned or submitted, never password equality.
 
@@ -105,8 +110,9 @@ def manage(
 
     .. code-block:: bash
 
-        salt-call --local win_mssql_database_mail.manage name=Ops profile_name=Alerts email_address=ops@example.org mail_server_name=smtp.example.org test=True
+        salt-call --local win_mssql_database_mail.manage name=Ops profile_name=Alerts settings='{"email_address":"ops@example.org","mail_server_name":"smtp.example.org"}' test=True
     """
+    stage = "validate"
     try:
         _mail.text(name, "account")
         _mail.text(profile_name, "profile")
@@ -118,6 +124,20 @@ def manage(
             raise _mail.MailError("ensure must be present or absent")
         if ensure == "absent" and allow_drop is not True:
             raise _mail.MailError("Removing an account and profile requires allow_drop=True")
+        fields = ("email_address", "mail_server_name", "display_name", "reply_to_address",
+                  "description", "tcp_port", "use_default_credentials", "enable_ssl",
+                  "logging_level", "public_profile", "default_profile", "account_description",
+                  "profile_description")
+        if ensure == "absent":
+            if settings is not None:
+                raise _mail.MailError("Removal does not accept settings")
+            settings = {}
+        if (not isinstance(settings, dict) or settings.keys() - set(fields)
+                or any(value is None for value in settings.values())):
+            raise _mail.MailError("Expected known, non-null Database Mail settings")
+        (email_address, mail_server_name, display_name, reply_to_address, description,
+         tcp_port, use_default_credentials, enable_ssl, logging_level, public_profile,
+         default_profile, account_description, profile_description) = map(settings.get, fields)
         _mail.validate_auth(ensure, username, password, update_password, use_default_credentials)
         _mail.access.validate(ensure, public_profile, default_profile, _mail.MailError)
         access = public_profile is True
@@ -129,6 +149,7 @@ def manage(
                 reply_to_address, account_description, tcp_port, use_default_credentials, enable_ssl,
                 logging_level)
         _mail.validate_settings(*args[2:], profile_description)
+        stage = "read"
         with closing(connect(instance_name, __pillar__, 15, "msdb")) as conn:
             status = _mail.capabilities(conn)
             if ensure == "present" and not all(status.values()):
@@ -146,24 +167,31 @@ def manage(
                 if not plan.calls:
                     if not test:
                         conn.rollback()
-                    return {"result": True, "changes": {}, "comment": "Database Mail already matches"}
+                    return _operation.outcome("noop", "Database Mail already matches")
                 if test:
-                    return {"result": None, "changes": plan.changes, "comment": "Would update Database Mail"}
+                    return _operation.outcome("planned", "Would update Database Mail", plan.delta())
+                stage = "write"
                 _execute(conn, plan, username, password)
+                stage = "verify"
                 after = _mail.snapshot(conn, name, profile_name, previous=before,
                                        username=username, access_requested=access)
                 if not _mail.verified(before, after, plan.changes):
                     raise _mail.MailError("Database Mail verification failed")
+                stage = "commit"
                 conn.commit()
-                if "password_rotation" in plan.changes:
-                    plan.changes["password_rotation"] = "submitted"
-                return {"result": True, "changes": plan.changes, "comment": "Verified Database Mail settings"}
+                rotation = {"password_rotation": "submitted"} if "password_rotation" in plan.changes else {}
+                return _operation.outcome("applied", "Verified Database Mail settings", plan.delta(), **rotation)
             except Exception:
                 if not test:
-                    conn.rollback()
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        stage = "rollback"
+                        raise
                 raise
     except Exception as exc:
-        return {"result": False, "changes": {}, "error": _error(exc)}
+        status = "uncertain" if stage in ("commit", "rollback") else "failed"
+        return _operation.outcome(status, _error(exc), stage=stage, code=f"mail_{stage}")
 
 
 def _inventory_account(row):
@@ -189,7 +217,7 @@ def _inventory_account(row):
     return account
 
 
-def _inventory(conn):
+def _inventory(conn, instance_name):
     status = _mail.capabilities(conn)
     accounts = [_inventory_account(row) for row in _mail._rows(
         conn, "EXEC dbo.sysmail_help_account_sp", "account_id", "name", "email_address",
@@ -231,15 +259,26 @@ def _inventory(conn):
         if principal == 0:  # Database Mail's public principal.
             profiles[pid].update(public=True, public_default=default)
         grants[pid, principal] = dict(profile_id=pid, principal_id=principal, is_default=default)
-    return dict(result=True, **status, accounts=accounts, profiles=[*profiles.values()],
-                links=[*links.values()], grants=[*grants.values()])
+    by_id = {account["account_id"]: account for account in accounts}
+    items = []
+    for (pid, aid), link in links.items():
+        account, profile = by_id[aid], profiles[pid]
+        items.append(dict(
+            id=dict(name=account["name"], profile_name=profile["name"]),
+            scope=dict(instance_name=instance_name),
+            settings=_mail.settings(account, account["external_credentials"], profile),
+            state=dict(link, external_credentials=account["external_credentials"], linked=True,
+                       public_profile=profile["public"], default_profile=profile["public_default"]),
+        ))
+    return dict(result=True, **status, items=items, relationships=dict(
+        accounts=accounts, profiles=[*profiles.values()], links=[*links.values()], grants=[*grants.values()]))
 
 
 def list(instance_name="MSSQLSERVER"):
     """Return Database Mail configuration without sending or reading mail.
 
     Success returns ``result=True``, effective Database Mail XPs (``enabled``),
-    msdb Service Broker (``broker``), ``accounts``, ``profiles``, delivery
+    msdb Service Broker (``broker``), linked ``items`` and ``relationships``: ``accounts``, ``profiles``, delivery
     ``links`` (with sequence_number) and direct ``grants`` keyed by numeric IDs.
     Account and profile settings use manage argument names. SMTP logins expose
     presence only (``username_present`` and ``external_credentials``). Profiles report
@@ -257,7 +296,7 @@ def list(instance_name="MSSQLSERVER"):
     """
     try:
         with closing(connect(instance_name, __pillar__, 10, "msdb")) as conn:
-            return _inventory(conn)
+            return _inventory(conn, instance_name)
     except Exception:
         return {"result": False, "error": "Cannot read Database Mail inventory. "
                 "Check sysadmin access and msdb metadata."}
@@ -340,7 +379,7 @@ def send_test(profile_name, recipient, instance_name="MSSQLSERVER", confirm=Fals
 
     Requires sysadmin, enabled XPs and msdb Service Broker, an exact linked
     profile, running queues and one plain ASCII mailbox. Preview (test=True)
-    returns result=None without sending. Each confirmed call queues a new
+    returns status=planned without sending. Each confirmed call queues a new
     message and returns result=True and mailitem_id on acceptance. Failures
     return result=False and error. Inspect msdb before repeating an uncertain
     request. Protect the recipient in Salt job arguments and history.

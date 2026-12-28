@@ -9,12 +9,20 @@ from saltext.mssql.states import win_mssql_script_mod as state
 
 SOURCE = "salt://sql/install.sql"
 SHA = "a" * 64
-OK = {"result": True, "sha256": SHA, "batches": 2, "comment": "sentinel"}
+def report(test, sha256=SHA, batches=2):
+    action = {"file": {"action": "execute", "sha256": sha256, "batches": batches}}
+    return dict(result=True, sha256=sha256, batches=batches, comment="sentinel",
+                status="planned" if test else "applied", batches_completed=0 if test else batches,
+                changes={} if test else action, **({"plan": action} if test else {}))
+
+
+OK = report(True)
 
 
 @pytest.fixture
 def provider(monkeypatch, tmp_path):
-    execute = Mock(return_value=OK.copy())
+    execute = Mock(side_effect=lambda **kw: report(kw["test"], execute.digest))
+    execute.digest = SHA
     monkeypatch.setattr(state, "__salt__", {"win_mssql_script.execute_file": execute}, raising=False)
     monkeypatch.setattr(state, "__opts__", {"cachedir": str(tmp_path), "test": False}, raising=False)
     return execute
@@ -39,7 +47,7 @@ def test_preview_apply_repeat(provider, tmp_path):
 
 
 def test_legacy_positional_and_mode_separation(provider):
-    legacy = Mock(return_value={"result": True, "changes": {}})
+    legacy = Mock(return_value=dict(result=True, status="noop", changes={}, comment="OK"))
     state.__salt__["win_mssql_script.apply"] = legacy
     args = ("id", "db", "count", "insert", [1], [1], "DEV", 4, 20, True)
     assert state.applied(*args)["result"] is True
@@ -66,7 +74,7 @@ def test_once_and_changed_bytes(provider):
     assert state.applied("id", **options)["changes"]
     assert provider.call_args_list[0] == call(**options, test=True, confirm=False)
     options.pop("source_hash")
-    provider.return_value["sha256"] = "b" * 64
+    provider.digest = "b" * 64
     assert not state.applied("id", **options)["changes"]
     state.__opts__["test"] = True
     plan = state.applied("id", run_on_change=True, **options)
@@ -81,7 +89,7 @@ def test_once_and_changed_bytes(provider):
 
 
 @pytest.mark.parametrize("failure", [RuntimeError("sentinel"), {"result": False},
-                                     dict(OK, sha256="b" * 64), dict(OK, batches=1)])
+                                     report(False, sha256="b" * 64), report(False, batches=1)])
 def test_uncertain_write_blocks_retries(provider, tmp_path, failure):
     provider.side_effect = [OK, failure]
     result = state.applied("id", source=SOURCE)
@@ -97,7 +105,7 @@ def test_uncertain_write_blocks_retries(provider, tmp_path, failure):
 @pytest.mark.parametrize("bad", [None, dict(OK, sha256="A" * 64), dict(OK, result=1),
                                  dict(OK, batches=True), dict(OK, batches=0)])
 def test_malformed_preview_cannot_write(provider, tmp_path, bad):
-    provider.return_value = bad
+    provider.side_effect = [bad]
     assert state.applied("id", source=SOURCE)["result"] is False
     assert provider.call_count == 1 and provider.call_args.kwargs["test"]
     assert not list(tmp_path.rglob("*.marker"))
@@ -112,7 +120,7 @@ def test_lock_covers_preview_and_pending_marker_precedes_write(provider, tmp_pat
         else:
             marker, = tmp_path.rglob("*.marker")
             observations.append(marker.read_text())
-        return OK
+        return report(options["test"])
 
     provider.side_effect = execute
     assert state.applied("id", source=SOURCE)["result"] is True
@@ -166,7 +174,7 @@ def test_history_transitions(history, provider):
     expected = []
     for i in range(10):
         digest = f"{i:064x}"
-        provider.return_value["sha256"] = digest
+        provider.digest = digest
         assert state.applied("id", source=SOURCE, run_on_change=True)["changes"]
         expected.extend({"status": s, "sha256": digest} for s in ("uncertain", "applied"))
     provider.side_effect = [OK, RuntimeError("sentinel")]

@@ -208,6 +208,21 @@ class Plan:
     changes: dict = field(default_factory=dict)
     calls: list = field(default_factory=list)
 
+    def delta(self):
+        """Keep procedure parameter names internal to planning and verification."""
+        aliases = {"port": "tcp_port", "mailserver_name": "mail_server_name",
+                   "replyto_address": "reply_to_address"}
+        public = self.changes.copy()
+        for kind in ("account", "profile"):
+            if kind in public:
+                public[kind] = {
+                    side: None if row is None else {
+                        (f"{kind}_description" if key == "description" else aliases.get(key, key)): value
+                        for key, value in row.items()
+                    } for side, row in self.changes[kind].items()
+                }
+        return public
+
     def add(self, field_name, old, new, procedure, **params):
         if old != new:
             self.changes[field_name] = {"old": old, "new": new}
@@ -315,7 +330,7 @@ def plan(current, name, profile_name, ensure, email_address, mail_server_name, d
         if account and wanted != account and not update_password:
             raise MailError("Authenticated account changes require explicit update_password=True")
         if account and update_password:
-            result.changes["password_rotation"] = "planned"
+            result.changes["password_rotation"] = {"action": "rotate"}
             if wanted == account:
                 result.calls.append(("update_account", dict(account_ref, **wanted)))
     result.add("account", account, wanted, "update_account" if account else "add_account",

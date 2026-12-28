@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from contextlib import closing
 from pathlib import Path
 
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils._connection import connect
 from saltext.mssql.utils._query import _PROOF, failure
 
@@ -133,21 +134,27 @@ def _count(salt, target, statement, params):
 
 def run(salt, operation, instance, database, timeout, statement_timeout, read, params,
         write=None, values=None, test=True, confirm=False, pillar=None):
+    def reject(code, message):
+        if operation != "apply":
+            return failure(code, message)
+        stage = "validate" if code == "InvalidInput" else "read"
+        return _operation.outcome("failed", message, code=code, stage=stage, phase=stage)
+
     try:
         target = _target(instance, database, timeout, statement_timeout)
         if type(test) is not bool or type(confirm) is not bool or (not test and not confirm):
-            return failure("InvalidInput", "Writes require test=False and confirm=True.")
+            return reject("InvalidInput", "Writes require test=False and confirm=True.")
         read, params, marker = _prepare(read, params)
         if operation == "apply":
             write, values, destination = _prepare(write, values, write=True)
             if not params or marker != destination or params != values:
                 raise ValueError
     except Exception:
-        return failure("InvalidInput", "Invalid target, SQL source, syntax or parameters.")
+        return reject("InvalidInput", "Invalid target, SQL source, syntax or parameters.")
     try:
         _engine(salt, instance)
     except Exception:
-        return failure("UnsupportedEngine", "Require SQL Server 2017-2025 EngineEdition 2, 3 or 4.")
+        return reject("UnsupportedEngine", "Require SQL Server 2017-2025 EngineEdition 2, 3 or 4.")
     try:
         value = _count(salt, target, read, params)
         if operation == "get":
@@ -163,12 +170,12 @@ def run(salt, operation, instance, database, timeout, statement_timeout, read, p
             if _count(salt, target, key_probe, (params[1],)) != 1:
                 raise ValueError
     except Exception:
-        return failure("ReadError", "Cannot verify the restricted marker count.")
+        return reject("ReadError", "Cannot verify the restricted marker count.")
     if value == 1:
-        return {"result": True, "changes": {}, "phase": "read", "outcome": "noop"}
+        return _operation.outcome("noop", "Marker already matches", phase="read")
     planned = {"compliant": {"old": False, "new": True}}
     if test:
-        return {"result": True, "changes": planned, "phase": "preview", "outcome": "planned"}
+        return _operation.outcome("planned", "Marker change planned", planned, phase="preview")
     return _apply(salt, target, pillar, read, params, marker, write, planned)
 
 
@@ -230,7 +237,7 @@ def _apply(salt, target, pillar, read, params, marker, write, planned):
                     phase = "read"
                     if _locked_count(cursor, database, table, columns, params):
                         conn.rollback()
-                        return dict(result=True, changes={}, phase=phase, outcome="noop")
+                        return _operation.outcome("noop", "Marker already matches", phase=phase)
                     if write.lstrip().lower().startswith("update"):
                         if not _locked_count(cursor, database, table, columns[1:], params[1:]):
                             raise ValueError
@@ -258,11 +265,13 @@ def _apply(salt, target, pillar, read, params, marker, write, planned):
             raise ValueError
     except Exception:
         if executed:
-            error = failure("VerificationError", "Cannot confirm the marker. Inspect before retrying.")
-            error["changes"] = {"set_executed": True}
+            code = "VerificationError"
+            message = ("Cannot confirm the marker. Inspect before retrying." if uncertain else
+                       "Marker verification failed; rollback returned without error")
         elif phase in ("read", "connect", "lock"):
-            error = failure("ReadError", "Cannot lock or verify the restricted marker count.")
+            code, message = "ReadError", "Cannot lock or verify the restricted marker count."
         else:
-            error = failure("WriteError", "Write failed. Verify the outcome before retrying.")
-        return dict(error, phase=phase, outcome="uncertain" if uncertain else "failed")
-    return dict(result=True, changes=planned, phase=phase, outcome="applied")
+            code, message = "WriteError", "Write failed. Verify the outcome before retrying."
+        return _operation.outcome("uncertain" if uncertain else "failed", message, code=code,
+                                  stage=phase, phase=phase, set_executed=executed)
+    return _operation.outcome("applied", "Marker change verified", planned, phase=phase)

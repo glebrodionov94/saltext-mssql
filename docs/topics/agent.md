@@ -52,12 +52,18 @@ configure Database Mail, enable Agent XPs, restart services or send test mail.
 
 For reads use `operator_info`, `alert_info`, `notification_info` and
 `failsafe_info`. The four `manage_*` functions reject `ensure=info`.
-For example, use the `name` and `settings` of the `IO825` entry from
+Single reads return `result`, `exists` and `item` (null when absent);
+lists return `result` and `items`. Check `result` first. Every item has `id`,
+`scope.instance_name`, `settings` and observed `state`. These simple resources
+use flat keywords: pass `**item["id"]`, `**item["scope"]` and non-null
+`**item["settings"]` to the corresponding execution manager. Notification
+identity uses `alert_name` and `operator_name`; its `ensure` reflects only email.
+For example, use the `id.name` and `settings` of the `IO825` entry from
 `alert_list` or `alert_info` with `manage_alert(name, **settings, test=True)`.
 The projection contains `enabled` and exactly one positive selector; the
 zero in the raw row is not an input. Null `settings` means unsupported,
 not an empty patch. `failsafe_info` similarly projects the method string
-in `failsafe.settings`; masks 3, 5 and 6 have no supported input spelling.
+in `item.settings`; masks 3, 5 and 6 have no supported input spelling.
 Do not treat the string `"None"` (mask zero) as omission.
 
 `notification_info` distinguishes `alert_exists`, `operator_exists`,
@@ -84,8 +90,11 @@ an already absent email subscription needs no parent creation.
   Use `.email_absent` to unsubscribe only one address.
 - The execution functions `win_mssql_agent.manage_operator`, `manage_alert`
   and `manage_email_notification` support `ensure=present` or `ensure=absent`.
-  Use `test=True` to preview or `confirm=True` to write. A preview with pending
-  changes returns a null result. A converged state returns true with empty changes.
+  Use `test=True` to preview or `confirm=True` to write. Execution preview returns `status: planned`,
+  `result: true`, `plan` and empty `changes` for drift. Only State maps a nonempty
+  plan to a null result. Verified writes report `applied`; `noop` means no change.
+  On failure inspect `error.code` and `error.stage`. A registry `partial` reports
+  only confirmed fields; inspect `uncertain` outcomes before any retry. A converged state returns true with empty changes.
   Salt reports each resource separately. A failure does not roll back earlier states.
 
 ## Requirements and permissions

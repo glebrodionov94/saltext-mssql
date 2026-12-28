@@ -3,6 +3,7 @@
 import re
 from contextlib import closing
 
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils import _database_mail as mail
 
 
@@ -49,36 +50,39 @@ def _mailbox(value):
 
 def run(connect, pillar, profile, recipient, instance, confirm, test):
     if type(confirm) is not bool or type(test) is not bool or not (test or confirm):
-        return dict(result=False, changes={}, error="Use test=True or confirm=True")
+        return _operation.outcome("failed", "Use test=True or confirm=True", stage="validate")
     try:
         mail.text(profile, "profile")
         if not _mailbox(recipient):
             raise ValueError
     except ValueError:
-        return dict(result=False, changes={}, error="Specify a valid profile and one ASCII mailbox")
+        return _operation.outcome("failed", "Specify a valid profile and one ASCII mailbox", stage="validate")
     error = "Database Mail preflight failed. Check XPs, broker, exact linked profile and queues."
+    attempted = False
     try:
         with closing(connect(instance, pillar, 15, "msdb")) as conn:
             status = mail.capabilities(conn)
             if not status["enabled"] or not status["broker"]:
-                return dict(result=False, changes={}, error=error)
+                return _operation.outcome("failed", error, stage="preflight")
             with closing(conn.cursor()) as cursor:
                 cursor.execute(_READY, (profile,))
                 name, queues = _one(cursor)
                 if name != profile or queues != 2:
-                    return dict(result=False, changes={}, error=error)
+                    return _operation.outcome("failed", error, stage="preflight")
                 cursor.execute("EXEC dbo.sysmail_help_status_sp")
                 if tuple(_one(cursor)) != ("STARTED",):
-                    return dict(result=False, changes={}, error=error)
+                    return _operation.outcome("failed", error, stage="preflight")
                 if test:
-                    return dict(result=None, changes={"would_queue": True},
-                                comment="Would queue one Database Mail test message")
+                    return _operation.outcome("planned", "Would queue one Database Mail test message",
+                                              {"message": {"action": "queue"}})
+                attempted = True
                 error = "Database Mail submission outcome unknown. Check msdb before any retry."
                 cursor.execute(_SEND, (profile, recipient))
                 rc, item = _one(cursor)
                 if type(rc) is not int or rc != 0 or type(item) is not int or item <= 0:
-                    return dict(result=False, changes={}, error=error)
-                return dict(result=True, mailitem_id=item, changes={"mailitem_id": item},
-                            comment="Test message queued; delivery not verified")
+                    return _operation.outcome("uncertain", error, stage="submit")
+                return _operation.outcome("accepted", "Test message queued; delivery not verified",
+                                          mailitem_id=item)
     except Exception:
-        return dict(result=False, changes={}, error=error)
+        return _operation.outcome("uncertain" if attempted else "failed", error,
+                                  stage="submit" if attempted else "preflight")
