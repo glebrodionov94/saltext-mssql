@@ -149,10 +149,10 @@ def apply(conn, instance_name, reader, before, delta, changes, status):
                 item.update(growth_mb=value, growth_percent=None)
             if _stable(after) != expected:
                 raise Refusal("Tempdb readback mismatch")
-            changes.setdefault(name, {})[key] = diff
             if failed:
                 status["observed"] = {name: {key: diff}}
                 raise Refusal("Unconfirmed tempdb operation")
+            changes.setdefault(name, {})[key] = diff
             status["uncertain"] = False
 
 

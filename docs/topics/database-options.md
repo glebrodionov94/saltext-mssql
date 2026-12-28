@@ -15,20 +15,20 @@
 
 ```bash
 salt 'sql-minion' win_mssql_database_options.info name=Lab instance_name=MSSQLSERVER
-salt 'sql-minion' win_mssql_database_options.manage name=Lab instance_name=MSSQLSERVER properties='{"maxdop":2}' test=True
+salt 'sql-minion' win_mssql_database_options.manage name=Lab instance_name=MSSQLSERVER settings='{"maxdop":2}' test=True
 ```
 
-`info` возвращает `result`, `database` (включая `version`, `engine`, права и
+`info` возвращает `result`, `exists` и `item`. В `item.state` находятся `database` (включая `version`, `engine`, права и
 доступность компонентов), `compatibility_levels`, `properties`, `filegroups` и
 `fulltext_catalogs`. Сравнивайте точные имена, включая регистр. `manage` возвращает
-`result` и `changes` с `old`/`new`, при отказе — также `error`. По умолчанию это
+`result`, `status`, план в `plan` или подтверждённые `changes` с `old`/`new`, при отказе — также `error`. По умолчанию это
 план без записи. Для прямого применения обязательны `test=False confirm=True`.
 
 ```yaml
 Lab:
   win_mssql_database_options.managed:
     - instance_name: MSSQLSERVER
-    - properties:
+    - settings:
         maxdop: 2
         auto_update_statistics: true
         auto_update_statistics_async: true
@@ -64,7 +64,7 @@ Developer, Evaluation), 4 (Express). Пределы определяются п�
 пользовательская БД `ONLINE` с записью, вне AG, не снимок, не дистрибьютор
 и не ledger. Не используйте для зеркалирования или переключения реплик.
 
-## Поля `properties`
+## Поля `settings`
 
 Задавайте непустой словарь. Пропущенные параметры не меняются. Числа задавайте
 целыми, флаги — `true` или `false`, не строками.
@@ -121,10 +121,10 @@ ROWS и FILESTREAM с файлами и установленный Full-Text с 
 
 ## Повторное применение
 
-`info.settings.properties` — подмножество `properties`, которое проходит
+`item.settings` — подмножество `properties`, которое проходит
 планировщик без изменений на том же снимке. Если `settings` пуст, не вызывайте
-`manage`. Иначе передайте `**settings` и то же имя БД с `test=True`.
-`omitted` объясняет пропуски: например, отключённый tracking, `auto_close: true`
+`manage`. Иначе передайте `settings=item["settings"]` и то же имя БД с `test=True`.
+`item.metadata.omitted` объясняет пропуски: например, отключённый tracking, `auto_close: true`
 и `page_verify: NONE` нельзя подменять разрешёнными значениями при экспорте.
 Назначьте `compatibility_level` (только целое число) одному владельцу —
 этому модулю или lifecycle. Аналогично, `default_filegroup` задавайте либо

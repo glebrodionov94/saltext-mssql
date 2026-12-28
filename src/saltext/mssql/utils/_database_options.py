@@ -340,6 +340,43 @@ def _default_sql(current, prefix, key, name):
     return f"{prefix} MODIFY FILEGROUP {quoted} DEFAULT"
 
 
+def validate(desired):
+    """Reject malformed patches before connecting, including explicit nulls."""
+    if (
+        not isinstance(desired, Mapping)
+        or not desired
+        or set(desired)
+        - {
+            "compatibility_level",
+            "page_verify",
+            "change_tracking",
+            *_OFF_ONLY,
+            *_DEFAULTS,
+            *_STATS,
+            *_SCOPED,
+        }
+    ):
+        raise Refusal("Expected a non-empty mapping of supported database options")
+    for key, value in desired.items():
+        if key in _DEFAULTS:
+            ident(value)
+        elif key == "change_tracking":
+            _tracking_sql("", {"enabled": False}, value)
+        elif key == "compatibility_level":
+            if not valid_level(value):
+                raise Refusal("Invalid compatibility level")
+        elif key == "maxdop":
+            if type(value) is not int or not 0 <= value <= 32767:
+                raise Refusal("Expected database maxdop from 0 to 32767")
+        elif key == "page_verify":
+            if value != "CHECKSUM":
+                raise Refusal("Only PAGE_VERIFY CHECKSUM is supported")
+        elif key in _OFF_ONLY and value is not False:
+            raise Refusal("Only OFF is supported")
+        else:
+            _switch(value)
+
+
 def plan(current, desired):
     db = current["database"]
     if db["is_distributor"] != 0 or current["properties"]["ledger"]:
@@ -356,21 +393,7 @@ def plan(current, desired):
         raise Refusal(
             "Require CONTROL and ALTER on an online writable user database outside availability groups"
         )
-    if (
-        not isinstance(desired, Mapping)
-        or not desired
-        or set(desired)
-        - {
-            "compatibility_level",
-            "page_verify",
-            "change_tracking",
-            *_OFF_ONLY,
-            *_DEFAULTS,
-            *_STATS,
-            *_SCOPED,
-        }
-    ):
-        raise Refusal("Expected a non-empty mapping of supported database options")
+    validate(desired)
     statements = {}
     prefix = "ALTER DATABASE " + ident(db["name"])
     if "compatibility_level" in desired:
@@ -472,4 +495,4 @@ def projection(current):
             omitted[key] = str(exc)
         else:
             properties = candidate
-    return {"settings": {"properties": properties} if properties else {}, "omitted": omitted}
+    return {"settings": properties, "omitted": omitted}

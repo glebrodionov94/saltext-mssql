@@ -1,5 +1,7 @@
 """Manage native snapshots and snapshot isolation independently."""
 
+from saltext.mssql.utils import _operation
+
 __virtualname__ = "win_mssql_snapshot"
 
 
@@ -47,24 +49,22 @@ def _manage(action, name, instance_name, **kwargs):
         report = __salt__[f"win_mssql_snapshot.{action}"](
             name=name, instance_name=instance_name, test=test, confirm=not test, **kwargs
         )
-        changes = report["changes"]
-        if report["result"] is not True or "error" in report or not isinstance(changes, dict):
+        result = _operation.state(name, report, test)
+        if result["result"] is False or "error" in report:
             return failed
+        changes = result["changes"]
         if changes and action == "isolation":
             enabled = kwargs["enabled"]
-            if (set(changes) != {"allow_snapshot_isolation"}
-                    or set(changes["allow_snapshot_isolation"]) != {"old", "new"}
-                    or changes["allow_snapshot_isolation"]["new"] is not enabled
-                    or changes["allow_snapshot_isolation"]["old"] is not (not enabled)):
+            if (set(changes) != {"enabled"}
+                    or set(changes["enabled"]) != {"old", "new"}
+                    or changes["enabled"]["new"] is not enabled
+                    or changes["enabled"]["old"] is not (not enabled)):
                 return failed
         elif changes:
             paths = {k: v.replace("/", "\\") for k, v in kwargs["files"].items()}
-            if changes != {"created": {"name": name, "source": kwargs["source"], "files": paths}}:
+            created = {"name": name, "source": kwargs["source"], "files": paths}
+            if changes != {"snapshot": {"old": None, "new": created}}:
                 return failed
     except Exception:
         return failed
-    comment = "Already in the requested state"
-    if changes:
-        comment = "Snapshot change planned" if test else "Snapshot change verified"
-    return {"name": name, "result": None if changes and test else True,
-            "changes": changes, "comment": comment}
+    return result

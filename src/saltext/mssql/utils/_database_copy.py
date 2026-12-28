@@ -8,7 +8,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from saltext.mssql.utils import _connection, _media, _restore, _storage
-from saltext.mssql.utils._database import progress
+from saltext.mssql.utils._database import progress, failure
+from saltext.mssql.utils._operation import outcome
 from saltext.mssql.utils._restore import Refusal, _name, _path, _query, require
 
 
@@ -62,7 +63,8 @@ def _cleanup(path, stamp):
 
 
 def run(pillar, source, destination, instance, data, log, overwrite, timeout, confirm, test):
-    result = dict(result=False, changes={}, **progress(test, "input"))
+    result = progress(test, "input")
+    changes = {}
     work = dict(plan=[], verified_media=[], completed_steps=[])
     try:
         require(
@@ -120,10 +122,9 @@ def run(pillar, source, destination, instance, data, log, overwrite, timeout, co
             )
             _restore._vacant(conn, destination, move)
             result.update(files=list(move.values()), phase="preview")
+            delta = {"database": {"old": None, "new": destination}}
             if test:
-                return dict(
-                    result, result=True, comment="Copy planned; no files or database created"
-                )
+                return outcome("planned", "Copy planned; no files or database created", delta, **result)
             result["phase"] = "recheck"
             require(_media.preflight(conn, plan) == identity, "Source changed")
             result.update(phase="backup", uncertain=True)
@@ -134,7 +135,7 @@ def run(pillar, source, destination, instance, data, log, overwrite, timeout, co
                 "Temporary media changed",
             )
             _restore.apply(conn, work, destination, media, move, headers)
-            result["changes"] = {"database": {"old": None, "new": destination}}
+            changes = delta
             (db,) = _query(
                 conn,
                 """
@@ -155,13 +156,13 @@ def run(pillar, source, destination, instance, data, log, overwrite, timeout, co
             _cleanup(path, stamp)
             work["changed"] = False
             work["phase"] = "close"
-        result.update(result=True, uncertain=False, phase="complete", comment="Independent database copy created")
+        result.update(uncertain=False, phase="complete")
+        return outcome("applied", "Independent database copy created", changes, **result)
     except (Refusal, _storage.Refusal) as exc:
-        result["comment"] = str(exc)
+        message = str(exc)
     except Exception:
-        result["comment"] = "Copy failed; inspect the catalog and files before retrying"
-    if not result["result"]:
-        result["phase"] = work.get("phase", result["phase"])
-        if work.get("changed"):
-            result["temporary_file"] = str(path)
-    return result
+        message = "Copy failed; inspect the catalog and files before retrying"
+    result["phase"] = work.get("phase", result["phase"])
+    if work.get("changed"):
+        result["temporary_file"] = str(path)
+    return failure(result, message, changes)

@@ -444,14 +444,36 @@ def file_plan(conn, prefix, current, groups, specs, allow_remove):
     return files, updates, removals
 
 
+_FILE_KEYS = {"type", "filegroup", "physical_name", "size", "min_size", "max_size", "growth"}
+
+
+def validate(settings, allow_remove):
+    if (not isinstance(settings, dict) or not settings or type(allow_remove) is not bool
+            or settings.keys() - {"files", "filegroups", "default_filegroup"}
+            or None in settings.values()):
+        raise Refusal("Expected storage settings and a boolean allow_remove")
+    if "default_filegroup" in settings:
+        ident(settings["default_filegroup"])
+    validated(settings.get("filegroups"), {}, set())
+    for spec in validated(settings.get("files"), {}, _FILE_KEYS).values():
+        if None in spec.values() or spec.get("type", "data") not in ("data", "log"):
+            raise Refusal("Invalid file settings")
+        if "filegroup" in spec:
+            ident(spec["filegroup"])
+        file_settings(spec)
+        if "min_size" in spec:
+            if "size" in spec:
+                raise Refusal("Choose either size or min_size")
+            amount(spec["min_size"], "min_size")
+
+
 def plan(conn, current, files, filegroups, default_filegroup, allow_remove):
     if type(allow_remove) is not bool:
         raise Refusal("allow_remove must be a boolean")
     check_database(current["database"])
     prefix = "ALTER DATABASE " + ident(current["database"]["name"])
     group_specs = validated(filegroups, current["filegroups"], set())
-    file_specs = validated(files, current["files"],
-                           {"type", "filegroup", "physical_name", "size", "min_size", "max_size", "growth"})
+    file_specs = validated(files, current["files"], _FILE_KEYS)
     groups, add, drop = group_plan(prefix, current, group_specs, allow_remove)
     planned, updates, removals = file_plan(conn, prefix, current, groups, file_specs, allow_remove)
     actions = add + updates
@@ -536,32 +558,60 @@ def settings(conn, current):
         return {}
 
 
-def valid_change(key, diff, files, groups, default):
-    """Accept only typed changes tied to the requested storage resources."""
+def record(delta, step, diff):
+    """Keep the internal ordered SQL steps separate from keyed public changes."""
+    if step == "default_filegroup":
+        delta[step] = diff
+        return
+    action, _, item = step.partition(":")
+    collection = "filegroups" if action.endswith("_group") else "files"
+    if action.startswith("drop_"):
+        diff = {"old": diff["removed"], "new": None}
+    elif action.startswith("add_"):
+        diff = {"old": None, "new": item if collection == "filegroups" else diff}
+    delta.setdefault(collection, {})[item] = diff
+
+
+def valid_changes(delta, requested, allow_remove):
+    """Only expose typed deltas for explicitly requested objects to Salt."""
+    for key, items in delta.items():
+        if not isinstance(items, dict) or not items or key not in requested:
+            return False
+        if key == "default_filegroup":
+            if (set(items) != {"old", "new"} or not isinstance(items["old"], str)
+                    or items["new"] != requested[key] or items["old"] == items["new"]):
+                return False
+            continue
+        if key not in ("files", "filegroups"):
+            return False
+        for name, diff in items.items():
+            spec = requested[key][name]
+            if spec.get("ensure") == "absent":
+                if (allow_remove is not True or set(diff) != {"old", "new"}
+                        or diff["new"] is not None or not isinstance(diff["old"], str)
+                        or (key == "filegroups" and diff["old"] != name)):
+                    return False
+            elif key == "filegroups":
+                if diff != {"old": None, "new": name}:
+                    return False
+            elif not _valid_file(diff, spec):
+                return False
+    return True
+
+
+def _valid_file(diff, spec):
     if not isinstance(diff, dict) or not diff:
         return False
-    if key == "default_filegroup":
-        return (set(diff) == {"old", "new"} and isinstance(diff["old"], str)
-                and default is not None and diff["new"] == default != diff["old"])
-    action, _, item = key.partition(":")
-    if action in ("add_group", "drop_group"):
-        spec = (groups or {})[item]
-        if action == "drop_group":
-            return spec.get("ensure") == "absent" and diff == {"removed": item}
-        return spec.get("ensure") != "absent" and diff == {"created": item}
-    spec = (files or {})[item]
-    if action == "drop_file":
-        return (spec.get("ensure") == "absent" and set(diff) == {"removed"}
-                and isinstance(diff["removed"], str))
     expected = file_settings(spec)
     if "min_size" in spec:
         expected["size_kb"] = amount(spec["min_size"], "min_size")
-    if action == "add_file":
+    if set(diff) == {"old", "new"} and diff["old"] is None:
+        diff = diff["new"]
         kind = spec.get("type", "data")
         group = spec.get("filegroup", diff.get("filegroup")) if kind == "data" else None
         return diff == {**expected, "type": kind, "filegroup": group,
                         "physical_name": path_for(spec["physical_name"], kind)}
-    if action != "modify" or not diff.keys() <= expected.keys():
+    if not diff.keys() <= expected.keys():
         return False
     for field, change in diff.items():
         if (not isinstance(change, dict) or set(change) != {"old", "new"}

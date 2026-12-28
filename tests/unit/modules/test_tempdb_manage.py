@@ -40,16 +40,16 @@ def catalog(monkeypatch):
 
 def test_preview_and_autogrowth(catalog):
     _, _, writes, _ = catalog
-    assert mod.manage({"tempdev": {"size_mb": 8}}, test=True)["result"] is True
-    result = mod.manage({"tempdev": {"size_mb": 32}}, test=True)
-    assert result["result"] is None
-    assert result["changes"] == {"tempdev": {"size_mb": {"old": 8, "new": 32}}}
+    assert mod.manage({"files": {"tempdev": {"size_mb": 8}}}, test=True)["result"] is True
+    result = mod.manage({"files": {"tempdev": {"size_mb": 32}}}, test=True)
+    assert result["result"] is True and result["status"] == "planned" and not result["changes"]
+    assert result["plan"]["files"] == {"tempdev": {"size_mb": {"old": 8, "new": 32}}}
     assert not writes
 
 
 @pytest.mark.parametrize("flags", [{}, {"confirm": 1}, {"test": "True"}, {"test": 0, "confirm": True}])
 def test_literal_confirmation(catalog, flags):
-    assert mod.manage({"tempdev": {"growth_mb": 2}}, **flags)["result"] is False
+    assert mod.manage({"files": {"tempdev": {"growth_mb": 2}}}, **flags)["result"] is False
     catalog[-1].assert_not_called()
 
 
@@ -60,7 +60,7 @@ def test_entire_plan_before_ddl(catalog, bad):
     files = {"tempdev": {"growth_mb": 4}, "templog": bad}
     if bad == {"size_mb": 16}:
         catalog[0][1]["current_pages"] = 2048
-    assert mod.manage(files, confirm=True)["result"] is False
+    assert mod.manage({"files": files}, confirm=True)["result"] is False
     assert not catalog[2]
 
 
@@ -79,10 +79,10 @@ def test_apply_repeat_and_percent_conversion(catalog):
 
     cursor.execute.side_effect = apply
     files = {"tempdev": {"size_mb": 32}, "templog": {"growth_mb": 4}}
-    result = mod.manage(files, confirm=True)
+    result = mod.manage({"files": files}, confirm=True)
     assert result["result"] is True
-    assert result["changes"]["templog"]["growth_mb"]["old"] == {"percent": 10}
-    assert not mod.manage(files, confirm=True)["changes"]
+    assert result["changes"]["files"]["templog"]["growth_mb"]["old"] == {"percent": 10}
+    assert not mod.manage({"files": files}, confirm=True)["changes"]
     assert len(writes) == 2
     for sql, params in writes:
         assert "IsClustered" in sql and "IsHadrEnabled" in sql and "THROW" in sql
@@ -102,31 +102,31 @@ def test_partial_failure(catalog):
             rows[0].update(configured=4096, current_pages=4096)
 
     cursor.execute.side_effect = fail
-    result = mod.manage({"tempdev": {"size_mb": 32, "growth_mb": 2},
-                         "templog": {"growth_mb": 4}}, confirm=True)
+    result = mod.manage({"files": {"tempdev": {"size_mb": 32, "growth_mb": 2},
+                         "templog": {"growth_mb": 4}}}, confirm=True)
     assert result["result"] is False and "secret" not in str(result)
-    assert result["changes"] == {"tempdev": {"size_mb": {"old": 8, "new": 32}}}
+    assert result["changes"]["files"] == {"tempdev": {"size_mb": {"old": 8, "new": 32}}}
     assert len(writes) == 2
 
 
 @pytest.mark.parametrize("field,value", [("host", "REMOTE"), ("instance", "OTHER"), ("host", None)])
 def test_identity(catalog, field, value):
     catalog[1][field] = value
-    assert mod.manage({"tempdev": {"growth_mb": 2}}, confirm=True)["result"] is False
+    assert mod.manage({"files": {"tempdev": {"growth_mb": 2}}}, confirm=True)["result"] is False
     assert not catalog[2]
 
 
 def test_requires_matching_readback(catalog):
     rows, _, writes, _ = catalog
     rows[0]["name"] = "temp]dev"
-    result = mod.manage({"temp]dev": {"growth_mb": 2}}, confirm=True)
+    result = mod.manage({"files": {"temp]dev": {"growth_mb": 2}}}, confirm=True)
     assert result["result"] is False and not result["changes"]
     assert len(writes) == 1 and "[temp]]dev]" in writes[0][0]
 
 
 @pytest.mark.parametrize("name", ["missing", "TEMPDEV", "", "tempdev "])
 def test_only_existing(catalog, name):
-    assert mod.manage({name: {"growth_mb": 2}}, confirm=True)["result"] is False
+    assert mod.manage({"files": {name: {"growth_mb": 2}}}, confirm=True)["result"] is False
     assert not catalog[2]
 
 
@@ -138,14 +138,14 @@ def test_state(monkeypatch, catalog):
     monkeypatch.setattr(state, "__opts__", opts, raising=False)
     catalog[1]["instance"] = "LAB"
     files = {"tempdev": {"growth_mb": 2}}
-    result = state.managed("label", files, instance_name="LAB")
+    result = state.managed("label", {"files": files}, instance_name="LAB")
     assert result["name"] == "label" and result["result"] is None and result["changes"]
     opts["test"] = False
     catalog[0][0]["growth"] = 256
-    result = state.managed("label", files, instance_name="LAB")
+    result = state.managed("label", {"files": files}, instance_name="LAB")
     assert result["result"] is True and not result["changes"] and not catalog[2]
     catalog[0][0]["growth"] = 128
-    assert state.managed("label", files, instance_name="LAB")["result"] is False
+    assert state.managed("label", {"files": files}, instance_name="LAB")["result"] is False
     assert len(catalog[2]) == 1
 
 
@@ -154,7 +154,7 @@ def test_state(monkeypatch, catalog):
                                  {"file_id": 0}, {"max_size": -2}])
 def test_invalid_catalog_rejected_before_writing(catalog, bad):
     catalog[0][0].update(bad)
-    result = mod.manage({"tempdev": {"growth_mb": 2}}, confirm=True)
+    result = mod.manage({"files": {"tempdev": {"growth_mb": 2}}}, confirm=True)
     assert result["result"] is False and not catalog[2]
 
 
@@ -170,10 +170,10 @@ def test_error_after_possible_commit_is_not_success(catalog):
             raise RuntimeError("secret")
 
     cursor.execute.side_effect = fail
-    result = mod.manage({"tempdev": {"growth_mb": 2}}, confirm=True)
+    result = mod.manage({"files": {"tempdev": {"growth_mb": 2}}}, confirm=True)
     assert result["result"] is False and "secret" not in str(result)
     assert result["uncertain"] and result["observed"]["tempdev"]["growth_mb"]["new"] == 2
-    assert result["changes"]["tempdev"]["growth_mb"]["new"] == 2
+    assert result["changes"] == {} and result["status"] == "uncertain"
     assert len(writes) == 1
 
 
@@ -181,11 +181,11 @@ def test_reusable_tempdb(catalog):
     rows, _, writes, _ = catalog
     rows[0].update(growth=0)
     rows[1].update(configured=1023)
-    inventory = mod.info()
+    inventory = mod.info()["item"]
     assert inventory["settings"] == {"files": {"tempdev": {"size_mb": 8}}}
     assert type(inventory["settings"]["files"]["tempdev"]["size_mb"]) is int
-    assert inventory["omitted"]["templog"]["growth_mb"] == "percent"
-    preview = mod.manage(**inventory["settings"], test=True)
+    assert inventory["metadata"]["omitted"]["templog"]["growth_mb"] == "percent"
+    preview = mod.manage(settings=inventory["settings"], test=True)
     assert preview["result"] and not preview["changes"] and not writes
     assert preview["phase"] == "noop" and preview["mode"] == "preview"
 
@@ -195,15 +195,20 @@ def test_state_reports_only_confirmed_prefix(monkeypatch):
 
     confirmed = {"size_mb": {"old": 8, "new": 32}}
     observed = {"growth_mb": {"old": 1, "new": 2}}
-    report = {"result": False, "uncertain": True, "comment": "credential-secret",
-              "observed": {"tempdev": observed}, "changes": {"tempdev": {**confirmed, **observed}}}
+    report = {"status": "uncertain", "result": False, "uncertain": True, "comment": "credential-secret",
+              "observed": {"tempdev": observed}, "changes": {"files": {"tempdev": confirmed}}}
     monkeypatch.setattr(state, "__opts__", {"test": False}, raising=False)
     monkeypatch.setattr(state, "__salt__", {"win_mssql_tempdb.manage": lambda **kw: report}, raising=False)
-    ret = state.managed("label", {"tempdev": {"size_mb": 32, "growth_mb": 2}})
-    assert ret["result"] is False and ret["changes"] == {"tempdev": confirmed}
-    assert "credential-secret" not in str(ret) and "growth_mb" in report["changes"]["tempdev"]
+    ret = state.managed("label", {"files": {"tempdev": {"size_mb": 32, "growth_mb": 2}}})
+    assert ret["result"] is False and ret["changes"] == {"files": {"tempdev": confirmed}}
+    assert "credential-secret" not in str(ret) and "growth_mb" in report["observed"]["tempdev"]
 
 
 def test_unknown_growth_mode_not_exported(catalog):
     catalog[0][0]["is_percent_growth"] = None
-    assert mod.info()["settings"] == {}
+    assert mod.info()["item"]["settings"] == {}
+
+@pytest.mark.parametrize("settings", [None, {}, {"files": None}, {"tempdev": {"growth_mb": 2}}])
+def test_invalid_settings(catalog, settings):
+    assert mod.manage(settings, confirm=True)["status"] == "failed"
+    catalog[-1].assert_not_called()

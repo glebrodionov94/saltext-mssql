@@ -4,7 +4,8 @@ from contextlib import closing
 
 from saltext.mssql.utils import _snapshot
 from saltext.mssql.utils._connection import connect
-from saltext.mssql.utils._database import progress as _progress
+from saltext.mssql.utils._database import failure as _failure, progress as _progress
+from saltext.mssql.utils._operation import outcome as _outcome
 from saltext.mssql.utils._platform import is_windows
 
 __virtualname__ = "win_mssql_snapshot"
@@ -48,7 +49,7 @@ def create(name, source, files, instance_name="MSSQLSERVER", test=True, confirm=
 
 
 def isolation(name, enabled, instance_name="MSSQLSERVER", test=True, confirm=False):
-    """Return result and changes for ALLOW_SNAPSHOT_ISOLATION only (not RCSI).
+    """Return result and plan or verified changes for ALLOW_SNAPSHOT_ISOLATION only (not RCSI).
 
     Writes require test=False and confirm=True. Never disconnect sessions.
 
@@ -88,7 +89,10 @@ def _run(instance, source, action=None, test=True, confirm=False, **args):
                         pass
                     else:
                         settings["enabled"] = current == 1
-                return {"result": True, **before, "settings": settings}
+                return {"result": True, "exists": True, "item": {
+                    "id": {"name": source}, "scope": {"instance_name": instance},
+                    "state": before, "settings": settings,
+                }}
             changes, ddl = _snapshot.plan(before, action, **args)
             if changes and not test:
                 with closing(conn.cursor()) as cursor:
@@ -105,10 +109,15 @@ def _run(instance, source, action=None, test=True, confirm=False, **args):
                         or (action == "create" and after["files"] != before["files"])
                         or _snapshot.plan(after, action, **args)[0]):
                     raise _snapshot.Refusal("Snapshot readback mismatch; inspect the catalog")
-            phase = "noop" if not changes else "preview" if test else "complete"
-            return {"result": True, "changes": changes, **_progress(test, phase)}
+            if not changes:
+                return _outcome("noop", "Already in the requested state", **_progress(test, "noop"))
+            if test:
+                return _outcome("planned", "Snapshot change planned", changes, **_progress(test, "preview"))
+        return _outcome("applied", "Snapshot change verified", changes, **_progress(test, "complete"))
     except _snapshot.Refusal as exc:
-        return {**status, "result": False, "error": str(exc), "changes": {}}
+        message = str(exc)
     except Exception:
-        return {**status, "result": False, "changes": {},
-                "error": "Snapshot operation failed; check rights and catalog before retrying"}
+        message = "Snapshot operation failed; check rights and catalog before retrying"
+    if action is None:
+        return {"result": False, "error": message}
+    return _failure(status, message)

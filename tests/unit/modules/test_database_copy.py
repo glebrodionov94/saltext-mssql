@@ -39,10 +39,13 @@ def test_copy_recheck_failure_is_not_preview(monkeypatch):
     monkeypatch.setattr(copying, "_query", Mock(return_value=[defaults]))
     monkeypatch.setattr(copying, "_files", Mock(return_value={}))
     monkeypatch.setattr(copying._media, "inputs", Mock())
-    monkeypatch.setattr(copying._media, "preflight", Mock(side_effect=[1, 2]))
+    monkeypatch.setattr(copying._media, "preflight", Mock(side_effect=[1, 1, 2]))
     monkeypatch.setattr(copying._media, "apply", Mock())
     monkeypatch.setattr(copying._restore, "inputs", Mock(return_value=([], {})))
     monkeypatch.setattr(copying._restore, "_vacant", Mock())
+    preview = db.copy("Sales", "SalesCopy", test=True)
+    assert preview["plan"] == {"database": {"old": None, "new": "SalesCopy"}}
+    assert preview["status"] == "planned" and not preview["changes"]
     result = db.copy("Sales", "SalesCopy", confirm=True)
     assert result["result"] is False and result["phase"] == "recheck"
     assert result["mode"] == "apply" and not result["uncertain"]

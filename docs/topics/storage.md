@@ -1,7 +1,7 @@
 # Локальные файлы и файловые группы SQL Server
 
 `win_mssql_storage.info name=Lab instance_name=MSSQLSERVER` читает каталоги
-самой БД. Ключи `files` — логические имена; `physical_name` — путь на сервере.
+самой БД. Наблюдения находятся в `item.state`. Ключи `files` — логические имена; `physical_name` — путь на сервере.
 `size_kb` и `max_size_kb` выражены в КиБ (значение `-1` в каталоге возвращается
 как `unlimited`, `0` означает запрет увеличения). `growth` — строка с `KB`
 или `%`; `0KB` отключает автоувеличение. `filegroups` и `default_filegroup`
@@ -11,21 +11,28 @@
 Lab:
   win_mssql_storage.managed:
     - instance_name: MSSQLSERVER
-    - filegroups:
-        Reports: {}
-    - files:
-        Lab_reports:
-          type: data
-          physical_name: 'D:\SQLData\Lab_reports.ndf'
-          filegroup: Reports
-          size: 128MB
-          max_size: 4GB
-          growth: 64MB
-        Lab_log:
-          type: log
-          growth: '10%'
-    - default_filegroup: Reports
+    - settings:
+        filegroups:
+          Reports: {}
+        files:
+          Lab_reports:
+            type: data
+            physical_name: 'D:\SQLData\Lab_reports.ndf'
+            filegroup: Reports
+            size: 128MB
+            max_size: 4GB
+            growth: 64MB
+          Lab_log:
+            type: log
+            growth: '10%'
+        default_filegroup: Reports
 ```
+
+`manage` в режиме проверки возвращает `result: true`, `status: planned` и
+непустой `plan` только при отличиях. `changes` содержит лишь подтверждённые
+изменения. Ключи `files` и `filegroups` индексируются точными именами;
+для добавления `old` равен null, для удаления `new` равен null.
+`allow_remove` передавайте отдельно от `settings`.
 
 Пример предполагает существующие БД `Lab` и журнал `Lab_log`. Для нового
 журнала нужны `type: log`, новый `physical_name` с `.ldf` и `size`, без
@@ -99,9 +106,9 @@ Server 2017+ (`EngineEdition` 2, 3, 4), обычные группы ROWS и жу
 `size` задаёт точный размер: меньший размер по-прежнему отклоняется.
 Вместо него можно задать `min_size: 8MB` в тех же единицах. Если файл уже
 больше, модуль не меняет размер, но может исправить `growth`. Задавать обе
-границы одновременно нельзя. `info.settings` возвращает такой patch по
+границы одновременно нельзя. `item.settings` возвращает такой patch по
 точным логическим именам без путей и удаления; передайте непустой `settings`
-как `**settings` в `manage` с тем же именем БД и `test=True`. Не передавайте
+как `settings=item["settings"]` в `manage` с тем же именем БД и `test=True`. Не передавайте
 вместе с ним исходный `files`. Файлы FILESTREAM и непредставимые размеры
 не экспортируются. Выбор `default_filegroup` относится только к FG; независимый
 FD остаётся видимым в `filegroups`. Все файлы целевой FG должны быть ONLINE

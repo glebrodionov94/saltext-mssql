@@ -4,7 +4,8 @@ from contextlib import closing
 
 from saltext.mssql.utils import _tempdb_manage as _manage
 from saltext.mssql.utils._connection import connect
-from saltext.mssql.utils._database import progress as _progress
+from saltext.mssql.utils._database import failure as _failure, progress as _progress
+from saltext.mssql.utils._operation import outcome as _outcome
 from saltext.mssql.utils._platform import is_windows
 from saltext.mssql.utils._sql import execute_query
 
@@ -86,7 +87,12 @@ def info(instance_name="MSSQLSERVER"):
     """
     try:
         with closing(connect(instance_name, __pillar__, 15, "tempdb")) as conn:
-            return _read(conn, managing=False, instance_name=instance_name)
+            current = _read(conn, managing=False, instance_name=instance_name)
+            return {"result": True, "exists": True, "item": {
+                "id": {"name": "tempdb"}, "scope": {"instance_name": instance_name},
+                "state": {"files": current["files"], "totals": current["totals"]},
+                "settings": current["settings"], "metadata": {"omitted": current["omitted"]},
+            }}
     except Exception:
         return {
             "result": False,
@@ -108,38 +114,41 @@ def _read(conn, managing=True, instance_name=None):
     return {**current, **_manage.projection(current["files"], instance_name)}
 
 
-def manage(files, instance_name="MSSQLSERVER", confirm=False, test=False):
+def manage(settings, instance_name="MSSQLSERVER", confirm=False, test=False):
     """Manage explicit existing tempdb files on local standalone SQL Server 2019.
 
     Use positive whole size_mb (startup size, increases only) and/or growth_mb.
     Require sysadmin and exclusive administration. Use confirm=True to apply.
-    Return result (None for planned changes, True for verified success or no-op,
+    Return result (True with a plan for preview or changes for verified success or no-op,
     False on failure), changes and comment. Partial writes are not rolled back.
 
     CLI Example:
 
     .. code-block:: bash
 
-        salt-call --local win_mssql_tempdb.manage files='{"tempdev": {"growth_mb": 64}}' test=True
+        salt-call --local win_mssql_tempdb.manage settings='{"files":{"tempdev":{"growth_mb":64}}}' test=True
     """
     changes = {}
     status = _progress(test)
     try:
+        if not isinstance(settings, dict) or set(settings) != {"files"}:
+            raise _manage.Refusal("Expected settings with a files mapping")
+        files = settings["files"]
         _manage.validate(files, instance_name, confirm, test)
         with closing(connect(instance_name, __pillar__, 15, "tempdb")) as conn:
             conn.timeout = 60
             before = _manage.snapshot(conn, instance_name, _read)
             delta = _manage.plan(before, files)
             if not delta:
-                return {**_progress(test, "noop"), "result": True, "changes": {}, "comment": "Tempdb already matches"}
+                return _outcome("noop", "Tempdb already matches", {}, **_progress(test, "noop"))
             if test:
-                return {**_progress(test, "preview"), "result": None, "changes": delta, "comment": "Would modify tempdb files"}
+                return _outcome("planned", "Would modify tempdb files", {"files": delta}, **_progress(test, "preview"))
             _manage.apply(conn, instance_name, _read, before, delta, changes, status)
-        return {**_progress(test, "complete"), "result": True, "changes": changes, "comment": "Verified tempdb files"}
+        return _outcome("applied", "Verified tempdb files", {"files": changes}, **_progress(test, "complete"))
     except _manage.Refusal as exc:
         message = str(exc)
     except Exception:
         message = "Cannot inspect tempdb files"
     if status["uncertain"] or changes:
         message = "Tempdb update failed or uncertain; inspect files before retrying"
-    return {**status, "result": False, "changes": changes, "comment": message}
+    return _failure(status, message, {"files": changes} if changes else {})

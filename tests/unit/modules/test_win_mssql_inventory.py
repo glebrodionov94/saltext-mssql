@@ -54,7 +54,7 @@ class DatabaseInventoryTests(unittest.TestCase):
             "win_mssql.database_info": lambda *a, **kw: dict(result=True, exists=True, database=row),
             "win_mssql.server_info": lambda **kw: dict(result=True, server=dict(product_version="15.0")),
         }, create=True), patch.object(state, "__opts__", {"test": True}, create=True):
-            result = state.present("db0005", **row["settings"])
+            result = state.present("db0005", settings=row["settings"])
             self.assertIs(result["result"], True)
             self.assertEqual(result["changes"], {})
 
@@ -205,7 +205,7 @@ class DatabaseInventoryTests(unittest.TestCase):
         }, create=True))
         self.enterContext(patch.object(state, "__opts__", {"test": True}, create=True))
         self.catalog(5)
-        self.assertTrue(state.present("db0005", owner="owner")["result"])
+        self.assertTrue(state.present("db0005", settings={"owner": "owner"})["result"])
         self.catalog(5)
         self.assertIsNone(state.absent("db0005", allow_drop=True)["result"])
         self.assertEqual(len(self.queries), 2)

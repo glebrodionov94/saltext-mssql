@@ -4,6 +4,8 @@ import re
 from pathlib import Path
 from unittest.mock import Mock
 
+from saltext.mssql.utils._operation import outcome
+
 import pytest
 import salt.config
 import salt.state
@@ -39,12 +41,12 @@ def test_forward_plan_and_noop(manage, desired, test):
     options = {"allow_offline": True} if offline else {}
     function = state.offline if offline else state.online
     changes = {"state": {"old": "ONLINE" if offline else "OFFLINE", "new": desired}}
-    manage.return_value = {"result": None if test else True, "comment": "plan", "changes": changes}
-    assert function("Sales", instance_name="ERP", **options) == {"name": "Sales", **manage.return_value}
+    manage.return_value = outcome("planned" if test else "applied", "plan", changes)
+    assert function("Sales", instance_name="ERP", **options) == dict(name="Sales", result=None if test else True, changes=changes, comment="plan")
     manage.assert_called_once_with(name="Sales", desired=desired, instance_name="ERP",
                                    test=test, confirm=not test, allow_offline=offline)
-    manage.return_value = {"result": True, "comment": "matches", "changes": {}}
-    assert function("Sales", **options) == {"name": "Sales", **manage.return_value}
+    manage.return_value = outcome("noop", "matches")
+    assert function("Sales", **options) == dict(name="Sales", result=True, changes={}, comment="matches")
 
 
 @pytest.mark.parametrize("bad", [1, 0, "true", "false", None, []])
@@ -57,8 +59,8 @@ def test_state_literal_guards(manage, bad):
 
 
 def test_state_failure(manage):
-    manage.return_value = {"result": False, "comment": "busy", "changes": {}}
-    assert state.offline("Sales", allow_offline=True) == {"name": "Sales", **manage.return_value}
+    manage.return_value = outcome("failed", "busy")
+    assert state.offline("Sales", allow_offline=True) == dict(name="Sales", result=False, changes={}, comment="busy")
     manage.side_effect = RuntimeError("credential-sentinel")
     ret = state.online("Sales")
     assert ret["result"] is False and ret["changes"] == {}

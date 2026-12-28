@@ -41,6 +41,9 @@ salt-call --local win_mssql_database_state.manage name=Sales desired=OFFLINE ins
 salt-call --local win_mssql_database_state.manage name=Sales desired=ONLINE instance_name=MSSQLSERVER test=True
 ```
 
+В Execution план перехода даёт `result: true`, `status: planned`, `plan.state`
+и пустой `changes`; при совпадении — `status: noop`. Успешная запись
+возвращает `status: applied` и подтверждённый `changes.state`.
 Для применения выбранной команды замените `test=True` на `confirm=True`.
 Флаги принимают только логические значения. `OFFLINE` требует отдельного
 `allow_offline=True` даже при проверке. В SLS используйте **раздельные**

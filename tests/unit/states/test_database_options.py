@@ -142,12 +142,12 @@ def test_compatibility_inventory(lab, major):
     lab["db"].update(version=f"{major}.0.2000.5", compatibility_level=major * 10, instance="dev")
     result = lab["module"].info("L]ab", instance_name="DEV")
     assert result["result"] is True
-    assert result["compatibility_levels"] == list(range(100, major * 10 + 1, 10))
-    assert result["properties"]["compatibility_level"] == major * 10
-    assert result["properties"]["snapshot_isolation"] == "OFF"
-    assert result["properties"]["ledger"] is (False if major >= 16 else None)
-    assert result["database"]["version"] == lab["db"]["version"]
-    assert result["database"]["created"] == "2026-01-02T01:02:03.123000"
+    assert result["item"]["state"]["compatibility_levels"] == list(range(100, major * 10 + 1, 10))
+    assert result["item"]["state"]["properties"]["compatibility_level"] == major * 10
+    assert result["item"]["state"]["properties"]["snapshot_isolation"] == "OFF"
+    assert result["item"]["state"]["properties"]["ledger"] is (False if major >= 16 else None)
+    assert result["item"]["state"]["database"]["version"] == lab["db"]["version"]
+    assert result["item"]["state"]["database"]["created"] == "2026-01-02T01:02:03.123000"
     lab["connect"].assert_called_once_with("DEV", {}, 15, "L]ab")
     lab["conn"].close.assert_called_once()
     assert not lab["writes"]
@@ -250,7 +250,7 @@ def test_scoped_plan_and_partial_write(lab):
         "query_optimizer_hotfixes": True,
     }
     preview = lab["module"].manage("L]ab", desired)
-    assert preview["result"] and set(preview["changes"]) == set(desired) and not lab["writes"]
+    assert preview["result"] and set(preview["plan"]) == set(desired) and not lab["writes"]
 
     def apply(sql):
         if "PARAMETER_SNIFFING" in sql:
@@ -307,7 +307,7 @@ def test_scoped_preflight(lab, missing):
 @pytest.mark.parametrize("key", ["auto_shrink", "auto_close"])
 def test_disable_automatic_option(lab, key):
     lab["db"].update(auto_shrink=True, auto_close=True)
-    assert lab["module"].info("L]ab")["properties"][key] is True
+    assert lab["module"].info("L]ab")["item"]["state"]["properties"][key] is True
     manage = lab["state"].managed
     desired = {key: False}
     diff = {key: {"old": True, "new": False}}
@@ -345,7 +345,7 @@ def test_automatic_option_readback_failure(lab):
     lab["apply"] = lambda sql: lab["db"].update(auto_shrink=False)
     desired = {"auto_shrink": False, "auto_close": False}
     result = lab["module"].manage("L]ab", desired, test=False, confirm=True)
-    assert result["result"] is False and "Readback mismatch" in result["error"]
+    assert result["result"] is False and "Readback mismatch" in result["error"]["message"]
     assert result["changes"] == {"auto_shrink": {"old": True, "new": False}}
     assert lab["writes"] == [
         "ALTER DATABASE [L]]ab] SET AUTO_SHRINK OFF",
@@ -372,12 +372,13 @@ def test_tracking_enable_and_extend(lab):
     desired = {"change_tracking": tracking()}
     preview = manage("L]ab", desired)
     assert preview["result"] and not lab["writes"]
-    assert preview["changes"]["change_tracking"]["old"] == {"enabled": False}
+    assert preview["plan"]["change_tracking"]["old"] == {"enabled": False}
     row = {"retention_period": 3, "retention_period_units": 3, "is_auto_cleanup_on": True}
     lab["apply"] = lambda sql: lab["tracking"].append(row)
-    assert manage("L]ab", desired, test=False, confirm=True)["changes"] == preview["changes"]
+    assert manage("L]ab", desired, test=False, confirm=True)["changes"] == preview["plan"]
     assert manage("L]ab", desired, test=False, confirm=True) == {
         "result": True, "changes": {}, "mode": "apply", "phase": "noop", "uncertain": False,
+        "status": "noop", "comment": "Database options already match",
     }
     assert lab["writes"] == [
         "ALTER DATABASE [L]]ab] SET CHANGE_TRACKING = ON (CHANGE_RETENTION = 3 DAYS, AUTO_CLEANUP = ON)"
@@ -442,9 +443,9 @@ def test_defaults(lab):
     manage = lab["module"].manage
     preview = manage("L]ab", desired)
     assert preview["result"] and not lab["writes"]
-    assert preview["changes"]["default_filegroup"]["old"] == "PRIMARY"
-    assert preview["changes"]["default_filestream_filegroup"]["old"] == "Fs1"
-    assert preview["changes"]["default_fulltext_catalog"]["old"] is None
+    assert preview["plan"]["default_filegroup"]["old"] == "PRIMARY"
+    assert preview["plan"]["default_filestream_filegroup"]["old"] == "Fs1"
+    assert preview["plan"]["default_fulltext_catalog"]["old"] is None
 
     def apply(sql):
         if "FULLTEXT" in sql:
@@ -455,9 +456,10 @@ def test_defaults(lab):
             lab["groups"][start + 1]["is_default"] = True
 
     lab["apply"] = apply
-    assert manage("L]ab", desired, test=False, confirm=True)["changes"] == preview["changes"]
+    assert manage("L]ab", desired, test=False, confirm=True)["changes"] == preview["plan"]
     assert manage("L]ab", desired, test=False, confirm=True) == {
         "result": True, "changes": {}, "mode": "apply", "phase": "noop", "uncertain": False,
+        "status": "noop", "comment": "Database options already match",
     }
     assert lab["writes"] == [
         "ALTER DATABASE [L]]ab] MODIFY FILEGROUP [G]]roup] DEFAULT",
@@ -684,7 +686,8 @@ def test_activity_between_steps_stops_after_verified_progress(lab):
     result = lab["module"].manage(
         "L]ab", {"compatibility_level": 140, "maxdop": 2}, test=False, confirm=True
     )
-    assert result["result"] is False
+    assert result["result"] is False and result["status"] == "partial"
+    assert result["error"]["stage"] == "recheck"
     assert result["changes"] == {"compatibility_level": {"old": 150, "new": 140}}
     assert len(lab["writes"]) == 1
 
@@ -720,11 +723,11 @@ def test_options_reusable_subset(lab):
     lab["db"].update(auto_close=True, page_verify="NONE")
     api = lab["module"]
     result = api.info("L]ab")
-    args = result["settings"]
-    assert args["properties"]["maxdop"] == 0
+    args = result["item"]["settings"]
+    assert args["maxdop"] == 0
     for key in ("auto_close", "page_verify", "ledger", "change_tracking", "snapshot_isolation"):
-        assert key in result["omitted"] and key not in args["properties"]
-    preview = api.manage("L]ab", **args, test=True)
+        assert key in result["item"]["metadata"]["omitted"] and key not in args
+    preview = api.manage("L]ab", settings=args, test=True)
     assert preview["result"] is True and not preview["changes"] and not lab["writes"]
 
 

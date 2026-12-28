@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from saltext.mssql.utils._database import reconcile as _reconcile
 
+from saltext.mssql.utils import _operation
+
 __virtualname__ = "win_mssql_database"
 
 def __virtual__():
@@ -11,13 +13,13 @@ def __virtual__():
     return __virtualname__
 
 
-def _state(*args, **kwargs):
-    report = _reconcile(*args, **kwargs)
-    return {key: report[key] for key in ("name", "result", "changes", "comment")}
+def _state(name, mode, instance_name, **options):
+    test = __opts__.get("test", False)
+    report = _reconcile(__salt__, name, mode=mode, instance_name=instance_name, test=test, **options)
+    return _operation.state(name, report, test)
 
 
-def present(name, instance_name="MSSQLSERVER", recovery_model=None,
-            compatibility_level=None, collation=None, owner=None):
+def present(name, instance_name="MSSQLSERVER", settings={}):
     """Preview requested properties, then apply and verify only differences.
 
     Return empty changes on convergence. A failed operation may leave a
@@ -27,14 +29,11 @@ def present(name, instance_name="MSSQLSERVER", recovery_model=None,
 
         Lab:
           win_mssql_database.present:
-            - compatibility_level: 150
-            - recovery_model: SIMPLE
+            - settings:
+                compatibility_level: 150
+                recovery_model: SIMPLE
     """
-    return _state(
-        __salt__, name, mode="present", instance_name=instance_name,
-        recovery_model=recovery_model, compatibility_level=compatibility_level,
-        collation=collation, owner=owner, test=__opts__.get("test", False),
-    )
+    return _state(name, "present", instance_name, settings=settings)
 
 
 def absent(name, instance_name="MSSQLSERVER", allow_drop=False):
@@ -49,12 +48,16 @@ def absent(name, instance_name="MSSQLSERVER", allow_drop=False):
           win_mssql_database.absent:
             - allow_drop: false
     """
-    return _state(
-        __salt__, name, mode="drop", instance_name=instance_name,
-        allow_drop=allow_drop, test=__opts__.get("test", False),
-    )
+    return _state(name, "drop", instance_name, allow_drop=allow_drop)
 
 
-def managed(name, **kwargs):
-    """Alias for present; use this when enforcing database properties."""
-    return present(name, **kwargs)
+def managed(name, instance_name="MSSQLSERVER", settings={}):
+    """Enforce database presence and settings; preview drift or return an empty no-op.
+
+    .. code-block:: yaml
+
+        Lab:
+          win_mssql_database.managed:
+            - settings: {recovery_model: SIMPLE}
+    """
+    return _state(name, "present", instance_name, settings=settings)

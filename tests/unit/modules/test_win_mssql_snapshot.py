@@ -73,8 +73,8 @@ def lab(monkeypatch):
 
 def test_inventory(lab):
     result = lab.api.info("Lab", instance_name="LAB01")
-    assert result["result"] and result["database"] == lab.source
-    assert result["files"] == lab.files and result["snapshots"] == []
+    assert result["result"] and result["item"]["state"]["database"] == lab.source
+    assert result["item"]["state"]["files"] == lab.files and result["item"]["state"]["snapshots"] == []
     lab.api.connect.assert_called_once_with("LAB01", {}, 15, "master")
     lab.cursor.execute.assert_not_called()
     lab.conn.close.assert_called_once()
@@ -83,7 +83,7 @@ def test_inventory(lab):
 @pytest.mark.parametrize("enabled", [True, False])
 def test_isolation_cycle(lab, enabled):
     lab.source["snapshot_isolation_state"] = int(not enabled)
-    expected = {"allow_snapshot_isolation": {"old": not enabled, "new": enabled}}
+    expected = {"enabled": {"old": not enabled, "new": enabled}}
     preview = lab.state.isolation("Lab", enabled)
     assert preview["result"] is None and preview["changes"] == expected
     lab.cursor.execute.assert_not_called()
@@ -162,8 +162,8 @@ def test_create_cycle(lab, monkeypatch):
     files = {**DEST, "D'ata]": "D:/SQL/Next.ss"}
     preview = lab.state.present("Point", "Lab", files)
     assert preview["result"] is None, preview
-    assert preview["changes"] == {"created": {"name": "Point", "source": "Lab",
-        "files": {"Data": r"D:\SQL\Point.ss", "D'ata]": r"D:\SQL\Next.ss"}}}
+    assert preview["changes"] == {"snapshot": {"old": None, "new": {"name": "Point", "source": "Lab",
+        "files": {"Data": r"D:\SQL\Point.ss", "D'ata]": r"D:\SQL\Next.ss"}}}}
     assert check.call_count == 2
     lab.cursor.execute.assert_not_called()
 
@@ -184,7 +184,7 @@ def test_create_cycle(lab, monkeypatch):
     assert "D" + "'" * 4 + "ata]" in sql and sql.count("FILENAME") == 2
     assert all(term not in sql for term in ("Log", "DROP", "RESTORE", "ALTER DATABASE"))
     assert files["Data"] == "D:/SQL/Point.ss"
-    assert lab.api.info("Lab")["snapshots"][0]["files"] == lab.catalog[8]
+    assert lab.api.info("Lab")["item"]["state"]["snapshots"][0]["files"] == lab.catalog[8]
 
 
 def test_reject_ordinary_database_and_other_source(lab):
@@ -192,7 +192,7 @@ def test_reject_ordinary_database_and_other_source(lab):
     for value in (None, 42):
         lab.dbs[1]["source_database_id"] = value
         result = lab.api.create("Point", "Lab", DEST, test=False, confirm=True)
-        assert not result["result"] and "replacement" in result["error"]
+        assert not result["result"] and "replacement" in result["error"]["message"]
     lab.cursor.execute.assert_not_called()
 
 
@@ -201,7 +201,7 @@ def test_reject_ordinary_database_and_other_source(lab):
     {"Data": "D:/NUL.ss"}, {"Data": "D:/x.mdf"}, {"Data": "D:/a:x.ss"}])
 def test_invalid_sparse_plan(lab, files):
     report = lab.api.create("Point", "Lab", files)
-    assert not report["result"] and "file" in report["error"].lower()
+    assert not report["result"] and "file" in report["error"]["message"].lower()
     lab.cursor.execute.assert_not_called()
 
 
@@ -237,7 +237,7 @@ def test_no_replacement(lab, drift):
     else:
         lab.catalog[8][0][drift] = False if drift == "is_sparse" else "unexpected"
     report = lab.api.create("Point", "Lab", DEST, test=False, confirm=True)
-    assert not report["result"] and "snapshot" in report["error"].lower()
+    assert not report["result"] and "snapshot" in report["error"]["message"].lower()
     lab.cursor.execute.assert_not_called()
 
 
@@ -288,7 +288,7 @@ def test_occupied_path(lab, monkeypatch):
     check = Mock(side_effect=_snapshot.Refusal("File path is already occupied"))
     monkeypatch.setattr(_snapshot, "check_destination", check)
     failed = lab.api.create("Point", "Lab", DEST, test=False, confirm=True)
-    assert not failed["result"] and "occupied" in failed["error"]
+    assert not failed["result"] and "occupied" in failed["error"]["message"]
     check.assert_called_once_with(r"D:\SQL\Point.ss")
     lab.cursor.execute.assert_not_called()
 
@@ -324,7 +324,7 @@ def test_non_sparse_volume(lab, monkeypatch):
     _snapshot.os.name = "nt"
     monkeypatch.setattr(_snapshot.ctypes, "windll", Mock(), raising=False)
     failed = lab.api.create("Point", "Lab", DEST, test=False, confirm=True)
-    assert failed["result"] is False and "NTFS" in failed["error"]
+    assert failed["result"] is False and "NTFS" in failed["error"]["message"]
     lab.cursor.execute.assert_not_called()
 
 
@@ -376,7 +376,7 @@ def test_create_readback_requires_same_source(lab, monkeypatch, drift):
 
     lab.cursor.execute.side_effect = change
     result = lab.api.create("Point", "Lab", DEST, test=False, confirm=True)
-    assert result["result"] is False and "readback" in result["error"]
+    assert result["result"] is False and "readback" in result["error"]["message"]
     assert not result["changes"]
     lab.cursor.execute.assert_called_once()
     sql = lab.cursor.execute.call_args.args[0]
@@ -391,7 +391,7 @@ def test_isolation_readback_rejects_rcsi_drift(lab):
 
     lab.cursor.execute.side_effect = change
     result = lab.api.isolation("Lab", True, test=False, confirm=True)
-    assert result["result"] is False and "readback" in result["error"]
+    assert result["result"] is False and "readback" in result["error"]["message"]
     lab.cursor.execute.assert_called_once()
 
 
@@ -407,7 +407,7 @@ def test_incomplete_source_files_block_snapshot(lab, monkeypatch, defect):
     else:
         lab.files[1]["file_guid"] = lab.files[0]["file_guid"]
     result = lab.api.create("Point", "Lab", DEST, test=False, confirm=True)
-    assert result["result"] is False and "source" in result["error"]
+    assert result["result"] is False and "source" in result["error"]["message"]
     lab.cursor.execute.assert_not_called()
 
 
@@ -430,7 +430,7 @@ def test_ambiguous_snapshot_target(lab, monkeypatch, mode):
     monkeypatch.setattr(lab._sql, "execute_query", query)
     name = "Láb" if mode == "alias" else "Point"
     result = lab.api.create(name, "Lab", DEST)
-    assert result["result"] is False and "target" in result["error"].lower()
+    assert result["result"] is False and "target" in result["error"]["message"].lower()
     lab.cursor.execute.assert_not_called()
 
 
@@ -472,8 +472,8 @@ def test_inventory_refreshes_activity_without_treating_it_as_identity(lab, monke
     monkeypatch.setattr(lab._sql, "execute_query", query)
     result = lab.api.info("Lab")
     assert result["result"] is True
-    assert result["database"]["active_transactions"] == 2
-    assert result["snapshots"][0]["active_transactions"] == 1
+    assert result["item"]["state"]["database"]["active_transactions"] == 2
+    assert result["item"]["state"]["snapshots"][0]["active_transactions"] == 1
     lab.cursor.execute.assert_not_called()
 
 
@@ -489,12 +489,12 @@ def test_provider_contract(lab, value):
 
 
 def test_reusable_isolation(lab):
-    args = lab.api.info("Lab")["settings"]
+    args = lab.api.info("Lab")["item"]["settings"]
     assert args == {"enabled": False}
     assert lab.api.isolation("Lab", **args, test=True)["changes"] == {}
     for value in (2, 3, 5, None):
         lab.source["snapshot_isolation_state"] = value
-        assert not lab.api.info("Lab")["settings"]
+        assert not lab.api.info("Lab")["item"]["settings"]
     lab.cursor.execute.assert_not_called()
 
 

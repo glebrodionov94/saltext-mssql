@@ -3,6 +3,7 @@
 import re
 from uuid import UUID
 
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils._connection import _local_server
 from saltext.mssql.utils._sql import quote_identifier
 
@@ -67,12 +68,20 @@ def _level(salt, value, instance):
     return int(value)
 
 
+def same_scope(reply, instance, name=None):
+    """Reject contradictory catalog selectors even on negative lookups."""
+    return (reply.get("instance_name", instance) == instance
+            and (name is None or reply.get("name", name) == name))
+
+
 def _read(salt, name, instance):
     info = salt["win_mssql.database_info"](name, instance_name=instance, include_files=False)
     if info.get("result") is not True or "error" in info:
         raise _Refusal("Unable to inspect database")
+    if not same_scope(info, instance, name):
+        raise _Refusal("Database lookup scope mismatch")
     db = info.get("database")
-    if info.get("exists") is False and not db:
+    if info.get("exists") is False and (db is None or db == {}):
         return None
     if info.get("exists") is not True or not isinstance(db, dict) or db.get("name") != name:
         raise _Refusal("Cannot resolve exact database name")
@@ -89,7 +98,7 @@ def _same(before, after):
 
 
 def _plan(name, db, desired):
-    changes = {"created": name} if db is None else {}
+    changes = {"database": {"old": None, "new": name}} if db is None else {}
     for key, value in desired.items():
         column = "collation_name" if key == "collation" else key
         old = None if db is None else db[column]
@@ -138,18 +147,31 @@ IF NOT EXISTS (
         raise _Refusal("Database modification failed; inspect before retrying")
 
 
-def reconcile(salt, name, *, mode, instance_name="MSSQLSERVER", recovery_model=None,
-              compatibility_level=None, collation=None, owner=None, allow_drop=False, test=False):
+def failure(status, message, changes=None):
+    """Only a verified prefix belongs in changes, even when the last write is unknown."""
+    kind = "uncertain" if status["uncertain"] else "partial" if changes else "failed"
+    return _operation.outcome(kind, message, changes, stage=status["phase"], **status)
+
+
+def reconcile(salt, name, *, mode, instance_name="MSSQLSERVER", settings={}, allow_drop=False, test=False):
     """Plan or apply one lifecycle request, reporting verified progress only on apply."""
-    ret = {**progress(test), "name": name, "result": True, "changes": {}, "comment": ""}
+    ret = dict(progress(test), name=name)
+    changes = {}
     try:
         if type(test) is not bool or type(allow_drop) is not bool:
             raise _Refusal("test and allow_drop must be literal booleans")
         if mode not in ("present", "create", "alter", "drop"):
             raise _Refusal("Invalid database lifecycle mode")
-        if mode == "drop" and any(v is not None for v in (
-                recovery_model, compatibility_level, collation, owner)):
-            raise _Refusal("Drop does not accept database properties")
+        keys = {"owner", "collation", "recovery_model", "compatibility_level"}
+        if (not isinstance(settings, dict) or settings.keys() - keys
+                or None in settings.values() or (mode == "drop" and settings)):
+            raise _Refusal("Invalid database settings")
+        owner = settings.get("owner")
+        if owner is not None:
+            principal = _identifier(owner)
+        recovery_model = settings.get("recovery_model")
+        compatibility_level = settings.get("compatibility_level")
+        collation = settings.get("collation")
         _local_server(instance_name)
         identifier = _identifier(name)
         desired, statements = {}, {}
@@ -158,7 +180,7 @@ def reconcile(salt, name, *, mode, instance_name="MSSQLSERVER", recovery_model=N
                 raise _Refusal("Invalid collation")
             desired["collation"] = collation
         if recovery_model is not None:
-            model = str(recovery_model).upper()
+            model = recovery_model.upper() if isinstance(recovery_model, str) else None
             if model not in {"SIMPLE", "FULL", "BULK_LOGGED"}:
                 raise _Refusal("recovery_model must be SIMPLE, FULL, or BULK_LOGGED")
             desired["recovery_model"] = model
@@ -168,7 +190,6 @@ def reconcile(salt, name, *, mode, instance_name="MSSQLSERVER", recovery_model=N
             desired["compatibility_level"] = level
             statements["compatibility_level"] = f"ALTER DATABASE {identifier} SET COMPATIBILITY_LEVEL = {level}"
         if owner is not None:
-            principal = _identifier(owner)
             desired["owner"] = owner
             statements["owner"] = f"ALTER AUTHORIZATION ON DATABASE::{identifier} TO {principal}"
 
@@ -177,19 +198,17 @@ def reconcile(salt, name, *, mode, instance_name="MSSQLSERVER", recovery_model=N
             raise _Refusal("Cannot alter a missing database")
         if mode == "drop":
             if db is None and name.casefold() not in _SYSTEM:
-                ret["comment"] = "Database is already absent"
                 ret["phase"] = "noop"
-                return ret
+                return _operation.outcome("noop", "Database is already absent", **ret)
             if not allow_drop:
                 raise _Refusal("Dropping a database is destructive. Set allow_drop=True explicitly.")
-            plan = {"removed": name}
+            plan = {"database": {"old": name, "new": None}}
             action = "dropped"
         else:
             plan = _plan(name, db, desired)
             if not plan:
-                ret["comment"] = "Database is already in the desired state"
                 ret["phase"] = "noop"
-                return ret
+                return _operation.outcome("noop", "Database is already in the desired state", **ret)
             if mode == "create" and db is not None:
                 raise _Refusal("Existing database differs; create cannot alter it")
             action = "created" if db is None else "updated"
@@ -198,8 +217,8 @@ def reconcile(salt, name, *, mode, instance_name="MSSQLSERVER", recovery_model=N
         if db is not None:
             _identity(db)
         if test:
-            ret.update(phase="preview", result=None, changes=plan, comment=f"Database would be {action}")
-            return ret
+            ret["phase"] = "preview"
+            return _operation.outcome("planned", f"Database would be {action}", plan, **ret)
 
         # Recheck at the write boundary. Separate provider calls are not atomic.
         current = _read(salt, name, instance_name)
@@ -213,8 +232,8 @@ def reconcile(salt, name, *, mode, instance_name="MSSQLSERVER", recovery_model=N
             ret["phase"] = "verify"
             if _read(salt, name, instance_name) is not None:
                 raise _Refusal("Cannot verify database removal")
-            ret.update(phase="complete", uncertain=False, changes=plan, comment="Dropped database")
-            return ret
+            ret.update(phase="complete", uncertain=False)
+            return _operation.outcome("applied", "Dropped database", plan, **ret)
         if current is None:
             suffix = f" COLLATE {collation}" if collation else ""
             ret.update(phase="write", uncertain=True)
@@ -224,9 +243,9 @@ def reconcile(salt, name, *, mode, instance_name="MSSQLSERVER", recovery_model=N
             if current is None or current["database_id"] in _SYSTEM_IDS:
                 raise _Refusal("Cannot verify database creation")
             ret.update(phase="recheck", uncertain=False)
-            ret["changes"]["created"] = name
+            changes["database"] = plan["database"]
             if collation and current.get("collation_name") == collation:
-                ret["changes"]["collation"] = plan["collation"]
+                changes["collation"] = plan["collation"]
 
         # Model defaults or an earlier ALTER can satisfy subsequent properties.
         for key, statement in statements.items():
@@ -241,13 +260,13 @@ def reconcile(salt, name, *, mode, instance_name="MSSQLSERVER", recovery_model=N
             if after.get(key) != change["new"]:
                 raise _Refusal(f"Cannot verify {key}")
             ret.update(phase="recheck", uncertain=False)
-            ret["changes"][key] = change
+            changes[key] = change
             current = after
         if _plan(name, current, desired):
             raise _Refusal("Database properties still differ")
-        ret.update(phase="complete", comment="Verified database")
+        ret["phase"] = "complete" if changes else "noop"
+        return _operation.outcome("applied" if changes else "noop", "Verified database", changes, **ret)
     except _Refusal as exc:
-        ret.update(result=False, comment=str(exc))
+        return failure(ret, str(exc), changes)
     except Exception:
-        ret.update(result=False, comment="Database operation failed; inspect before retrying")
-    return ret
+        return failure(ret, "Database operation failed; inspect before retrying", changes)

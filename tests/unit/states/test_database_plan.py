@@ -39,44 +39,44 @@ def test_invalid_level(lab, level, exists):
     db, calls = lab
     if exists:
         db.update(IDENTITY, compatibility_level=140)
-    assert state.present("Lab", compatibility_level=level)["result"] is False
+    assert state.present("Lab", settings=dict(compatibility_level=level))["result"] is False
     assert not calls
 
 
 def test_unavailable_version(lab):
     state.__salt__["win_mssql.server_info"] = lambda **kw: {"result": False, "error": "offline"}
-    assert not state.present("Lab", compatibility_level=150)["result"] and not lab[1]
+    assert not state.present("Lab", settings=dict(compatibility_level=150))["result"] and not lab[1]
 
 
 def test_plan_and_partial_failure(lab):
     opts = dict(recovery_model="simple", compatibility_level=150, owner="new", collation="CI")
     state.__opts__["test"] = True
-    preview = state.present("Lab", **opts)
+    preview = state.present("Lab", settings=opts)
     assert preview["result"] is None and not lab[1]
-    assert set(preview["changes"]) == {"created", *opts}
+    assert set(preview["changes"]) == {"database", *opts}
     state.__opts__["test"] = False
-    result = state.present("Lab", **opts)
+    result = state.present("Lab", settings=opts)
     assert result["result"] is False and "private" not in str(result)
-    assert result["changes"]["created"] == "Lab"
+    assert result["changes"]["database"] == {"old": None, "new": "Lab"}
     assert result["changes"]["recovery_model"]["new"] == "SIMPLE"
     assert "owner" not in result["changes"]
 
 
 def test_ignored_alter(lab):
     lab[0].update(IDENTITY, compatibility_level=150)
-    result = state.present("Lab", compatibility_level=140)
+    result = state.present("Lab", settings=dict(compatibility_level=140))
     assert not result["result"] and "compatibility_level" in result["comment"]
     assert not result["changes"]
 
 
 def test_preserve_and_repeat(lab):
     db, calls = lab
-    assert state.present("Lab", recovery_model="simple")["result"]
+    assert state.present("Lab", settings=dict(recovery_model="simple"))["result"]
     calls.clear()
-    result = state.present("Lab", recovery_model="simple")
+    result = state.present("Lab", settings=dict(recovery_model="simple"))
     assert result["result"] and not result["changes"] and not calls
     assert db["owner"] == "old"
-    assert not state.present("Lab", recovery_model="FULL", collation="Other")["result"]
+    assert not state.present("Lab", settings=dict(recovery_model="FULL", collation="Other"))["result"]
     assert not calls
 
 
@@ -99,9 +99,9 @@ def test_modes(lab, mode):
     from saltext.mssql.utils._database import reconcile
 
     db, calls = lab
-    opts = dict(mode=mode, recovery_model="simple")
+    opts = dict(mode=mode, settings={"recovery_model": "simple"})
     preview = reconcile(state.__salt__, "Lab", test=True, **opts)
-    assert preview["result"] is (None if mode == "create" else False)
+    assert preview["result"] is (mode == "create")
     assert not calls
     if mode == "alter":
         assert reconcile(state.__salt__, "Lab", **opts)["result"] is False
@@ -115,7 +115,7 @@ def test_modes(lab, mode):
     repeat = reconcile(state.__salt__, "Lab", **opts)
     assert repeat["result"] is True and not repeat["changes"] and not calls
     db.update(recovery_model="FULL")
-    assert reconcile(state.__salt__, "Lab", mode="create", recovery_model="simple")["result"] is False
+    assert reconcile(state.__salt__, "Lab", mode="create", settings={"recovery_model": "simple"})["result"] is False
     assert not calls
 
 
@@ -131,7 +131,7 @@ def test_replacement_stops_plan(lab, field, value):
         return result
 
     state.__salt__["win_mssql.execute"] = replace
-    result = state.present("Lab", recovery_model="simple", owner="new")
+    result = state.present("Lab", settings=dict(recovery_model="simple", owner="new"))
     assert result["result"] is False and not result["changes"]
     assert calls == ["ALTER DATABASE [Lab] SET RECOVERY SIMPLE"]
 
@@ -151,7 +151,7 @@ def test_unsafe_inventory_blocks_alter(lab, bad):
     db, calls = lab
     db.update(IDENTITY, recovery_model="FULL")
     db.update(bad)
-    result = state.present("Lab", recovery_model="SIMPLE")
+    result = state.present("Lab", settings=dict(recovery_model="SIMPLE"))
     assert result["result"] is False and not calls
 
 
@@ -165,6 +165,6 @@ def test_skip_second_write_if_already_satisfied(lab):
         return write(*args, **kwargs)
 
     state.__salt__["win_mssql.execute"] = update
-    result = state.present("Lab", recovery_model="simple", owner="new")
+    result = state.present("Lab", settings=dict(recovery_model="simple", owner="new"))
     assert result["result"] is True and set(result["changes"]) == {"recovery_model"}
     assert calls == ["ALTER DATABASE [Lab] SET RECOVERY SIMPLE"]

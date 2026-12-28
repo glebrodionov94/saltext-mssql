@@ -27,8 +27,8 @@ def catalog(monkeypatch):
 def test_preview_and_noop(catalog):
     current, connect, query, cursor = catalog
     plan = api.manage(current["name"], "OFFLINE", test=True, allow_offline=True)
-    assert plan["result"] is None
-    assert plan["changes"] == {"state": {"old": "ONLINE", "new": "OFFLINE"}}
+    assert plan["result"] is True and not plan["changes"] and plan["status"] == "planned"
+    assert plan["plan"] == {"state": {"old": "ONLINE", "new": "OFFLINE"}}
     connect.assert_called_once_with("MSSQLSERVER", {}, 10, "master")
     assert query.call_args.args[2] == (current["name"],)
     sql = query.call_args.args[1]
@@ -117,10 +117,10 @@ def test_guarded_transition_and_repeat(catalog, old, new):
     query.side_effect = [{"rows": [row]} for row in (current, current, updated, updated)]
     options = dict(name=current["name"], desired=new, allow_offline=new == "OFFLINE")
     plan = api.manage(**options, test=True)
-    assert plan["result"] is None
+    assert plan["result"] is True and not plan["changes"] and plan["status"] == "planned"
     cursor.execute.assert_not_called()
     result = api.manage(**options, confirm=True)
-    assert result["result"] is True and result["changes"] == plan["changes"]
+    assert result["result"] is True and result["changes"] == plan["plan"]
     assert result["phase"] == "complete" and not result["uncertain"]
     assert query.call_count == 3
     assert connect.return_value.timeout == 30

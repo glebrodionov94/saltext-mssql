@@ -28,7 +28,7 @@ def test_preview_drop_verify_repeat(catalog):
     read.side_effect = [PRESENT, PRESENT, PRESENT, ABSENT, ABSENT]
     state.__opts__["test"] = True
     preview = state.absent("Lab", instance_name="ERP", allow_drop=True)
-    assert preview["result"] is None and preview["changes"] == {"removed": "Lab"}
+    assert preview["result"] is None and preview["changes"] == {"database": {"old": "Lab", "new": None}}
     write.assert_not_called()
     state.__opts__["test"] = False
     applied = state.absent("Lab", instance_name="ERP", allow_drop=True)
@@ -98,7 +98,7 @@ def test_late_replacement_cannot_receive_ddl(catalog, mode):
         return {"result": True}
 
     write.side_effect = replaced
-    result = state.absent("Lab", allow_drop=True) if mode == "drop" else state.present("Lab", recovery_model="SIMPLE")
+    result = state.absent("Lab", allow_drop=True) if mode == "drop" else state.present("Lab", settings={"recovery_model": "SIMPLE"})
     assert result["result"] is False and not result["changes"]
     write.assert_called_once()
     assert not executed

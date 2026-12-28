@@ -15,11 +15,12 @@ salt-call --local win_mssql_database.list include_files=True include_size=True i
 salt-call --local win_mssql_database.info master include_size=True include_options=True include_backup=True
 ```
 
-Compare `databases[]` with `database` using the same switches. `info` includes
-files by default and retains the top-level `files` for compatibility. On `list`,
+Compare `items[]` with `item` using the same switches. `info` includes
+files by default in `item.state.files`; absence gives `item: null`. Each item has
+`id.name`, `scope.instance_name`, `settings` and observed `state`. On `list`,
 `include_files` overrides `detailed` (default false). `include_system=False`
 excludes IDs 1 through 4. Each call issues one SELECT, not one per database.
-The following sections are omitted by default:
+The following `state` sections are omitted by default:
 
 - `options`: auto close/shrink, automatic statistics settings, read committed
   snapshot, snapshot isolation state and page verification.
@@ -35,8 +36,8 @@ The following sections are omitted by default:
 
 ## Reusable settings and operation results
 
-For the same instance and exact name, pass the nonempty `database.settings`
-(or `databases[i].settings`) as keyword arguments to `alter(test=True)` or
+For the same instance and exact name, pass the nonempty `item.settings`
+(or `items[i].settings`) as the `settings` argument to `alter(test=True)` or
 `present`. It excludes SQL IDs, paths and unavailable values. `collation`
 is a creation value and an assertion on existing databases, not an instruction
 to rebuild. Use an integer for `compatibility_level`, not a quoted number.
@@ -59,20 +60,30 @@ in `changes`. The one-shot copy retains detailed phases, including `recheck`
 for the second source check before reserving temporary media. Restrict Salt
 job-cache access: a failed copy can report the path of retained media.
 
+Execution returns boolean `result` and a `status`: `planned` puts the proposed
+old/new delta in `plan` with empty `changes`; `noop` has no delta; `applied`
+reports verified `changes`. Failures (`failed`, `partial`, `uncertain`) include
+`error.code`, `error.stage`, `error.message` and `error.retryable`. A verified
+prefix can accompany an uncertain last step. Creation, copy and removal use
+`database: {old: null, new: ERP}` or its reverse; on creation, model defaults
+can satisfy planned settings without extra ALTERs. A copy is never reconciled.
+
 ## Managing a database
 
 ```yaml
-ERP:
+manage_erp:
   win_mssql_database.present:
+    - name: ERP
     - instance_name: MSSQLSERVER
-    - recovery_model: FULL
-    - compatibility_level: 150
+    - settings:
+        recovery_model: FULL
+        compatibility_level: 150
 ```
 
 Preview with `state.apply databases test=True` before applying `databases.sls`.
 Repeat to check empty changes. `present` and `managed` create if missing;
 `create` never alters an existing database; `alter` never creates one.
-Omitted properties are preserved. Collation is creation-only. Preview is a
+Omitted properties are preserved. Omit `settings` or use `{}` for presence only; nulls and unknown keys are rejected. Collation is creation-only. Preview is a
 plan, not proof that SQL accepts a collation, owner or privileges. Set only
 levels supported by the target. A recovery model change can break a log backup
 chain; review backup requirements separately. Use [database options](database-options.md)
@@ -82,13 +93,13 @@ for statistics, page verification and scoped settings.
 salt-call --local win_mssql_database.list detailed=True
 salt-call --local win_mssql_database.info ERP include_files=False
 salt-call --local win_mssql_database.exists ERP
-salt-call --local win_mssql_database.create ERP recovery_model=FULL test=True
-salt-call --local win_mssql_database.alter ERP compatibility_level=150 test=True
+salt-call --local win_mssql_database.create ERP settings='{"recovery_model":"FULL"}' test=True
+salt-call --local win_mssql_database.alter ERP settings='{"compatibility_level":150}' test=True
 salt-call --local win_mssql_database.drop ERP allow_drop=True test=True
 ```
 
 Replace `test=True` with `confirm=True` to apply an execution request.
-Execution previews return `test: true` and `result: true` on success; `changes` is only a plan. State previews return `result: null` for a planned change. For retirement use a separate
+State previews return `result: null` for a planned change. For retirement use a separate
 `win_mssql_database.absent` state with explicit `allow_drop: true` only after
 confirming the target and a recoverable backup. Never declare both states for
 the same database. No forced disconnection or automatic retry is attempted.

@@ -1,0 +1,1 @@
+Use settings mappings for database lifecycle, database options, storage and tempdb. Separate inventory items, execution plans, confirmed changes and uncertain writes across these resources, snapshot operations and database availability.

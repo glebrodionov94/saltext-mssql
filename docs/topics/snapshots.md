@@ -37,7 +37,8 @@ ODBC и профиль `win_mssql` в Pillar. Не нужны DSC, устано�
 
 ## Проверка и применение
 
-Сначала получите логические имена `files` и проверьте `database` и `snapshots`:
+`info` читает источник: `item.id.name` и `item.scope.instance_name` задают цель.
+В `item.state` сначала получите логические имена `files` и проверьте `database` и `snapshots`:
 
 ```powershell
 salt-call --local win_mssql_snapshot.info name=Lab instance_name=MSSQLSERVER
@@ -70,6 +71,10 @@ Lab:
     - instance_name: MSSQLSERVER
 ```
 
+В Execution `status: planned` возвращает `plan.snapshot` для создания или
+`plan.enabled` для изоляции, `result: true` и пустой `changes`. После записи
+`changes` содержит проверенные `old` и `new`; при совпадении `status: noop`.
+`files` — отдельная неизменяемая карта создания, `enabled` — простой флаг.
 В `state.apply ... test=True` план даёт `result: null` без записи. При обычном
 применении состояние подтверждает только заявленное изменение. Для прямого
 вызова execution-функций запись требует одновременно `test=False` и
@@ -98,8 +103,8 @@ Lab:
 постройте новый план: предварительная проверка не закрепляет идентичность БД
 между вызовами. Возврат к снимку не входит в эту процедуру.
 
-`info.settings` для источника содержит `enabled` только при стабильном
+`item.settings` для источника содержит `enabled` только при стабильном
 состоянии изоляции 0 или 1 на допустимой цели. Передавайте непустой словарь
-в `isolation` с тем же именем и `test=True`, не в `create`. Переходные и
+как `**settings` в `isolation` с тем же именем и `test=True`, не в `create`. Переходные и
 неизвестные состояния остаются только в наблюдениях. При `uncertain: true`
 сверьте каталог перед повтором: пустой diff не доказывает откат.
