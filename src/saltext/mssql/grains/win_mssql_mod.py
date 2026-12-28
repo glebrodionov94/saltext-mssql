@@ -12,4 +12,6 @@ def __virtual__():
 
 def win_mssql(refresh=False):
     """Return a local-only snapshot cached for 60 seconds per process."""
+    if type(refresh) is not bool:
+        raise ValueError("refresh must be boolean")
     return {"win_mssql": _cached_snapshot(refresh)}

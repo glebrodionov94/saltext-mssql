@@ -146,8 +146,19 @@ def test_driver_errors_at_salt_boundaries(monkeypatch, odbc, caplog, failure):
     monkeypatch.setattr(state, "__salt__", {"win_mssql.database_info": api.database_info},
                         raising=False)
     monkeypatch.setattr(state, "__opts__", {"test": True}, raising=False)
-    monkeypatch.setattr(beacon, "__salt__", {"win_mssql.ping": api.ping}, raising=False)
-    context = {"win_mssql_connection:MSSQLSERVER": "up"}
+    from concurrent.futures import Future
+
+    def submit(kind, opts, salt):
+        future = Future()
+        try:
+            future.set_result(beacon._monitoring._sample(kind, opts, pillar))
+        except Exception as exc:
+            future.set_exception(exc)
+        return future
+
+    monkeypatch.setattr(beacon._monitoring, "_submit", submit)
+    monkeypatch.setattr(beacon, "__salt__", {}, raising=False)
+    context = {"win_mssql_connection:win_mssql_connection:MSSQLSERVER": "up"}
     monkeypatch.setattr(beacon, "__context__", context, raising=False)
     conn = odbc.connect.return_value
     cursor = conn.cursor.return_value
@@ -158,10 +169,11 @@ def test_driver_errors_at_salt_boundaries(monkeypatch, odbc, caplog, failure):
     methods[failure].side_effect = problem
     result = api.ping()
     preview = state.present("Lab")
+    assert not beacon.beacon([])
     events = beacon.beacon([])
     assert result["result"] is False and result["error_type"] == "ODBCError"
     assert preview["result"] is False and not preview["changes"]
-    assert events[0]["status"] == "down" and events[0]["error"] == result["error"]
+    assert events[0]["status"] == "down" and events[0]["error"] == "SQL Server connectivity probe failed"
     assert_clean(result, preview, events, caplog.text)
 
 

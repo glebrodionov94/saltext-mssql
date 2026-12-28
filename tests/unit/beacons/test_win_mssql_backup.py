@@ -10,16 +10,10 @@ def test_backup_beacon_validates_thresholds():
 def test_s3_beacon_uses_sql_history_only(monkeypatch):
     context = {}
     monkeypatch.setattr(s3_beacon, "__context__", context, raising=False)
-    monkeypatch.setattr(s3_beacon, "__salt__", {
-        "win_mssql.backup_history": lambda **kwargs: {
-            "result": True,
-            "backups": [{
-                "backup_type": "Full",
-                "backup_finish_date": "2026-12-26T10:00:00",
-                "physical_device_name": "s3://minio:9000/sql-backups/erp.bak",
-            }],
-        }
-    }, raising=False)
+    monkeypatch.setattr(s3_beacon, "__salt__", {}, raising=False)
+    result = {"result": True, "backups": [{"backup_finish_date": "2001-12-26T10:00:00",
+                                           "device_prefix": "s3://"}]}
+    monkeypatch.setattr(s3_beacon._monitoring, "read_sample", lambda *args: (True, result))
     events = s3_beacon.beacon([{"max_age": 3600}])
     assert len(events) == 1
     assert events[0]["status"] == "stale"

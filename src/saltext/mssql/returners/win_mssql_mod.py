@@ -30,9 +30,16 @@ def _state_results(payload):
     if isinstance(payload, dict):
         if "result" in payload and not isinstance(payload["result"], (dict, list)):
             yield payload["result"]
-            return
-        for value in payload.values():
-            yield from _state_results(value)
+            if {"name", "comment", "changes"} <= payload.keys():
+                return  # Complete State row: extra fields are metadata.
+            # Orchestration wrappers can report their own success alongside
+            # nested minion results. A state's changes are opaque user data.
+            for key, value in payload.items():
+                if key not in ("result", "changes", "comment", "name", "warnings", "__data__"):
+                    yield from _state_results(value)
+        else:
+            for value in payload.values():
+                yield from _state_results(value)
     elif isinstance(payload, list):
         for value in payload:
             yield from _state_results(value)
@@ -58,8 +65,9 @@ def _summary(ret, fun):
             items = _fleet.instances(payload) if isinstance(payload, dict) else None
             summary["instances"] = items or []
             ok = ok and items is not None
-        elif isinstance(payload, dict):
-            summary["instance_name"] = _identifier(payload.get("instance_name"), r"[\w$#-]{1,128}")
+        else:
+            instance = payload.get("instance_name") if isinstance(payload, dict) else None
+            summary["instance_name"] = _identifier(instance, r"[\w$#-]{1,128}")
             if fun == "win_mssql.ping":
                 ok = ok and payload.get("connected") is True
     summary["success"] = ok

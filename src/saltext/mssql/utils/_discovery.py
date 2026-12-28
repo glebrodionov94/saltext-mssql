@@ -157,9 +157,9 @@ def _details(item):
     for key, path in (("tcp", "Tcp"), ("named_pipes", "Np"), ("shared_memory", "Sm")):
         enabled = _probe(_value, net + "\\" + path, "Enabled")
         endpoints[key] = bool(enabled) if enabled in (0, 1) else None
-    for key in ("TcpPort", "TcpDynamicPorts"):
+    for key, field in (("TcpPort", "tcp_port"), ("TcpDynamicPorts", "tcp_dynamic_ports")):
         ports = _probe(_value, net + r"\Tcp\IPAll", key)
-        endpoints[key] = ports if isinstance(ports, str) and re.fullmatch(r"[0-9, ]*", ports) else None
+        endpoints[field] = ports if isinstance(ports, str) and re.fullmatch(r"[0-9, ]*", ports) else None
     server = {"product_version": version, "edition": edition}
     status = _probe(_service, item.get("service_name")) or "unavailable"
     return {**item, **server, "build": version, "components": components, "endpoints": endpoints,
