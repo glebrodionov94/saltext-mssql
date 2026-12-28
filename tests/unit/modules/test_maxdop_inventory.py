@@ -62,6 +62,7 @@ def test_one_read_only_snapshot(inventory, snapshot):
         "result": True,
         "instance_name": "REPORTS",
         "configured_maxdop": 0,
+        "settings": {"value": 0},
         "active_maxdop": 4,
         "recommended_maxdop": 5,
         "cpu_count": 12,

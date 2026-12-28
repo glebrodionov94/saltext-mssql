@@ -280,3 +280,61 @@ def test_inconsistent_calculated_target(memory, sizing, monkeypatch):
     monkeypatch.setitem(state.__salt__, key, inconsistent)
     assert state.managed(instance_name="LAB", dynamic_alloc=True)["result"] is False
     assert not memory[1]
+
+
+@pytest.mark.parametrize("step", [1, 2])
+def test_verified_cleanup_failure(memory, step):
+    values, writes, _ = memory
+    key = "win_mssql_configuration.set_option"
+    setter = state.__salt__[key]
+
+    def fail(name, value, **kwargs):
+        receipt = setter(name, value, **kwargs)
+        if len(writes) == step:
+            receipt.update(result=False, name=name, value=value, value_in_use=value, is_dynamic=True,
+                           error="SECRET", cleanup_error="SECRET", manual_intervention_required=True)
+        return receipt
+
+    state.__salt__[key] = fail
+    result = state.managed(512, 4096, "LAB")
+    assert result["result"] is False and "SECRET" not in str(result)
+    assert "manual intervention" in result["comment"]
+    assert result["manual_intervention_required"] is True
+    assert list(result["changes"]) == [MIN, MAX][:step] and len(writes) == step
+
+
+def test_forged_consistent_recommendation(memory, sizing):
+    key = "win_mssql_sizing.plan"
+    planner = state.__salt__[key]
+
+    def forge(**kwargs):
+        plan = planner(**kwargs)
+        plan["recommended"]["max_memory_mb"] = 4096
+        plan["changes"]["max_memory_mb"]["new"] = 4096
+        return plan
+
+    state.__salt__[key] = forge
+    assert state.managed(instance_name="LAB", max_memory_percent=60)["result"] is False
+    assert not memory[1]
+
+
+def test_unlimited_positive_catalog_minimum(memory, sizing):
+    memory[0][MAX] = 0
+    assert state.managed(instance_name="LAB", max_memory_mb=2147483647)["changes"] == {}
+    assert state.managed(instance_name="LAB", dynamic_alloc=True)["result"] is True
+    assert memory[1] == [(MAX, 11520)]
+
+
+def test_final_pair_drift(memory):
+    key = "win_mssql_configuration.set_option"
+    setter = state.__salt__[key]
+
+    def drift(name, value, **kwargs):
+        receipt = setter(name, value, **kwargs)
+        if name == MAX:
+            memory[0][MIN] = 2048
+        return receipt
+
+    state.__salt__[key] = drift
+    assert state.managed(512, 4096, "LAB")["result"] is False
+    assert len(memory[1]) == 2

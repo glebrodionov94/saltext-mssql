@@ -44,6 +44,7 @@ def test_read(local, monkeypatch):
 
     monkeypatch.setattr(startup, "_check_file", Mock())
     assert read("ERP") == {
+        "settings": {"trace_flags": [3226], "internal_trace_flags": [123]},
         "result": True, "trace_flags": [3226], "internal_trace_flags": [123],
         "master_data": local.caps["master_data"], "master_log": local.caps["master_log"],
         "error_log": local.caps["error_log"],

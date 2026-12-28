@@ -18,21 +18,8 @@ def _automatic(instance_name):
     """Check the provider's automatic recommendation against its own snapshot."""
     try:
         plan = __salt__["win_mssql_sizing.plan"](instance_name=instance_name)
-        if (
-            plan["result"] is not True
-            or "reason" in plan
-            or "error" in plan
-            or plan["instance_name"].casefold() != instance_name.casefold()
-        ):
-            raise ValueError
-        evidence = plan["evidence"]
-        current = plan["current"]
-        # Replay the pure policy without a second SQL read or a second sizing rule.
-        expected = _sizing.plan(evidence, evidence["nodes"], list(current.values()))
-        value = plan["recommended"]["maxdop"]
-        if type(value) is not int or any(plan[k] != v for k, v in expected.items()):
-            raise ValueError
-        return value, current["maxdop"]
+        expected = _sizing.verified(plan, instance_name, maxdop=True)
+        return expected["recommended"]["maxdop"], expected["current"]["maxdop"]
     except Exception:
         raise ValueError("Unsupported instance or unsafe automatic MAXDOP plan") from None
 
@@ -54,7 +41,7 @@ def managed(value=None, instance_name="MSSQLSERVER", name=None, dynamic_alloc=Fa
 
     Specify either an explicit ``value`` or ``dynamic_alloc: true``. Dynamic
     mode uses only the MAXDOP recommendation from ``win_mssql_sizing.plan``
-    for a supported local standalone instance. It never sets memory options.
+    for a supported SQL Server 2019+ local standalone instance. It never sets memory options.
     ``name`` labels the state; ``instance_name`` selects the instance. Use 0
     to reset MAXDOP. Test mode previews without writes. Matching configured
     and active values return success with no changes.
@@ -101,9 +88,13 @@ def managed(value=None, instance_name="MSSQLSERVER", name=None, dynamic_alloc=Fa
         result = __salt__["win_mssql_configuration.set_option"](
             _OPTION, desired, instance_name=instance_name, confirm=True
         )
+        delta = _config.verified_delta(result, _OPTION, desired)
         if result.get("result") is not True:
+            if delta and result.get("is_dynamic") is True and "value" in delta:
+                ret["changes"] = {"max_degree_of_parallelism": delta["value"]}
             comment = "MAXDOP update failed; inspect configuration before retrying"
-            if result.get("manual_intervention_required"):
+            if result.get("manual_intervention_required") is True:
+                ret["manual_intervention_required"] = True
                 comment += "; manual intervention required: inspect show advanced options"
             ret.update(result=False, comment=comment)
             return ret
@@ -111,8 +102,8 @@ def managed(value=None, instance_name="MSSQLSERVER", name=None, dynamic_alloc=Fa
         if current["value"] != desired or current["value_in_use"] != desired:
             ret.update(result=False, comment="Cannot verify configured and active MAXDOP")
             return ret
-        if result["changes"]:
-            ret["changes"] = {"max_degree_of_parallelism": result["changes"]["value"]}
+        if delta:
+            ret["changes"] = {"max_degree_of_parallelism": delta["value"]}
             ret["comment"] = "Updated MAXDOP"
         else:
             ret["comment"] = "MAXDOP is already in the desired state"

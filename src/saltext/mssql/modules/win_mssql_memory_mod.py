@@ -61,6 +61,8 @@ def info(instance_name="MSSQLSERVER"):
 
     On success, ``memory`` contains configured and active limits in MB, OS,
     process and server measurements in KB and boolean memory signals.
+    Stable limits also return ``settings`` for memory.managed, normalizing
+    a proven unlimited maximum to 2147483647 without changing the raw row.
     Requires VIEW SERVER STATE on SQL Server 2019 or VIEW SERVER PERFORMANCE
     STATE on SQL Server 2022 and later. Read failures return ``result: False``
     and a sanitized error instead of partial measurements.
@@ -82,7 +84,13 @@ def info(instance_name="MSSQLSERVER"):
             if type(row[key]) not in (int, bool) or row[key] not in (0, 1):
                 raise ValueError("Invalid memory signal")
             row[key] = bool(row[key])
-        return {"result": True, "memory": row}
+        result = {"result": True, "memory": row}
+        low, low_active, high, high_active = (row[k] for k in _SIZES[:4])
+        if high == 0 and high_active == 2147483647:
+            high = high_active
+        if (low == low_active or (low, low_active) == (0, 16)) and low <= high == high_active and high > 0:
+            result["settings"] = {"min_memory_mb": low, "max_memory_mb": high}
+        return result
     except Exception:
         return {
             "result": False,

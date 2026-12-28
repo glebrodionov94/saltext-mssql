@@ -23,7 +23,7 @@ def __virtual__():
 def _instance(name, startup=False):
     matches = [item for item in discover_instances() if item["name"].casefold() == name.casefold()]
     if len(matches) != 1:
-        raise ValueError("Specify a discovered local SQL instance")
+        raise _registry.Refusal("Specify a discovered local SQL instance")
     with closing(connect(name, __pillar__, 10, "master")) as conn:
         rows = execute_query(
             conn,
@@ -36,20 +36,20 @@ def _instance(name, startup=False):
         if startup:
             active = execute_query(conn, _params.ACTIVE)["rows"]
             if len(active) != 1:
-                raise ValueError("Cannot verify active SQL startup files")
+                raise _registry.Refusal("Cannot verify active SQL startup files")
     if len(rows) != 1 or rows[0]["instance_name"].casefold() != name.casefold():
-        raise ValueError("ODBC and local service instance names differ")
+        raise _registry.Refusal("ODBC and local service instance names differ")
     caps = rows[0]
     if (caps["major"] or 0) < 11 or caps["engine"] not in (2, 3, 4) or caps["clustered"] != 0:
-        raise ValueError("Requires a standalone SQL Server 2012 or later instance")
+        raise _registry.Refusal("Requires a standalone SQL Server 2012 or later instance")
     if startup:
         return matches[0], active[0]
     return matches[0]
 
 
 def _guard(confirm, test):
-    if type(test) is not bool or not (test or confirm is True):
-        raise ValueError("Use test=True or confirm=True")
+    if type(test) is not bool or type(confirm) is not bool or not (test or confirm is True):
+        raise _registry.Refusal("Use test=True or confirm=True")
 
 
 def _finish(changes, test, restart=False):
@@ -67,12 +67,18 @@ def _finish(changes, test, restart=False):
 
 
 def _failure(exc):
-    return {"result": False, "changes": {}, "error": str(exc)}
+    if isinstance(exc, (str, _params.Refusal, _startup.Refusal, _registry.Refusal)):
+        message = str(exc)
+    elif isinstance(exc, PermissionError):
+        message = "Local configuration access or write denied"
+    else:
+        message = "Cannot verify local SQL configuration; inspect before retrying or restarting"
+    return {"result": False, "changes": {}, "error": message}
 
 
 def alias_info(name):
     """
-    Return SQL client alias values by local registry view.
+    Return raw views and conflict, with settings only for one recognized target.
 
     CLI Example:
 
@@ -82,7 +88,7 @@ def alias_info(name):
     """
     try:
         values = {view: _registry.read(key) for view, key in _registry.alias_keys(name).items()}
-        return {"result": True, "views": values}
+        return {"result": True, "views": values, **_registry.alias_settings(values)}
     except Exception as exc:
         return _failure(exc)
 
@@ -102,18 +108,20 @@ def manage_alias(
     """
     try:
         _guard(confirm, test)
+        if type(allow_drop) is not bool:
+            raise _registry.Refusal("allow_drop must be a boolean")
         keys = _registry.alias_keys(name)
         if ensure == "present":
             new = _registry.alias_target(server_name, protocol, tcp_port, use_dynamic_tcp_port)
         elif ensure == "absent" and allow_drop is True:
             new = None
         else:
-            raise ValueError("Use present or absent with allow_drop=True")
+            raise _registry.Refusal("Use present or absent with allow_drop=True")
         changes = {}
         for label, key in keys.items():
             old = _registry.read(key)
             if old is not None and not old.upper().startswith(("DBMSSOCN,", "DBNMPNTW,")):
-                raise ValueError("Unrecognized client alias format")
+                raise _registry.Refusal("Unrecognized client alias format")
             if old != new and (not old or not new or old.casefold() != new.casefold()):
                 changes[label] = {"old": old, "new": new}
         _registry.check_access(keys, changes)
@@ -136,7 +144,14 @@ def location_info(location_type, instance_name="MSSQLSERVER"):
     """
     try:
         key = _registry.location_key(_instance(instance_name), location_type)
-        return {"result": True, "path": _registry.read(key)}
+        path = _registry.read(key)
+        result = {"result": True, "path": path, "inherited": path is None}
+        if path is not None:
+            try:
+                result["settings"] = {"path": _registry.directory(path)}
+            except _registry.Refusal:
+                pass  # The configured override can point to an unavailable directory.
+        return result
     except Exception as exc:
         return _failure(exc)
 
@@ -170,7 +185,7 @@ def manage_location(location_type, path, instance_name="MSSQLSERVER", confirm=Fa
 
 def trace_flags(instance_name="MSSQLSERVER"):
     """
-    Read startup trace flags from the local service WMI provider.
+    Read configured flags. Empty settings use clear_all, never allow_remove.
 
     CLI Example:
 
@@ -180,7 +195,9 @@ def trace_flags(instance_name="MSSQLSERVER"):
     """
     try:
         raw = _startup.parameters(_instance(instance_name)["service_name"])
-        return {"result": True, "flags": _startup.flags(raw)}
+        flags = _startup.flags(raw)
+        return {"result": True, "flags": flags,
+                "settings": {"flags": flags} if flags else {"clear_all": True}}
     except Exception as exc:
         return _failure(exc)
 
@@ -190,7 +207,8 @@ def manage_trace_flags(
     allow_remove=False, confirm=False, test=False,
 ):
     """
-    Reconcile a list of startup trace flags, preserving other startup options.
+    Reconcile unique integers 1..2147483647, preserving other startup options.
+    Use clear_all rather than flags=[]; removal requires allow_remove=True.
 
     CLI Example:
 
@@ -205,7 +223,7 @@ def manage_trace_flags(
         new, changes = _startup.plan(old, flags, include, exclude, clear_all, allow_remove)
         if changes and not test:
             if _startup.parameters(service, old, new) != new:
-                raise RuntimeError("Verify the WMI startup parameters before restarting SQL Server")
+                raise _registry.Refusal("Verify the WMI startup parameters before restarting SQL Server")
         return _finish(changes, test, restart=True)
     except Exception as exc:
         return _failure(exc)
@@ -231,7 +249,9 @@ def startup_parameters(instance_name="MSSQLSERVER"):
         salt-call --local win_mssql_instance.startup_parameters instance_name=ERP
     """
     try:
-        return dict(result=True, **_startup_snapshot(instance_name)[3])
+        current = _startup_snapshot(instance_name)[3]
+        settings = {k: current[k] for k in ("trace_flags", "internal_trace_flags")}
+        return dict(result=True, settings=settings, **current)
     except Exception:
         return _failure("Cannot verify local SQL service, startup layout or active files")
 

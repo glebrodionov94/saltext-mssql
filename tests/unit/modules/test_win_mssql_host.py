@@ -177,6 +177,23 @@ class HostTests(unittest.TestCase):
         self.succeeded(result)
         self.assertEqual(result["changes"], {"password_refresh": True})
 
+    def test_observed_identity_and_required_action(self):
+        for status, pending, force, required in (("Running", False, True, True),
+                                                  ("Running", None, False, False),
+                                                  ("Running", True, False, True),
+                                                  ("Stopped", None, True, False)):
+            current = dict(_SERVICE, service_state=status, restart_pending=pending)
+            self.run.side_effect = None
+            if force:
+                self.apply(current, current)
+            else:
+                self.run.return_value = read(current)
+            result = account.managed("DatabaseEngine", _USER, password_profile="erp", force=force)
+            self.assertTrue(result["result"], result)
+            self.assertIs(result["restart_pending"], pending)
+            self.assertIs(result.get("restart_required", False), required)
+            self.assertNotIn(_CREDENTIAL, str(result))
+
     def test_unchanged_identity_does_not_fetch_secret(self):
         self.profiles.clear()
         self.run.return_value = read(_SERVICE)

@@ -18,7 +18,7 @@ def server(monkeypatch):
     def read(name, instance):
         assert instance == "REPORTS"
         assert name in (_OPTION, "show advanced options")
-        option = row.copy() if name == _OPTION else {"value": 1, "value_in_use": 1}
+        option = row.copy() if name == _OPTION else dict(row, name=name, value=1, value_in_use=1, is_advanced=False)
         return {"result": True, "exists": True, "option": option, "pending_options": pending}
 
     def write(name, value, instance_name, confirm):
@@ -232,3 +232,31 @@ def test_reject_unsafe_sizing_before_write(server, key, bad):
         assert ret["result"] is False and ret["changes"] == {}
         assert "provider secret" not in ret["comment"]
     assert not writes
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_cleanup_failure(server, valid):
+    key = "win_mssql_configuration.set_option"
+    setter = state.__salt__[key]
+
+    def fail(*args, **kwargs):
+        result = setter(*args, **kwargs)
+        result.update(result=False, cleanup_error="SECRET", manual_intervention_required=True)
+        if not valid:
+            result["value_in_use"] = 4
+        return result
+
+    state.__salt__[key] = fail
+    result = state.absent("reset", "REPORTS")
+    assert result["result"] is False and "SECRET" not in str(result)
+    assert bool(result["changes"]) is valid and len(server[2]) == 1
+    assert result["manual_intervention_required"] is True
+
+
+@pytest.mark.parametrize("major,accepted", [(14, False), (15, True)])
+def test_automatic_version_gate(server, major, accepted):
+    plan = _automatic_plan(server[0])
+    plan["evidence"]["major_version"] = major
+    state.__salt__["win_mssql_sizing.plan"] = lambda **kwargs: plan
+    assert state.managed(instance_name="REPORTS", dynamic_alloc=True)["result"] is accepted
+    assert bool(server[2]) is accepted

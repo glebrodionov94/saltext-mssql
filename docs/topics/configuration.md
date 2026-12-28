@@ -136,3 +136,34 @@ reads the catalog again to verify all requested options. This is **not a
 transaction**. On a failed write the state stops, retains provider-reported
 changes and does not retry or roll back. Failed final verification also returns
 `result: false`. Inspect the catalog and advanced flag before proceeding.
+
+## Replay and activation (0.1.0)
+
+`option_info` reads the catalog once. Like `diff` and `settings`, it matches
+names by casefold, rejects ambiguous rows and accepts SQL bits as booleans
+or exact integers 0/1. Writes use the catalog spelling. Pass the returned
+`settings` mapping as `options` to `diff` or the settings state. It is omitted
+for absent options, invalid configured bounds, unresolved dynamic differences
+and a configured zero maximum memory. Do not substitute `value_in_use`.
+
+For both configuration states, `activation.pending_restart` lists the managed
+static options that need a restart. `activation.phase` is `planned` for a
+preview with changes and `observed` for a verified apply or unchanged repeat.
+`settings` also returns `changed_fields` by catalog name for each delta:
+`value` means a configured change; `value_in_use` means activation alone.
+Neither field triggers `onchanges`. Check execution `pending` to assess the
+whole instance. The two state metadata fields are not a restart command.
+
+In 0.1.0, `win_mssql_service.running` and `.stopped` use `name` only as a
+label. **Always specify `instance_name`**, including `MSSQLSERVER` for the
+default engine. Use an integer `timeout` in seconds (minimum 5). A stop needs
+`allow_stop: true` even in test mode. An unstable or unknown status blocks the
+state. A concurrent transition with no command issued produces no changes.
+SCM status does not establish SQL readiness.
+
+```yaml
+reports_engine:
+  win_mssql_service.running:
+    - instance_name: REPORTS
+    - timeout: 60
+```

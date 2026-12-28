@@ -143,6 +143,7 @@ def test_partial_cleanup_failure(catalog):
     write.side_effect = [
         {"result": True, "changes": {"value": {"old": 5, "new": 6}}},
         {"result": False, "error": "secret", "manual_intervention_required": True,
+         "name": FLAG, "value": 1, "value_in_use": 1, "is_dynamic": True, "cleanup_error": "secret",
          "changes": {"value": {"old": 0, "new": 1}}},
     ]
     result = state.settings("label", {"cost": 6, FLAG: 1, STATIC: 0})
@@ -204,3 +205,20 @@ def test_failed_provider_stops_without_retry(catalog):
     result = state.settings("label", {"cost": 6, STATIC: 0})
     assert result["result"] is False and not result["changes"] and "secret" not in str(result)
     assert write.call_count == 1
+
+
+def test_activation_metadata(catalog):
+    rows, _, write = catalog
+    rows[STATIC].update(is_dynamic=0, is_advanced=0)
+    for test, phase in [(True, "planned"), (False, "observed"), (False, "observed")]:
+        state.__opts__["test"] = test
+        ret = state.settings("label", {STATIC: 0})
+        assert ret["activation"] == {"phase": phase, "pending_restart": [STATIC]}
+    assert not ret["changes"] and write.call_count == 1
+
+
+def test_activation_only_field(catalog):
+    rows, _, _ = catalog
+    rows[FLAG].update(value_in_use=1)
+    state.__opts__["test"] = True
+    assert state.settings("label", {FLAG: 0})["changed_fields"] == {FLAG: "value_in_use"}

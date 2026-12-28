@@ -41,7 +41,9 @@ def test_managed_restart_comment(monkeypatch, dynamic):
 
     def info(name, instance):
         if name == "show advanced options":
-            return row(1, 1, True)
+            flag = row(1, 1, True)
+            flag["option"]["name"] = name
+            return flag
         return current
 
     def write(instance, option, value):

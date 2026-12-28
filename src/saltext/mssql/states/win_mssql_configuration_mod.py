@@ -27,6 +27,9 @@ def managed(name, value, instance_name="MSSQLSERVER"):
     """
     ret = {"name": name, "result": True, "changes": {}, "comment": ""}
     try:
+        test = __opts__.get("test", False)
+        if type(test) is not bool:
+            raise _config.Refusal("test must be a boolean")
         reader = __salt__["win_mssql_configuration.option_info"]
         option, desired, changes, _ = _config.read_plan(
             name, value, instance_name, reader
@@ -34,29 +37,42 @@ def managed(name, value, instance_name="MSSQLSERVER"):
         restart = not option["is_dynamic"] and option["value_in_use"] != desired
         restart_notice = f"; restart required for SQL Server instance {instance_name!r}"
         suffix = restart_notice if restart else ""
+        if not changes or test:
+            ret["activation"] = {"phase": "planned" if changes else "observed",
+                                 "pending_restart": [option["name"]] if restart else []}
         if not changes:
             ret["comment"] = f"SQL Server option {name!r} is already configured{suffix}"
             return ret
-        if __opts__.get("test"):
+        if test:
             ret.update(result=None, changes=changes,
                        comment=f"SQL Server option {name!r} would be updated{suffix}")
             return ret
-        result = __salt__["win_mssql_configuration.set_option"](
-            name, desired, instance_name=instance_name, confirm=True
-        )
-        ret["changes"] = result.get("changes", {})
-        if not result.get("result"):
-            ret.update(result=False, comment=result.get("error", "Configuration update failed"))
+        try:
+            result = __salt__["win_mssql_configuration.set_option"](
+                option["name"], desired, instance_name=instance_name, confirm=True
+            )
+        except Exception:
+            raise _config.Refusal("Configuration update failed; inspect before retrying") from None
+        ret["changes"] = _config.verified_delta(result, name, desired)
+        if result.get("result") is not True:
+            ret.update(result=False, comment="Configuration update failed; inspect before retrying")
+            if result.get("manual_intervention_required") is True:
+                ret["manual_intervention_required"] = True
+                ret["comment"] += "; manual intervention required: inspect show advanced options"
         elif ret["changes"]:
             ret["comment"] = f"Updated SQL Server option {name!r}"
         else:
             ret["comment"] = f"SQL Server option {name!r} is already configured"
-        if result.get("pending_restart"):
-            ret["comment"] += restart_notice
-        return ret
-    except Exception as exc:
+        if type(result.get("pending_restart")) is bool:
+            pending = result["pending_restart"]
+            ret["activation"] = {"phase": "observed", "pending_restart": [option["name"]] if pending else []}
+            if pending:
+                ret["comment"] += restart_notice
+    except _config.Refusal as exc:
         ret.update(result=False, comment=str(exc))
-        return ret
+    except Exception:
+        ret.update(result=False, comment="Cannot reconcile SQL Server configuration")
+    return ret
 
 
 _MIN = "min server memory (mb)"
@@ -68,18 +84,7 @@ def _catalog(instance):
         snapshot = __salt__["win_mssql_configuration.options"](instance_name=instance)
         if snapshot["result"] is not True or not snapshot["options"]:
             raise ValueError
-        rows = {}
-        for row in snapshot["options"]:
-            key = row["name"].casefold()
-            if (
-                not key.strip() or key in rows
-                or any(type(row[k]) is not int for k in ("value", "value_in_use", "minimum", "maximum"))
-                or row["minimum"] > row["maximum"]
-                or any(type(row[k]) is not bool for k in ("is_dynamic", "is_advanced"))
-            ):
-                raise ValueError
-            rows[key] = row
-        return rows
+        return _config.catalog(snapshot["options"])
     except Exception:
         raise ValueError(_config.READ_ERROR) from None
 
@@ -104,7 +109,7 @@ def _plan_settings(rows, options, instance):
             dict(row, pending_options=other), value, reader, instance
         )
         if delta:
-            changes[key] = next(iter(delta.values()))
+            changes[key] = delta
         if not row["is_dynamic"] and row["value_in_use"] != desired[key]:
             restart.append(key)
     if len(restart) > 1 and changes:
@@ -160,10 +165,14 @@ def settings(name, options, instance_name="MSSQLSERVER"):
         if not changes:
             ret["comment"] = "SQL Server settings are already configured"
         elif test:
-            ret.update(result=None, changes={rows[k]["name"]: v for k, v in changes.items()},
+            for key, delta in changes.items():
+                _record(ret, rows[key]["name"], delta)
+            ret.update(result=None,
                        comment="SQL Server settings would be updated")
         else:
             restart = _apply_settings(ret, rows, desired, changes, instance_name)
+        ret["activation"] = {"phase": "planned" if test and changes else "observed",
+                             "pending_restart": [rows[k]["name"] for k in restart]}
         if restart:
             ret["comment"] += f"; restart required for SQL Server instance {instance_name!r}"
     except ValueError as exc:
@@ -171,6 +180,12 @@ def settings(name, options, instance_name="MSSQLSERVER"):
     except Exception:
         ret.update(result=False, comment="Cannot reconcile SQL Server settings")
     return ret
+
+
+def _record(ret, label, delta):
+    field, = delta
+    ret.setdefault("changed_fields", {})[label] = field
+    ret["changes"][label] = delta[field]
 
 
 def _apply_settings(ret, rows, desired, changes, instance):
@@ -182,14 +197,15 @@ def _apply_settings(ret, rows, desired, changes, instance):
             )
         except Exception:
             raise ValueError(f"Cannot update SQL Server option {label!r}") from None
-        delta = result.get("changes")
+        delta = _config.verified_delta(result, label, desired[key])
         if delta:
-            ret["changes"][label] = next(iter(delta.values()))
+            _record(ret, label, delta)
         if result.get("result") is not True:
             message = f"Cannot update SQL Server option {label!r}"
-            if result.get("manual_intervention_required"):
+            if result.get("manual_intervention_required") is True:
+                ret["manual_intervention_required"] = True
                 message += "; inspect show advanced options"
-            if result.get("pending_restart"):
+            if result.get("pending_restart") is True:
                 message += f"; restart required for SQL Server instance {instance!r}"
             raise ValueError(message)
 

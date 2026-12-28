@@ -97,53 +97,19 @@ def _calculated(instance, rows, low, high, low_pct, high_pct, dynamic):
         "min_memory_percent": low_pct,
         "max_memory_percent": high_pct,
     }
-    _sizing.Policy(**inputs)
+    policy = _sizing.Policy(**inputs)
     try:
-        plan = __salt__["win_mssql_sizing.plan"](instance_name=instance, **inputs)
+        response = __salt__["win_mssql_sizing.plan"](instance_name=instance, **inputs)
+        plan = _sizing.verified(response, instance, policy)
     except Exception:
-        raise ValueError("Cannot obtain SQL Server memory sizing plan") from None
-    if plan.get("result") is not True:
-        raise ValueError("SQL Server memory sizing failed or is unsupported")
-    evidence = plan["evidence"]
-    _sizing.check_target(evidence)
-    total = evidence["physical_memory_mb"]
-    if (
-        plan["instance_name"].casefold() != instance.casefold()
-        or plan["warnings"] != []
-        or type(total) is not int
-        or any(plan["inputs"][key] != value for key, value in inputs.items())
-    ):
-        raise ValueError("Unsafe or mismatched SQL Server memory sizing plan")
-
-    for key, field, percent, default in (
-        (_MIN, "min_memory_mb", low_pct, "configured"),
-        (_MAX, "max_memory_mb", high_pct, "automatic"),
-    ):
-        source = "percent" if percent is not None else default
-        if inputs[field] is not None:
-            source = "explicit"
-        current = plan["current"][field]
-        target = plan["recommended"][field]
-        delta = {"old": current["value"], "new": target} if current["value"] != target else None
-        if (
-            plan["sources"][field] != source
-            or plan["changes"].get(field) != delta
-            or (source == "explicit" and target != inputs[field])
-            or (source == "configured" and target != current["value"])
-            or any(
-                current[k] != rows[key][k]
-                for k in ("name", "value", "value_in_use", "minimum", "maximum")
-            )
-        ):
+        raise ValueError("Cannot verify SQL Server memory sizing plan") from None
+    if plan["warnings"]:
+        raise ValueError("Unsafe SQL Server memory sizing plan")
+    for key, field in ((_MIN, "min_memory_mb"), (_MAX, "max_memory_mb")):
+        if any(rows[key][k] != v for k, v in plan["current"][field].items()):
             raise ValueError("Inconsistent SQL Server memory sizing snapshot")
     minimum = plan["recommended"]["min_memory_mb"]
     maximum = plan["recommended"]["max_memory_mb"]
-    if (
-        type(minimum) is not int or type(maximum) is not int
-        or not 0 <= minimum < maximum < total
-        or maximum < 128
-    ):
-        raise ValueError("Invalid recommended SQL Server memory bounds")
     # The planner always recommends a maximum. Never manage it by omission.
     return (
         minimum if low_pct is not None else low,
@@ -171,7 +137,8 @@ def _reconcile(
                 instance_name, rows, min_memory_mb, max_memory_mb, low_pct, high_pct, dynamic
             )
         current_max = rows[_MAX]["value_in_use"]
-        if reset and current_max == _UNLIMITED:
+        if (current_max == _UNLIMITED and type(max_memory_mb) in (int, str)
+                and max_memory_mb in (_UNLIMITED, str(_UNLIMITED))):
             max_memory_mb = None
         desired = {_MIN: rows[_MIN]["value"], _MAX: current_max}
         changes = {}
@@ -199,20 +166,34 @@ def _reconcile(
         for key in order:
             if key not in changes:
                 continue
-            result = __salt__["win_mssql_configuration.set_option"](
-                key, desired[key], instance_name=instance_name, confirm=True
-            )
+            try:
+                result = __salt__["win_mssql_configuration.set_option"](
+                    key, desired[key], instance_name=instance_name, confirm=True
+                )
+            except Exception:
+                raise ValueError(f"Cannot set {key}; inspect before retrying") from None
+            delta = _config.verified_delta(result, key, desired[key])
             if result.get("result") is not True:
-                ret.update(result=False, comment=result.get("error", f"Unable to set {key}"))
+                if delta and result.get("is_dynamic") is True and "value" in delta:
+                    ret["changes"][key] = delta["value"]
+                ret.update(result=False, comment=f"Cannot set {key}; inspect before retrying")
+                if result.get("manual_intervention_required") is True:
+                    ret["manual_intervention_required"] = True
+                    ret["comment"] += "; manual intervention required: inspect show advanced options"
                 return ret
-            if result["changes"]:
-                ret["changes"][key] = result["changes"]["value"]
             actual = _read(key, instance_name, reader)
             observed = actual["value_in_use"] if reset and key == _MAX else actual["value"]
             if observed != desired[key]:
                 raise ValueError(f"Cannot verify {key} after update")
 
-        ret["comment"] = "Updated SQL Server memory settings"
+            if delta:
+                ret["changes"][key] = delta["value"]
+
+        for key in (_MIN, _MAX):
+            final = _read(key, instance_name, reader)
+            if final["value_in_use" if key == _MAX else "value"] != desired[key]:
+                raise ValueError("Cannot verify final memory bounds")
+        ret["comment"] = "Verified SQL Server memory settings"
     except ValueError as exc:
         ret.update(result=False, comment=str(exc))
     except Exception:

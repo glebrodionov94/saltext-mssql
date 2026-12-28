@@ -171,3 +171,26 @@ mail account/profile pair. Mail tests require the prerequisites above.
 ## Startup parameters
 
 `win_mssql_instance.startup_parameters` reads configured master data, log and error log paths and both trace flag families. The state of the same name and `win_mssql_instance.manage_startup_parameters` manage explicit exact `trace_flags` and `internal_trace_flags` lists only. Omitted families and other switches are preserved. Removing flags requires `allow_remove=True`. Do not combine with another trace flag state. Use only vendor-approved flags. No relocation or automatic restart. Readback verifies configured values, not active flags.
+
+## Reusing instance settings (0.1.0)
+
+Pass only `settings` to the corresponding management function, with the same
+selector and `test=True`. Review the preview before granting separate consent.
+
+- `alias_info` supplies `settings` for a recognized TCP or named pipe target
+  shared by all applicable views. `conflict: true` includes one missing view.
+  Conflicts, absence and unrecognized formats yield no settings. Do not pick
+  one view automatically: applying a target reconciles both views.
+- `location_info` supplies `settings.path` for a valid existing local override.
+  `inherited: true` and `path: null` are observations, not permission to delete
+  an override. Reset to inheritance is not supported.
+- `trace_flags` projects an empty set as `clear_all: true`, not `flags: []`.
+  Supply unique integer flags from 1 to 2147483647. Duplicate inputs or
+  duplicate, zero or out-of-range stored flags now fail instead of collapsing.
+  `startup_parameters.settings` contains only the two exact flag lists, not
+  startup paths. Neither projection grants `allow_remove`. Choose one owner.
+- `win_mssql_service_account.managed` exposes `restart_pending` as the observed
+  running/configured SID mismatch (true, false or null if unknown), separate
+  from `restart_required`. A forced password refresh can require a restart
+  with matching SIDs. A stopped service needs a later start, not a restart.
+  Do not leave `force: true` in recurring highstate.

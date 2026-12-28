@@ -16,6 +16,7 @@ def __virtual__():
 def info(instance_name="MSSQLSERVER"):
     """Return configured and active MAXDOP, CPU and NUMA counts and automatic advice.
 
+    ``settings.value`` is configured MAXDOP, not the recommendation.
     Reads one local standalone SQL Server 2019+ sizing snapshot. Requires
     access to sys.configurations and VIEW SERVER STATE (VIEW SERVER PERFORMANCE
     STATE on SQL Server 2022+). A failed or incomplete sizing plan, including
@@ -29,23 +30,9 @@ def info(instance_name="MSSQLSERVER"):
     """
     try:
         plan = __salt__["win_mssql_sizing.plan"](instance_name=instance_name)
-        if (
-            plan["result"] is not True
-            or "error" in plan
-            or "reason" in plan
-            or plan["instance_name"].casefold() != instance_name.casefold()
-        ):
-            raise ValueError
-        evidence = plan["evidence"]
-        # Validate the same observation without a second SQL read.
-        expected = _sizing.plan(evidence, evidence["nodes"], list(plan["current"].values()))
-        recommended = plan["recommended"]["maxdop"]
-        if (
-            evidence["major_version"] < 15
-            or type(recommended) is not int
-            or any(plan[key] != value for key, value in expected.items())
-        ):
-            raise ValueError
+        expected = _sizing.verified(plan, instance_name, maxdop=True)
+        evidence = expected["evidence"]
+        recommended = expected["recommended"]["maxdop"]
     except Exception:
         return {
             "result": False,
@@ -59,6 +46,7 @@ def info(instance_name="MSSQLSERVER"):
     return {
         "result": True,
         "instance_name": plan["instance_name"],
+        "settings": {"value": current["value"]},
         "configured_maxdop": current["value"],
         "active_maxdop": current["value_in_use"],
         "recommended_maxdop": recommended,

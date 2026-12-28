@@ -84,3 +84,14 @@ def test_invalid_snapshot(provider, rows):
     connect.return_value.close.assert_called_once_with()
     assert result["result"] is False and set(result) == {"result", "error"}
     assert "secret" not in result["error"]
+
+
+def test_unlimited_settings(provider):
+    row = provider[1].return_value["rows"][0]
+    row.update(max_server_memory_configured_mb=0, max_server_memory_active_mb=2147483647,
+               min_server_memory_active_mb=128)
+    result = memory.info()
+    assert result["settings"] == {"max_memory_mb": 2147483647, "min_memory_mb": 128}
+    assert result["memory"]["max_server_memory_configured_mb"] == 0
+    row["max_server_memory_active_mb"] = 8192
+    assert "settings" not in memory.info()

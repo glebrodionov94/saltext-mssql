@@ -13,7 +13,17 @@ def __virtual__():
 
 
 def managed(name, flags=None, include=None, exclude=None, clear_all=False, allow_remove=False):
-    """Use the local instance name. Specify flags, include/exclude or clear_all."""
+    """Use the local instance name. Choose flags, include/exclude or clear_all.
+    Use unique integers 1..2147483647. Removal requires allow_remove=True.
+    Preview and already matching sets do not write.
+
+    .. code-block:: yaml
+
+        trace_backup:
+          win_mssql_trace_flag.managed:
+            - name: MSSQLSERVER
+            - include: [3226]
+    """
     return _apply(
         name, __salt__[_FUNCTION], __opts__, instance_name=name, flags=flags, include=include,
         exclude=exclude, clear_all=clear_all, allow_remove=allow_remove,

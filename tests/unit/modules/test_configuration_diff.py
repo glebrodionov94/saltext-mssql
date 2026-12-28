@@ -9,7 +9,7 @@ from saltext.mssql.modules import win_mssql_configuration_mod as cfg
 
 def row(name, configured, active, dynamic=True):
     return {"name": name, "value": configured, "value_in_use": active,
-            "minimum": 0, "maximum": 100, "is_dynamic": dynamic}
+            "minimum": 0, "maximum": 100, "is_dynamic": dynamic, "is_advanced": 0}
 
 
 @pytest.fixture
@@ -26,6 +26,11 @@ def catalog(monkeypatch):
     monkeypatch.setattr(cfg, "connect", connect)
     monkeypatch.setattr(cfg, "execute_query", query)
     return connect, query
+
+
+def test_ambiguous_unrelated_catalog_fails_consistently(catalog):
+    catalog[1].return_value["rows"].append(row("USER OPTIONS", 1, 0))
+    assert cfg.diff({"remote access": 1})["result"] is False
 
 
 def test_bulk_comparison(catalog):

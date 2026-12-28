@@ -22,9 +22,9 @@ class Server:
             "minimum": 0, "maximum": 100, "is_dynamic": True, "is_advanced": name == TARGET,
         }}
 
-    def query(self, conn, sql, params):
+    def query(self, conn, sql, params=()):
         return {"rows": [self.info(name, None)["option"] for name in self.values
-                         if name == params[0] or self.values[name] != self.active[name]]}
+                         if not params or name == params[0] or self.values[name] != self.active[name]]}
 
     def nextset(self):
         return False
@@ -62,8 +62,8 @@ def test_numeric_projection(server, monkeypatch, args):
     def query(conn, sql, params=()):
         for field in ("value", "value_in_use", "minimum", "maximum"):
             assert f"CONVERT(bigint, {field}) AS {field}" in sql
-        assert params == args
-        return {"rows": []}
+        assert not params and "WHERE name" not in sql
+        return {"rows": [server.info(TARGET, None)["option"]]}
 
     monkeypatch.setattr(cfg, "execute_query", query)
     fn = cfg.option_info if args else cfg.options
@@ -85,7 +85,8 @@ def apply():
 def test_restore_after_failure(db, step):
     db.fail = {step}
     result = apply()
-    assert not result["result"] and f"failure {step}" in result["error"]
+    assert not result["result"] and f"failure {step}" not in str(result)
+    assert ("sp_configure failed" if step == 3 else "RECONFIGURE failed") in result["error"]
     if step == 4:
         # Restoring via RECONFIGURE would also retry the failed target activation.
         assert db.active[TARGET] == 5 and len(db.calls) == 4
@@ -99,7 +100,9 @@ def test_both_errors(db):
     db.fail = {3, 4}
     result = apply()
     assert not result["result"] and result["manual_intervention_required"]
-    assert "failure 3" in result["error"] and "failure 4" in result["cleanup_error"]
+    assert "Configuration failed: sp_configure failed" in result["error"]
+    assert "Restore failed: sp_configure failed" in result["cleanup_error"]
+    assert "failure 3" not in str(result) and "failure 4" not in str(result)
 
 
 @pytest.mark.parametrize("step", [5, 6])

@@ -17,6 +17,16 @@ def __virtual__():
     return __virtualname__
 
 
+_CATALOG_SQL = """
+    SELECT name, CONVERT(bigint, value) AS value,
+           CONVERT(bigint, value_in_use) AS value_in_use,
+           CONVERT(bigint, minimum) AS minimum,
+           CONVERT(bigint, maximum) AS maximum,
+           is_dynamic, is_advanced
+    FROM sys.configurations ORDER BY name
+"""
+
+
 def options(instance_name="MSSQLSERVER"):
     """Return all SQL Server configuration options and their effective values.
 
@@ -29,14 +39,7 @@ def options(instance_name="MSSQLSERVER"):
     try:
         conn = connect(instance_name, __pillar__, 5, "master")
         try:
-            rows = execute_query(conn, """
-                SELECT name, CONVERT(bigint, value) AS value,
-                       CONVERT(bigint, value_in_use) AS value_in_use,
-                       CONVERT(bigint, minimum) AS minimum,
-                       CONVERT(bigint, maximum) AS maximum,
-                       is_dynamic, is_advanced
-                FROM sys.configurations ORDER BY name
-            """)["rows"]
+            rows = execute_query(conn, _CATALOG_SQL)["rows"]
         finally:
             conn.close()
         return {"result": True, "options": rows}
@@ -45,31 +48,23 @@ def options(instance_name="MSSQLSERVER"):
 
 
 def _snapshot(conn, name):
-    rows = execute_query(conn, """
-        SELECT name, CONVERT(bigint, value) AS value,
-               CONVERT(bigint, value_in_use) AS value_in_use,
-               CONVERT(bigint, minimum) AS minimum,
-               CONVERT(bigint, maximum) AS maximum,
-               is_dynamic, is_advanced
-        FROM sys.configurations
-        WHERE name = ? OR CONVERT(bigint, value) <> CONVERT(bigint, value_in_use)
-        ORDER BY name
-    """, (name,))["rows"]
-    option = None
-    pending = {}
-    for row in rows:
-        if row["name"].casefold() == name.casefold():
-            if option is not None:
-                raise ValueError("Ambiguous SQL Server option")
-            option = row
-        elif _config.pending_change(row):
-            pending[row["name"]] = (row["value"], row["value_in_use"])
-    return {"result": True, "exists": option is not None, "option": option,
-            "pending_options": pending}
+    # Compare in Python just like settings/diff; SQL collation may be case-sensitive.
+    rows = _config.catalog(execute_query(conn, _CATALOG_SQL)["rows"])
+    option = rows.pop(name.casefold(), None)
+    pending = {r["name"]: (r["value"], r["value_in_use"]) for r in rows.values()
+               if _config.pending_change(r)}
+    result = {"result": True, "exists": option is not None, "option": option,
+              "pending_options": pending}
+    if (option and option["minimum"] <= option["value"] <= option["maximum"]
+            and not (option["is_dynamic"] and _config.pending_change(option))
+            and not (name.casefold() == "max server memory (mb)" and option["value"] == 0)):
+        result["settings"] = {option["name"]: option["value"]}
+    return result
 
 
 def option_info(name, instance_name="MSSQLSERVER"):
-    """Return an option and unrelated configured/active pairs in pending_options.
+    """Return an option, its reusable settings mapping when representable,
+    and unrelated configured/active pairs in pending_options.
 
     CLI Example:
 
@@ -91,17 +86,25 @@ def _guard(conn, name, allowed):
     try:
         info = _snapshot(conn, name)
     except Exception:
-        raise ValueError(_config.READ_ERROR) from None
+        raise _config.Refusal(_config.READ_ERROR) from None
     if not info["exists"]:
-        raise ValueError(f"Cannot verify configuration option {name!r}")
+        raise _config.Refusal(f"Cannot verify configuration option {name!r}")
     conflicts = [key for key, pair in info["pending_options"].items()
                  if allowed.get(key) != pair]
     if conflicts:
-        raise ValueError("Pending SQL Server options: " + ", ".join(conflicts))
+        raise _config.Refusal("Pending SQL Server options: " + ", ".join(conflicts))
     return info["option"]
 
 
 def _execute(conn, statement, params=None):
+    try:
+        _drain(conn, statement, params)
+    except Exception:
+        stage = "sp_configure" if params else "RECONFIGURE"
+        raise _config.Refusal(f"{stage} failed; inspect before retrying") from None
+
+
+def _drain(conn, statement, params):
     cursor = conn.cursor()
     try:
         if params is None:
@@ -120,7 +123,7 @@ def _configure(conn, name, value, allowed):
     # sp_configure stages a value; RECONFIGURE applies *all* staged options.
     staged = _guard(conn, name, allowed)
     if staged["value"] != value:
-        raise RuntimeError(f"Unexpected pending value for {name}")
+        raise _config.Refusal(f"Unexpected pending value for {name}")
     _execute(conn, "RECONFIGURE")
 
 
@@ -129,14 +132,14 @@ def _write_connection(instance):
     try:
         conn = connect(instance, __pillar__, 15, "master")
     except Exception:
-        raise RuntimeError("Cannot open SQL Server configuration connection") from None
+        raise _config.Refusal("Cannot open SQL Server configuration connection") from None
     try:
         yield conn
     finally:
         try:
             conn.close()
         except Exception:
-            raise RuntimeError("Cannot close SQL Server configuration connection") from None
+            raise _config.Refusal("Cannot close SQL Server configuration connection") from None
 
 
 def _write(instance, option, value):
@@ -144,8 +147,12 @@ def _write(instance, option, value):
     with _write_connection(instance) as conn:
         current = _guard(conn, name, {})
         if any(current[key] != option[key] for key in ("value", "value_in_use")):
-            raise RuntimeError(f"Configuration option {name} changed before write")
+            raise _config.Refusal(f"Configuration option {name} changed before write")
         _configure(conn, name, value, {})
+
+
+def _diagnostic(exc):
+    return str(exc) if isinstance(exc, _config.Refusal) else "Unexpected configuration failure"
 
 
 def _restore(instance, allowed):
@@ -157,24 +164,24 @@ def _restore(instance, allowed):
             row = _guard(conn, _config.FLAG, allowed)
             pair = (row["value"], row["value_in_use"])
             if pair in ((1, 0), (1, 1)):
-                _configure(conn, _config.FLAG, 0, allowed)
+                _configure(conn, row["name"], 0, allowed)
             elif pair != (0, 0):
-                raise RuntimeError("Unexpected show advanced options during cleanup")
+                raise _config.Refusal("Unexpected show advanced options during cleanup")
     except Exception as exc:
-        errors.append(f"Restore failed: {exc}")
+        errors.append(f"Restore failed: {_diagnostic(exc)}")
     try:
         if _config.advanced_value(instance, option_info) != 0:
             errors.append("show advanced options is still enabled")
             return errors, True
     except Exception as exc:
-        errors.append(f"Cannot verify show advanced options: {exc}")
+        errors.append(f"Cannot verify show advanced options: {_diagnostic(exc)}")
         return errors, True
     return errors, False
 
 
 def _verify(state, numeric):
     if state["value"] != numeric or (state["is_dynamic"] and _config.pending_change(state)):
-        raise RuntimeError(f"Cannot verify requested value for {state['name']}")
+        raise _config.Refusal(f"Cannot verify requested value for {state['name']}")
 
 
 def set_option(name, value, instance_name="MSSQLSERVER", confirm=False):
@@ -201,18 +208,19 @@ def set_option(name, value, instance_name="MSSQLSERVER", confirm=False):
         option, numeric, changes, enable = _config.read_plan(
             name, value, instance_name, option_info
         )
+        name = option["name"]
         state = option
         if changes:
             if enable:
                 with _write_connection(instance_name) as conn:
                     flag = _guard(conn, _config.FLAG, {})
                     if (flag["value"], flag["value_in_use"]) != (0, 0):
-                        raise RuntimeError("show advanced options changed before enable")
+                        raise _config.Refusal("show advanced options changed before enable")
                     # Arm only after preflight but before the first possible commit.
                     temporary = True
-                    _configure(conn, _config.FLAG, 1, {})
+                    _configure(conn, flag["name"], 1, {})
                 if _config.advanced_value(instance_name, option_info) != 1:
-                    raise RuntimeError("Cannot verify temporary show advanced options")
+                    raise _config.Refusal("Cannot verify temporary show advanced options")
             _write(instance_name, option, numeric)
             state = _config.read(name, instance_name, option_info)
             # Only a successfully reconfigured static target can legitimately
@@ -221,7 +229,7 @@ def set_option(name, value, instance_name="MSSQLSERVER", confirm=False):
                 allowed[state["name"]] = (numeric, state["value_in_use"])
         _verify(state, numeric)
     except Exception as exc:
-        errors.append(f"Configuration failed: {exc}")
+        errors.append(f"Configuration failed: {_diagnostic(exc)}")
     finally:
         if temporary:
             cleanup, manual = _restore(instance_name, allowed)
@@ -230,7 +238,7 @@ def set_option(name, value, instance_name="MSSQLSERVER", confirm=False):
             state = _config.read(name, instance_name, option_info)
             _verify(state, numeric)
         except Exception as exc:
-            errors.append(f"Final configuration verification failed: {exc}")
+            errors.append(f"Final configuration verification failed: {_diagnostic(exc)}")
     result = {"result": not (errors or cleanup), "changes": {}}
     if not errors:
         result.update(
@@ -241,6 +249,7 @@ def set_option(name, value, instance_name="MSSQLSERVER", confirm=False):
             is_dynamic=state["is_dynamic"],
             pending_restart=not state["is_dynamic"] and state["value"] != state["value_in_use"],
         )
+        result["activation"] = {"phase": "observed", "pending_restart": [name] if result["pending_restart"] else []}
     if errors or cleanup:
         message = "; ".join(errors + cleanup)
         if manual:
@@ -288,12 +297,10 @@ def pending(instance_name="MSSQLSERVER"):
         if any(v is not None and type(v) is not int for v in values.values()):
             return failure
         dynamic = row["is_dynamic"]
-        if None in values.values():
+        if None in values.values() or type(dynamic) not in (int, bool) or dynamic not in (0, 1):
             group = "unknown"
         elif not _config.pending_change(row):
             continue
-        elif type(dynamic) not in (int, bool) or dynamic not in (0, 1):
-            group = "unknown"
         else:
             group = "pending_dynamic" if dynamic else "pending_restart"
         result[group][name] = values
@@ -338,23 +345,13 @@ def diff(options, instance_name="MSSQLSERVER"):
     # The public argument shadows the module's bulk reader.
     snapshot = globals()["options"](instance_name)
     failure = {"result": False, "error": _config.READ_ERROR}
-    if not snapshot.get("options"):
+    if snapshot.get("result") is not True or not snapshot.get("options"):
         return failure
-    catalog = {}
-    for row in snapshot["options"]:
-        if not isinstance(row, dict) or not isinstance(row.get("name"), str):
-            return failure
-        key = row["name"].casefold()
-        if key not in requested:
-            continue
-        if key in catalog or any(
-            type(row.get(field)) is not int for field in ("value", "value_in_use", "minimum", "maximum")
-        ):
-            return failure
-        flag = row.get("is_dynamic")
-        if type(flag) not in (int, bool) or flag not in (0, 1) or row["minimum"] > row["maximum"]:
-            return failure
-        catalog[key] = row
+    try:
+        rows = _config.catalog(snapshot["options"])
+    except Exception:
+        return failure
+    catalog = {key: row for key, row in rows.items() if key in requested}
     if requested.keys() != catalog.keys():
         return {"result": False, "error": "Unknown or inaccessible SQL Server configuration option"}
 

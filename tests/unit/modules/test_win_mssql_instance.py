@@ -212,9 +212,50 @@ class InstanceTests(unittest.TestCase):
         self.assertFalse(api.trace_flags("unknown")["result"])
         self.wmi.assert_not_called()
 
+    def test_round_trip_alias_projections(self):
+        for kwargs in ({"protocol": "NP"}, {"use_dynamic_tcp_port": True}, {"tcp_port": 1500}):
+            self.assertTrue(alias.present("App", r"SQL\ERP", **kwargs)["result"])
+            observed = api.alias_info("App")
+            self.assertFalse(observed["conflict"])
+            self.assertEqual(api.manage_alias("App", test=True, **observed["settings"])["changes"], {})
+            self.assertTrue(alias.present("App", **observed["settings"])["result"])
+        self.assertEqual(self.reg.SetValueEx.call_count, 6)
+        self.values.pop(next(iter(self.values)))
+        observed = api.alias_info("App")
+        self.assertTrue(observed["conflict"])
+        self.assertNotIn("settings", observed)
+
+    def test_location_inherited_is_not_a_reset(self):
+        observed = api.location_info("Log", "ERP")
+        self.assertTrue(observed["inherited"])
+        self.assertNotIn("settings", observed)
+        self.assertFalse(api.manage_location("Log", None, "ERP", confirm=True)["result"])
+        self.reg.DeleteValue.assert_not_called()
+
+    def test_trace_domain(self):
+        for suffix in ("-T3226", "-T0", "-T2147483648", "-T01"):
+            self.wmi.return_value = _RAW + suffix
+            self.assertFalse(api.trace_flags("ERP")["result"])
+        self.wmi.return_value = _RAW.replace("-T3226;", "")
+        settings = api.trace_flags("ERP")["settings"]
+        self.assertEqual(settings, {"clear_all": True})
+        self.assertEqual(api.manage_trace_flags("ERP", **settings, test=True)["changes"], {})
+        self.assertIs(api.manage_trace_flags("ERP", include=[1], allow_remove=0, test=True)["result"], False)
+        self.assertTrue(all(len(call.args) == 1 for call in self.wmi.call_args_list))
+
+    def test_private_provider_errors(self):
+        self.wmi.side_effect = ValueError("SECRET")
+        self.reg.OpenKey.side_effect = RuntimeError("SECRET")
+        for result in (api.trace_flags("ERP"), trace.managed("ERP", flags=[2]),
+                       api.alias_info("App"), location.managed("Log", r"D:\SQL", "ERP")):
+            self.assertFalse(result["result"])
+            self.assertNotIn("SECRET", str(result))
+
     def test_trace_preview(self):
         self.opts["test"] = True
-        result = trace.managed("ERP", include=[1118, 1118])
+        self.assertIs(trace.managed("ERP", include=[1118, 1118])["result"], False)
+        self.wmi.reset_mock()
+        result = trace.managed("ERP", include=[1118])
         self.assertIsNone(result["result"], result)
         self.assertEqual(result["changes"]["flags"]["new"], [1118, 3226])
         self.assertTrue(result["restart_required"])
