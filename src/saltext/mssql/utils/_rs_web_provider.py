@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils._platform import require_windows
 
 _HEADER = r"""
@@ -61,4 +62,6 @@ def namespace_version(name):
 
 def failure(exc):
     error = "Local report server read failed; check native WMI v14+, access and provider data"
-    return {"result": False, "changes": {}, "error": str(exc) if isinstance(exc, Refusal) else error}
+    if isinstance(exc, Refusal):
+        return _operation.outcome("failed", str(exc), stage="validation", code="refused")
+    return _operation.outcome("failed", error, stage="inspection", code="inspection_failed")

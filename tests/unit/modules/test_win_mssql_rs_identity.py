@@ -47,13 +47,14 @@ function Invoke-CimMethod { throw 'unexpected method' }
     if fault:
         assert observed["result"] is False and "sentinel" not in str(observed)
         return
-    assert observed == {
-        "name": "SSRS",
-        "result": True,
+    assert observed["result"] and observed["exists"]
+    item = observed["item"]
+    assert item["id"] == {"name": "SSRS"} and item["scope"] == {}
+    assert item["settings"] == dict(unattended_account=_USER, smtp_server="mail.example.org",
+                                    sender_email_address="rs@example.org")
+    assert item["state"] == {
         "service_actual": _SERVICE,
         "service_configured": r"LAB\Old",
-        "settings": dict(unattended_account=_USER, smtp_server="mail.example.org",
-                         sender_email_address="rs@example.org"),
         "unattended_account": _USER,
         "send_using_smtp_server": True,
         "smtp_server": "mail.example.org",
@@ -80,15 +81,14 @@ def test_selective_comparison_and_matching_snapshot(current):
     from saltext.mssql.modules import win_mssql_rs_identity_mod as api
 
     desired = dict(
-        name="PBIRS",
         service_account=r"LAB\svc$",
         unattended_account=_USER.lower(),
         smtp_server="MAIL.example.org",
         sender_email_address="sender@example.org",
     )
-    result = api.plan(**desired)
-    assert result["result"] is None and "sentinel" not in str(result)
-    assert result["changes"] == {
+    result = api.plan("PBIRS", desired)
+    assert result["status"] == "planned" and "sentinel" not in str(result)
+    assert result["plan"] == {
         "service_account": {"old": _SERVICE, "new": desired["service_account"]},
         "sender_email_address": {"old": "rs@example.org", "new": "sender@example.org"},
     }
@@ -100,10 +100,10 @@ def test_selective_comparison_and_matching_snapshot(current):
         WindowsServiceIdentityConfigured=desired["service_account"],
         SenderEmailAddress=desired["sender_email_address"],
     )
-    repeat = api.plan(**desired)
+    repeat = api.plan("PBIRS", desired)
     assert repeat["result"] is True and not repeat["changes"]
     current.return_value["SendUsingSMTPServer"] = False
-    assert api.plan(**desired)["changes"] == {"send_using_smtp_server": {"old": False, "new": True}}
+    assert api.plan("PBIRS", desired)["plan"] == {"send_using_smtp_server": {"old": False, "new": True}}
     assert current.call_count == 3
 
 
@@ -112,20 +112,22 @@ def test_no_implicit_removal_or_ambiguous_service(current):
 
     for opts in (
         {},
+        {"service_account": None, "unattended_account": _USER},
+        {"secret": "sentinel"},
         dict(service_account=r"LAB\svc:sentinel"),
         dict(unattended_account=""),
         dict(smtp_server="mail"),
         dict(smtp_server="smtp://u:sentinel@host", sender_email_address="rs@example.org"),
         dict(smtp_server="mail", sender_email_address="rs@example.org\nsentinel"),
     ):
-        result = api.plan("SSRS", **opts)
+        result = api.plan("SSRS", opts)
         assert not result["changes"] and result["result"] is False and "sentinel" not in str(result)
     current.assert_not_called()
     current.return_value["WindowsServiceIdentityConfigured"] = r"LAB\Different"
-    assert api.plan("SSRS", service_account=_SERVICE)["result"] is False
-    assert api.plan("SSRS", unattended_account=_USER)["result"] is True
+    assert api.plan("SSRS", dict(service_account=_SERVICE))["result"] is False
+    assert api.plan("SSRS", dict(unattended_account=_USER))["result"] is True
     current.return_value["UnattendedExecutionAccount"] = None
-    assert api.plan("SSRS", unattended_account=_USER)["result"] is False
+    assert api.plan("SSRS", dict(unattended_account=_USER))["result"] is False
 
 
 def test_sanitized_read_errors(current):
@@ -156,8 +158,8 @@ def test_removal_requires_exact_account_and_literal_consent(current):
     current.return_value = dict(version="v16", installation="1b89adbe-247d-4c7f-9f52-4839c09f1484", account=_USER)
     assert preview("SSRS", r"LAB\Wrong", allow_remove=True)["result"] is False
     result = preview("SSRS", _USER, allow_remove=True)
-    assert result["result"] is None
-    assert result["changes"] == {"unattended_account": {"old": _USER, "new": ""}}
+    assert result["status"] == "planned"
+    assert result["plan"] == {"unattended_account": {"old": _USER, "new": ""}}
     assert current.return_value["account"] == _USER
     current.return_value["account"] = None
     assert preview("SSRS", _USER, allow_remove=True)["result"] is False
@@ -170,7 +172,7 @@ def test_settings_exclude_disabled_smtp(current):
     from saltext.mssql.modules import win_mssql_rs_identity_mod as api
 
     current.return_value["SendUsingSMTPServer"] = False
-    settings = api.info()["settings"]
+    settings = api.info()["item"]["settings"]
     assert settings == dict(service_account=_SERVICE, unattended_account=_USER)
-    result = api.plan("SSRS", **settings)
-    assert result["kind"] == "comparison" and result["result"] is True and not result["changes"]
+    result = api.plan("SSRS", settings)
+    assert result["status"] == "noop" and result["kind"] == "comparison" and result["result"] is True and not result["changes"]

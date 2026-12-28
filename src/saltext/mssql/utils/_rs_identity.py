@@ -7,6 +7,7 @@ import re
 import subprocess
 import uuid
 
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils import _rs_web_provider as local
 from saltext.mssql.utils._platform import require_windows
 
@@ -90,16 +91,19 @@ def inventory(name):
 
 
 def _preview(state, changes):
-    return {
-        "kind": "comparison",
-        "name": state["name"],
-        "result": None if changes else True,
-        "changes": changes,
-        "comment": "Metadata comparison only; identities, rights and delivery are not verified",
-    }
+    return _operation.outcome(
+        "planned" if changes else "noop",
+        "Metadata comparison only; identities, rights and delivery are not verified",
+        changes, kind="comparison", name=state["name"],
+    )
 
 
-def plan(name, service, unattended, server, sender):
+def plan(name, settings):
+    keys = ("service_account", "unattended_account", "smtp_server", "sender_email_address")
+    if (not isinstance(settings, dict) or settings.keys() - set(keys)
+            or any(value is None for value in settings.values())):
+        raise local.Refusal("Provide only supported, non-null identity settings")
+    service, unattended, server, sender = (settings.get(k) for k in keys)
     if all(value is None for value in (service, unattended, server, sender)):
         raise local.Refusal("Specify at least one account or the SMTP pair")
     if any(value is not None and not _account(value) for value in (service, unattended)):
@@ -216,22 +220,24 @@ def remove(name, expected_account, allow_remove, confirm, test):
         raise local.Refusal("Use test=True for preview or confirm=True to apply")
     before = _snapshot(name)
     old = before["account"]
-    result = {"name": name, "result": True, "changes": {}, "comment": "Unattended entry absent"}
     if old == "":
-        return result
+        return _operation.outcome("noop", "Unattended entry absent", name=name, readback="absent")
     if old.lower() != expected_account.lower():
         raise local.Refusal("Unattended account is unknown or differs from expected_account")
     changes = {"unattended_account": {"old": old, "new": ""}}
     if test:
-        return dict(result, result=None, changes=changes, comment="Would remove unattended entry")
+        return _operation.outcome("planned", "Would remove unattended entry", changes, name=name)
     try:
         acknowledged = _remove_once(name, before)
     except Exception:
         acknowledged = False
     observed = _readback(name, before)
-    if observed == "absent":
-        result["changes"] = changes
     if not acknowledged or observed != "absent":
         message = f"Removal failed or unverified; readback: {observed}. Inspect before retrying"
-        return dict(result, result=False, readback=observed, error=message, comment=message)
-    return dict(result, comment="Unattended entry removed and verified")
+        return _operation.outcome(
+            "partial" if observed == "absent" else "uncertain", message,
+            changes if observed == "absent" else {}, name=name, readback=observed,
+            acknowledged=acknowledged, code="removal_unverified", stage="readback",
+        )
+    return _operation.outcome("applied", "Unattended entry removed and verified", changes,
+                              name=name, readback=observed, acknowledged=True)

@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils import _platform
 
 TIMEOUTS = {"logon_timeout": "SetDatabaseLogonTimeout", "query_timeout": "SetDatabaseQueryTimeout"}
@@ -235,7 +236,7 @@ def timeout_blockers(row, state, diff):
 
 def reconcile(name, requested, confirm, test):
     if not isinstance(name, str) or not name.isascii() or name.upper() not in ("SSRS", "PBIRS"):
-        return failure("Select SSRS or PBIRS")
+        return _operation.outcome("failed", "Select SSRS or PBIRS", code="invalid_name", stage="validation")
     name = name.upper()
     try:
         row = _read(name)
@@ -246,21 +247,25 @@ def reconcile(name, requested, confirm, test):
         }
         blockers = timeout_blockers(row, state, diff)
         if blockers:
-            return failure(blockers[0])
+            return _operation.outcome("failed", blockers[0], code="blocked", stage="preflight")
     except Exception:
-        return failure("Cannot validate local Report Server catalog and rights")
+        return _operation.outcome("failed", "Cannot validate local Report Server catalog and rights",
+                                  code="inspection_failed", stage="inspection")
     if not diff:
-        return {"result": True, "changes": {}, "comment": "Catalog timeouts already match"}
+        return _operation.outcome("noop", "Catalog timeouts already match")
     if test:
-        return {"result": None, "changes": diff, "comment": "Catalog timeouts would change"}
+        return _operation.outcome("planned", "Catalog timeouts would change", diff)
     if not confirm:
-        return failure("Changing catalog timeouts requires confirm=True")
+        return _operation.outcome("failed", "Changing catalog timeouts requires confirm=True",
+                                  code="consent_required", stage="validation")
     changes = {}
     for key, delta in diff.items():
+        stage = "write"
         try:
             status = _set_timeout(row, key, delta["new"])
             if type(status) is not int or status != 0:
                 raise ValueError
+            stage = "readback"
             after = _read(name)
             expected = {**state, key: delta["new"]}
             if _project(after, name) != expected or any(
@@ -268,11 +273,11 @@ def reconcile(name, requested, confirm, test):
             ):
                 raise ValueError
         except Exception:
-            return {
-                "result": False,
-                "changes": changes,
-                "error": f"Cannot confirm {key}; inspect both timeouts before retrying. No rollback.",
-            }
+            return _operation.outcome(
+                "partial" if changes else "uncertain",
+                f"Cannot confirm {key}; inspect both timeouts before retrying. No rollback.",
+                changes, stage=stage, code="timeout_unverified", readback="unknown",
+            )
         row, state = after, expected
         changes[key] = delta
-    return {"result": True, "changes": changes, "comment": "Catalog timeouts verified"}
+    return _operation.outcome("applied", "Catalog timeouts verified", changes)

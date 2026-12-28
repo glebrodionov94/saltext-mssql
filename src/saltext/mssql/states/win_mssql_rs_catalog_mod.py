@@ -12,7 +12,7 @@ def __virtual__():
     return __virtualname__
 
 
-def timeouts(name, logon_timeout=None, query_timeout=None, confirm=False):
+def timeouts(name, settings=None, confirm=False):
     """
     Reconcile selected catalog timeouts in seconds on SSRS or PBIRS.
 
@@ -23,10 +23,11 @@ def timeouts(name, logon_timeout=None, query_timeout=None, confirm=False):
 
         SSRS:
           win_mssql_rs_catalog.timeouts:
-            - query_timeout: 60
+            - settings:
+                query_timeout: 60
             - confirm: true
     """
     return _apply(
         name, __salt__.get(_MANAGE), __opts__, name=name,
-        logon_timeout=logon_timeout, query_timeout=query_timeout, confirm=confirm,
+        settings=settings, confirm=confirm,
     )

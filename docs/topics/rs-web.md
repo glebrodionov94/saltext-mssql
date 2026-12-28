@@ -23,7 +23,8 @@ salt-call --local win_mssql_rs_web.plan_url_removal name=SSRS application=Report
 Старый `ReportManager` не поддерживается. Команда не читает сертификаты и не
 подтверждает наличие URL или доступность портала.
 
-Замените примеры на данные `info`. В результате — признак инициализации,
+Непустой `item.settings` из `info` можно передать как `settings` в
+`win_mssql_reporting.manage` на том же продукте. В `item.state` — признак инициализации,
 `SecureConnectionLevel`, каталоги `ReportServerWebService` и `ReportServerWebApp`,
 префиксы `ListReservedUrls`, адреса и DHCP `ListIPAddresses`, только открытые
 отпечатки `ListSSLCertificates` и строки `ListSSLCertificateBindings`.
@@ -32,7 +33,7 @@ IP без зоны, отпечатки SHA-1 (40 шестнадцатеричн�
 неполная строка или чужое приложение прерывает весь запрос: `result: false`
 не означает отсутствие привязок. Чтение нескольких списков не атомарно.
 
-Команды `plan_*` возвращают `result: null` и `changes` для предлагаемого
+Команды `plan_*` возвращают `result: true`, `status: planned`, `changes: {}` и `plan` для предлагаемого
 изменения, `true` без изменений при совпадении и `false` при отказе. Режима
 применения нет. Для добавления нужен уникальный статический адрес и отпечаток,
 единственный HTTPS-префикс приложения на порту с этим IP. Для планов привязок
@@ -43,7 +44,7 @@ HTTP-префикс (без пути, нормализуются регистр 
 HTTP-префикс того же приложения. HTTPS не удаляется: `RemoveURL` может
 затронуть сертификат и перезапускает домены приложения.
 
-`plan_binding_removal` только показывает `changes.remove_binding`. Обязательно
+`plan_binding_removal` только показывает `plan.binding` (`old` → `null`). Обязательно
 `allow_remove=True` (логическое значение). Нужны те же условия, что и при
 добавлении, и ровно одна существующая строка с указанными приложением, IP,
 портом и отпечатком. Отсутствие, несовпадение, дубликат, общая привязка,
@@ -63,7 +64,7 @@ salt-call --local win_mssql_rs_web.plan_binding_replacement name=SSRS applicatio
 
 Обе команды требуют права читать `Cert:\LocalMachine\My`. `certificates`
 сопоставляет отпечатки из `ListSSLCertificates` с этим хранилищем Windows.
-В `certificates[]` попадают только отпечатки WMI, без имён и данных ключа.
+В `items[].id.certificate_hash` попадают только отпечатки WMI, без имён и данных ключа.
 `candidate: true` означает, что для `certificate_hash` найдена одна запись
 (`in_store`), `HasPrivateKey` истинен (`has_private_key`), текущий момент
 между `NotBefore` включительно и `NotAfter` исключительно (`time_valid`),
@@ -71,7 +72,7 @@ salt-call --local win_mssql_rs_web.plan_binding_replacement name=SSRS applicatio
 Если есть Basic Constraints, сертификат не должен быть сертификатом УЦ
 (`end_entity`); при наличии Key Usage нужна цифровая подпись (`signing_allowed`).
 Это консервативный фильтр, а не список всех режимов TLS, допустимых в Windows.
-Без записи в хранилище пять проверок дают `null`, `candidate` — `false`.
+В `items[].scope.name` указан продукт. Без записи в хранилище пять проверок `items[].state` дают `null`, `candidate` — `false`.
 Дубликаты и ошибки чтения прерывают запрос. Это предварительный отбор:
 проверьте отдельно права службы на ключ, SAN, цепочку
 доверия и отзыв. Ключи не открываются, не экспортируются и не меняются.
@@ -81,8 +82,8 @@ salt-call --local win_mssql_rs_web.plan_binding_replacement name=SSRS applicatio
 порт, резервирование и совместное использование, что и при плане удаления.
 При точном совпадении старой привязки старый сертификат должен быть в WMI и
 хранилище с признаком наличия ключа; истёкший срок не блокирует замену и не
-гарантирует откат. Новый должен пройти отбор. Сравните `changes.replace_binding.old`
-и `changes.replace_binding.new`. Если привязан уже новый сертификат и отбор
+гарантирует откат. Новый должен пройти отбор. Сравните `plan.binding.old`
+и `plan.binding.new`. Если привязан уже новый сертификат и отбор
 успешен, результат `true` без изменений, даже если старый уже убран. Отсутствие
 привязки или третий отпечаток — отказ, а не план добавления.
 

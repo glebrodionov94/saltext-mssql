@@ -2,6 +2,7 @@
 
 from contextlib import closing
 
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils import _reporting as _rs
 from saltext.mssql.utils import _reporting_provider as _provider
 from saltext.mssql.utils import _rs_web
@@ -29,8 +30,14 @@ def _fail(exc, completed=None, acknowledged=None):
         message = str(exc)
     else:
         message = "Report server operation failed. Inspect the host before retrying"
-    result = {"result": False, "changes": {"completed": completed} if completed else {},
-              "error": message}
+    if completed:
+        result = _operation.outcome("partial", message, completed, stage="verification")
+    elif acknowledged is not None:
+        result = _operation.outcome("uncertain", message, stage="write_or_readback")
+    else:
+        invalid = isinstance(exc, _rs.Refusal)
+        result = _operation.outcome("failed", message, code="refused" if invalid else "inspection_failed",
+                                    stage="validation" if invalid else "inspection")
     if acknowledged is not None:
         result.update(acknowledged=acknowledged, readback="unknown")
     return result
@@ -44,17 +51,18 @@ def _activation(result, target="service", recommended=True, pending=None):
 
 
 def _noop():
-    return {"result": True, "changes": {}, "comment": "Report server configuration already matches"}
+    return _operation.outcome("noop", "Report server configuration already matches")
 
 
 def _change(test, changes, message):
-    return {"result": None if test else True, "changes": changes, "comment": message}
+    return _operation.outcome("planned" if test else "applied", message, changes)
 
 
 def info(name="SSRS", configuration=False):
     """
-    Read installation status. With configuration=True return native settings
-    and a replayable settings mapping for manage, excluding SSL and consent.
+    Return result, exists and item (None if absent). With configuration=True,
+    item.state.configuration retains native values; pass nonempty item.settings
+    to manage. SSL enforcement and consent are never inferred.
 
     CLI Example:
 
@@ -67,10 +75,13 @@ def info(name="SSRS", configuration=False):
         if type(configuration) is not bool:
             raise _rs.Refusal("configuration must be a boolean")
         data = _provider.run(name, "inventory")
-        if data["installed"] and configuration:
-            data["configuration"] = _provider.run(name, "read", check_ssl=True)["state"]
-            data["settings"] = _rs.settings(data["configuration"])
-        return {"result": True, **data}
+        if not data["installed"]:
+            return dict(result=True, exists=False, item=None, metadata=data)
+        settings = {}
+        if configuration:
+            data = dict(data, configuration=_provider.run(name, "read", check_ssl=True)["state"])
+            settings = _rs.settings(data["configuration"])
+        return _rs.item(name, data, settings)
     except Exception as exc:
         return _fail(exc)
 
@@ -101,12 +112,12 @@ def install(
         if not current["admin"]:
             raise _rs.Refusal("Administrator rights are required for installation")
         options = _rs.media(name, media_path, sha256, edition, accept_license)
-        changes = {"installed": {"old": False, "new": True}, "edition": edition}
+        changes = {"installed": {"old": False, "new": True}}
         if test:
             if _provider.run(name, "media", **options).get("validated") is not True:
                 raise _provider.ProviderError("Installer verification failed")
             preview = _change(True, changes, f"Would install {name} without an automatic reboot")
-            return _activation(preview, "windows", False)
+            return _activation(dict(preview, requested_edition=edition), "windows", False)
         acknowledged = []
         code = _provider.run(name, "install", **options)["exit_code"]
         if code not in (0, 3010):
@@ -115,6 +126,7 @@ def install(
         if not _provider.run(name, "inventory")["installed"]:
             raise _provider.ProviderError("Setup finished but the service and registration were not verified")
         result = _change(False, changes, f"Verified installation of {name}")
+        result["requested_edition"] = edition
         if code == 3010:
             result.update(restart_required=True, comment="Setup requires a Windows reboot")
         return _activation(result, "windows", code == 3010, True if code == 3010 else None)
@@ -124,45 +136,53 @@ def install(
 
 
 def manage(
-    name, report_server_directory=None, reports_directory=None, report_server_urls=None,
-    reports_urls=None, use_ssl=None, allow_disable=False, allow_wildcard=False,
+    name, settings, allow_disable=False, allow_wildcard=False,
     confirm=False, test=False,
 ):
     """
     Configure native web directories, additive URL reservations and HTTPS enforcement.
     Require static IP reservations and eligible certificates to enforce SSL.
-    Preview plans operations; apply checks the full projection after each write.
-    On failure only changes.completed has verified steps; never replay blindly.
+    Pass a nonempty settings mapping. Omit unmanaged keys; null is invalid.
+    Preview returns status=planned with plan for drift, noop otherwise.
+    Apply checks the full projection after each write.
+    On failure changes contains only verified fields; never replay blindly.
 
     CLI Example:
 
     .. code-block:: bash
 
-        salt-call --local win_mssql_reporting.manage SSRS reports_directory=Reports test=True
+        salt-call --local win_mssql_reporting.manage name=SSRS 'settings={"reports_directory":"Reports"}' test=True
     """
     acknowledged = None
-    completed = []
+    completed = {}
+    verified = []
     try:
         _guard(test, confirm)
         name = _rs.product(name)
         if any(type(flag) is not bool for flag in (allow_disable, allow_wildcard)):
             raise _rs.Refusal("Use boolean consent flags")
-        args = (report_server_directory, reports_directory, report_server_urls, reports_urls,
-                use_ssl, allow_disable, allow_wildcard)
+        settings = _rs.web_arguments(settings, allow_disable)
+        use_ssl = settings.get("use_ssl")
         before = _provider.run(name, "read", check_ssl=use_ssl is True)
-        steps = _rs.plan(before["state"], *args)
+        steps = _rs.plan(before["state"], settings, allow_wildcard)
         if use_ssl is True:
             _rs_web.check_enforcement(
-                name, before["state"]["report_server_urls"] + list(report_server_urls or ()),
-                before["state"]["reports_urls"] + list(reports_urls or ()),
+                name, before["state"]["report_server_urls"] + list(settings.get("report_server_urls", ())),
+                before["state"]["reports_urls"] + list(settings.get("reports_urls", ())),
             )
         if not steps:
             return _activation(_noop(), recommended=False)
         if not before["admin"]:
             raise _rs.Refusal("Configuration requires local administrator rights")
-        changes = {"operations": [{"method": m, "application": a, "value": v} for m, a, v in steps]}
-        if not test:
-            for index, operation in enumerate(changes["operations"]):
+        initial = before["state"]
+        operations = [{"method": m, "application": a, "value": v} for m, a, v in steps]
+        if test:
+            desired = initial
+            for operation in operations:
+                desired = _rs.expected(desired, operation)
+            changes = _rs.web_delta(initial, desired)
+        else:
+            for index, operation in enumerate(operations):
                 expected = _rs.expected(before["state"], operation)
                 if operation["method"] == "SetSecureConnectionLevel" and use_ssl is True:
                     _rs_web.check_enforcement(name, expected["report_server_urls"], expected["reports_urls"])
@@ -174,15 +194,22 @@ def manage(
                 acknowledged.append(operation)
                 before = _provider.run(name, "read", check_ssl=use_ssl is True)
                 if (_rs.projection(before["state"]) != _rs.projection(expected)
-                        or _rs.plan(before["state"], *args) != steps[index + 1:]):
+                        or _rs.plan(before["state"], settings, allow_wildcard) != steps[index + 1:]):
                     raise _provider.ProviderError("Unexpected report server configuration. Inspect URL reservations")
-                completed.append(operation)
+                verified.append(operation)
+                completed = _rs.web_delta(initial, before["state"])
                 acknowledged = None
+            changes = completed
         result = _change(test, changes, "Would configure report server" if test else "Verified WMI settings")
+        result["operations"] = operations
         result["comment"] += ". Schedule a controlled report service restart"
         return _activation(result)
     except Exception as exc:
-        return _fail(exc, completed, acknowledged)
+        failure = _fail(exc, completed, acknowledged)
+        if completed:
+            failure["operations"] = verified
+            _activation(failure)
+        return failure
 
 
 def create_catalog(
@@ -201,6 +228,7 @@ def create_catalog(
     """
     acknowledged = None
     completed = {}
+    target = None
     try:
         _guard(test, confirm)
         name = _rs.product(name)
@@ -224,9 +252,13 @@ def create_catalog(
             scripts = [(key, _rs.batches(generated[key])) for key in ("creation", "rights")]
             if not all(batches for _, batches in scripts):
                 raise _rs.Refusal("Expected both database creation and permissions scripts")
-            changes = {"catalog": database, "server": server, "identity": state["identity"]}
+            target = {"database": database, "server": server, "identity": state["identity"]}
+            changes = {"catalog_pair": {"old": False, "new": True},
+                       "database": {"old": state["database"], "new": database},
+                       "database_server": {"old": state["database_server"], "new": server}}
             if test:
-                return _activation(_change(True, changes, "Would create and bind a new local report server catalog"))
+                preview = _change(True, changes, "Would create and bind a new local report server catalog")
+                return _activation(dict(preview, target=target))
             if _rs.catalog_target(conn, instance_name, database) != (server, existing):
                 raise _provider.ProviderError("Catalog metadata changed during planning")
             acknowledged = {}
@@ -241,7 +273,12 @@ def create_catalog(
             if (after["database"] != database or not _rs.bound_to(after, server)
                     or any(after.get(k) != state.get(k) for k in ("installation_id", "identity", "version"))):
                 raise _provider.ProviderError("Catalog binding verification failed")
+            changes["database_server"]["new"] = after["database_server"]
             result = _change(False, changes, "Verified catalog binding. Restart and check initialization")
+            result.update(target=target, acknowledged=acknowledged)
             return _activation(result)
     except Exception as exc:
-        return _fail(exc, completed, acknowledged)
+        failure = _fail(exc, completed, acknowledged)
+        if target:
+            failure["target"] = target
+        return failure

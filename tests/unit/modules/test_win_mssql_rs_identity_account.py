@@ -63,9 +63,9 @@ def test_guarded_lifecycle(provider):
         command.assert_not_called()
     args = dict(name="SSRS", expected_account=_USER.lower(), allow_remove=True)
     preview = remove(**args, test=True)
-    assert preview["result"] is None and not marker.exists()
+    assert preview["status"] == "planned" and not marker.exists()
     applied = remove(**args, confirm=True)
-    assert applied["result"] is True and applied["changes"] == preview["changes"]
+    assert applied["result"] is True and applied["changes"] == preview["plan"]
     assert applied["changes"] == {"unattended_account": {"old": _USER, "new": ""}}
     repeat = remove(**args, confirm=True)
     assert repeat["result"] is True and repeat["changes"] == {}
@@ -114,6 +114,7 @@ def test_partial_failure_is_not_replayed(provider, fault, replacement, observed)
     marker = provider(_FIXTURE.replace(fault, replacement))
     outcome = api.remove_unattended_account("SSRS", _USER, allow_remove=True, confirm=True)
     assert outcome["result"] is False and "sentinel" not in str(outcome)
+    assert outcome["status"] == ("partial" if observed == "absent" else "uncertain")
     assert outcome["readback"] == observed
     assert bool(outcome["changes"]) == (observed == "absent")
     assert marker.read_text().splitlines() == ["write"]
@@ -165,7 +166,7 @@ def _raise_error(**kwargs):
 )
 def test_ambiguous_smtp_targets_never_read_provider(server, sender):
     with patch.object(local, "read") as read:
-        result = api.plan("SSRS", smtp_server=server, sender_email_address=sender)
+        result = api.plan("SSRS", dict(smtp_server=server, sender_email_address=sender))
         assert result["result"] is False and "sentinel" not in str(result)
         read.assert_not_called()
 
@@ -181,7 +182,7 @@ def test_canonical_ipv4_smtp_target_is_metadata_only():
             "SenderEmailAddress": "rs+reports@example.org",
         }
         result = api.plan(
-            "SSRS", smtp_server="192.0.2.1", sender_email_address="rs+reports@example.org"
+            "SSRS", dict(smtp_server="192.0.2.1", sender_email_address="rs+reports@example.org")
         )
         assert result["result"] is True and not result["changes"]
         read.return_value["SMTPServer"] = "127.1"
@@ -216,4 +217,4 @@ def test_pbirs_test_overrides_confirmation(provider):
     result = api.remove_unattended_account(
         "pbirs", _USER, allow_remove=True, confirm=True, test=True
     )
-    assert result["result"] is None and result["name"] == "PBIRS" and not marker.exists()
+    assert result["status"] == "planned" and result["name"] == "PBIRS" and not marker.exists()

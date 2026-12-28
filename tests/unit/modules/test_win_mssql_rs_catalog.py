@@ -64,9 +64,8 @@ def probe():
 def test_catalog_info(probe):
     result = api.info(name="ssrs")
     assert result["result"] is True
-    assert result["changes"] == {}
-    assert result["catalog"] == {
-        "name": "SSRS",
+    assert result["exists"] and result["item"]["id"] == {"name": "SSRS"}
+    assert result["item"]["state"] == {
         "provider": 16,
         "installation": True,
         "initialized": True,
@@ -76,7 +75,7 @@ def test_catalog_info(probe):
         "logon_timeout": 15,
         "query_timeout": 120,
     }
-    assert result["advertised_methods"] == sorted(_METHODS)
+    assert result["item"]["metadata"]["advertised_methods"] == sorted(_METHODS)
     assert "SENTINEL" not in str(result)
     probe.assert_called_once()
     script = probe.call_args.args[0][-1]
@@ -121,34 +120,34 @@ def test_provider_error_not_propagated(probe, caplog):
 
 def test_default_local_and_fresh_provider(probe):
     probe.return_value = _response(name="PBIRS", server="lab", query_timeout=0)
-    assert api.info("PBIRS")["catalog"]["instance_name"] == "MSSQLSERVER"
+    assert api.info("PBIRS")["item"]["state"]["instance_name"] == "MSSQLSERVER"
     probe.return_value = _response(database=None, server="", initialized=False, logon_type=None)
-    state = api.info()["catalog"]
+    state = api.info()["item"]["state"]
     assert state["database"] is state["instance_name"] is state["logon_type"] is None
 
 
 def test_timeout_diff_only_for_changed_fields(probe):
-    report = api.plan("timeouts", query_timeout=30, logon_timeout=15)
+    report = api.plan("timeouts", settings=dict(query_timeout=30, logon_timeout=15))
     assert report["result"] is True and report["changes"] == {}
     assert report["proposed"] == {"query_timeout": {"old": 120, "new": 30}}
     assert report["required_methods"] == ["SetDatabaseQueryTimeout"]
     assert report["manual_checks"] and report["read_only"] is True
-    assert api.plan("timeouts", query_timeout=120)["proposed"] == {}
+    assert api.plan("timeouts", settings=dict(query_timeout=120))["proposed"] == {}
     assert probe.call_count == 2
 
 
 @pytest.mark.parametrize("value", [None, "15", True, False, 0, -1, 1.5, 2**31])
 def test_reject_unsafe_timeout(probe, value):
-    assert api.plan("timeouts", query_timeout=value)["result"] is False
+    assert api.plan("timeouts", settings=dict(query_timeout=value))["result"] is False
     probe.assert_not_called()
 
 
 def test_missing_timeout_method_and_probe_failure(probe):
     probe.return_value = _response(methods=["SetDatabaseQueryTimeout"])
-    report = api.plan("timeouts", logon_timeout=30)
+    report = api.plan("timeouts", settings=dict(logon_timeout=30))
     assert report["result"] is False and "SetDatabaseLogonTimeout" in report["missing_methods"]
     probe.side_effect = TimeoutError("SENTINEL")
-    report = api.plan("timeouts", logon_timeout=30)
+    report = api.plan("timeouts", settings=dict(logon_timeout=30))
     assert report["result"] is False and "SENTINEL" not in str(report)
 
 
@@ -162,8 +161,8 @@ _TARGET = {"instance_name": "MSSQLSERVER", "database": "ReportServerNew"}
         ("rebind", dict(_TARGET, database="master")),
         ("create", dict(_TARGET, instance_name=r"REMOTE\DB")),
         ("rebind", dict(_TARGET, database="x;DROP")),
-        ("rights", _TARGET), ("upgrade", {"query_timeout": 30}),
-        ("timeouts", dict(_TARGET, query_timeout=30)), ("SENTINEL", {}), ([], {}),
+        ("rights", _TARGET), ("upgrade", {"settings": {"query_timeout": 30}}),
+        ("timeouts", dict(_TARGET, settings={"query_timeout": 30})), ("SENTINEL", {}), ([], {}),
     ],
 )
 def test_reject_ambiguous_plans_before_probe(probe, action, options):
@@ -236,7 +235,7 @@ function Get-CimInstance($Namespace, $ClassName, $Property) {
 }
 """
     monkeypatch.setattr(_rs_catalog_provider, "_SCRIPT", doubles + _rs_catalog_provider._SCRIPT)
-    result = api.plan("timeouts", name="PBIRS", query_timeout=30)
+    result = api.plan("timeouts", name="PBIRS", settings=dict(query_timeout=30))
     assert result["result"] is True
     assert result["advertised_methods"] == ["SetDatabaseQueryTimeout"]
     assert result["catalog"]["provider"] == 15

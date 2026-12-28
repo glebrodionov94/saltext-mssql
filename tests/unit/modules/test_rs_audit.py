@@ -26,7 +26,7 @@ def test_invalid_test_never_delegates(monkeypatch, flag):
 
 
 def test_state_readback_and_invalid_response(monkeypatch):
-    call = Mock(return_value=dict(result=False, changes={}, error="failed", readback="absent"))
+    call = Mock(return_value=dict(status="uncertain", result=False, changes={}, comment="failed", readback="absent"))
     monkeypatch.setattr(account, "__opts__", {}, raising=False)
     monkeypatch.setattr(account, "__salt__", {account._FUNCTION: call}, raising=False)
     assert account.unattended_account_absent("SSRS", "reader", True)["readback"] == "absent"
@@ -52,14 +52,14 @@ def test_timeout_review_rejects_missing_signature():
                identity="id", database="Reporting", machine="LAB", server="LAB", logon_type=2,
                logon_timeout=15, query_timeout=30, methods=["SetDatabaseQueryTimeout"], setters={})
     with patch.object(cim, "_read", return_value=row):
-        review = catalog.plan("timeouts", query_timeout=50)
+        review = catalog.plan("timeouts", settings=dict(query_timeout=50))
         assert review["result"] is False and review["blockers"]
-        assert catalog.manage_timeouts(query_timeout=50, test=True)["result"] is False
+        assert catalog.manage_timeouts(settings=dict(query_timeout=50), test=True)["result"] is False
         row["setters"]["SetDatabaseQueryTimeout"] = "QueryTimeout"
-        assert catalog.plan("timeouts", query_timeout=50)["kind"] == "review"
-        assert catalog.manage_timeouts(**catalog.info()["settings"], test=True)["changes"] == {}
+        assert catalog.plan("timeouts", settings=dict(query_timeout=50))["kind"] == "review"
+        assert catalog.manage_timeouts(settings=catalog.info()["item"]["settings"], test=True)["status"] == "noop"
         row["initialized"] = False
-        assert catalog.plan("timeouts", query_timeout=50)["result"] is False
+        assert catalog.plan("timeouts", settings=dict(query_timeout=50))["result"] is False
 
 
 def test_media_refuses_redirected_parent():

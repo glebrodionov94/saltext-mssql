@@ -82,8 +82,8 @@ def test_exact_binding_removal_is_review_only(current):
     expected = dict(application=_PORTAL, ip_address=_IP, port=443, certificate_hash=_HASH)
     for _ in range(2):
         plan = api.plan_binding_removal(*_ARGS, allow_remove=True)
-        assert plan["result"] is None and plan["tls_verified"] is None
-        assert plan["changes"] == {"remove_binding": expected}
+        assert plan["status"] == "planned" and plan["tls_verified"] is None
+        assert plan["plan"] == {"binding": {"old": expected, "new": None}}
     assert current.call_count == 2
     assert "Remove" not in current.call_args.args[2]
 

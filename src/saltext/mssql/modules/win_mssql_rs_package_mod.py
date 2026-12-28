@@ -2,6 +2,7 @@
 
 import re
 
+from saltext.mssql.utils import _reporting
 from saltext.mssql.utils import _rs_ops_provider as _local
 from saltext.mssql.utils import _rs_package as _package
 from saltext.mssql.utils._platform import is_windows
@@ -55,6 +56,7 @@ def inventory(name="SSRS", media_path=None):
     """
     Return local standalone SSRS or PBIRS installation and edition evidence.
 
+    Read edition and version from item.state; exists=False means no installation.
     Optionally inspect a staged installer on a fixed local drive. Version
     resources do not authenticate the file or establish licensing rights.
 
@@ -64,6 +66,23 @@ def inventory(name="SSRS", media_path=None):
 
         salt-call --local win_mssql_rs_package.inventory name=PBIRS
     """
+    current = _installed(name)
+    if not current["result"]:
+        return current
+    data = {k: v for k, v in current.items() if k != "result"}
+    if data["installed"]:
+        result = _reporting.item(data["name"], data, {})
+    else:
+        result = dict(result=True, exists=False, item=None, metadata=data)
+    if media_path is not None:
+        try:
+            result["media"] = _package.media(data["name"], media_path)
+        except Exception:
+            return dict(result, result=False, error="Check local report installer and product")
+    return result
+
+
+def _installed(name):
     try:
         data = _local.registration(name)
     except Exception:
@@ -73,12 +92,7 @@ def inventory(name="SSRS", media_path=None):
         try:
             data.update(_package.edition(data["name"], data["version"]))
         except Exception:
-            return {"result": False, **data, "error": "Check local report WMI edition access"}
-    if media_path is not None:
-        try:
-            data["media"] = _package.media(data["name"], media_path)
-        except Exception:
-            return {"result": False, **data, "error": "Check local report installer and product"}
+            return {"result": False, "metadata": data, "error": "Check local report WMI edition access"}
     return {"result": True, **data}
 
 
@@ -156,7 +170,7 @@ def _review(name, action, expected_version, expected_edition_id, media_path, pin
         or not isinstance(expected_version, str)
     ):
         return dict(result, error="Check action, media requirements and inventory pins")
-    current = inventory(name)
+    current = _installed(name)
     if not current["result"]:
         return dict(result, error=current["error"])
     if (

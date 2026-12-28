@@ -12,29 +12,56 @@ def __virtual__():
 
 
 def installed(name, media_path, sha256, edition, accept_license=False):
-    """Ensure SSRS or PBIRS is installed. No upgrade or edition change is performed."""
+    r"""Preview setup without launching it. An existing installation is unchanged.
+
+    .. code-block:: yaml
+
+        reporting_setup:
+          win_mssql_reporting.installed:
+            - name: SSRS
+            - media_path: 'D:\Media\SQLServerReportingServices.exe'
+            - sha256: 'REPLACE_WITH_APPROVED_SHA256'
+            - edition: Developer
+            - accept_license: true
+    """
     return _apply(
-        name, __salt__["win_mssql_reporting.install"], __opts__, name=name,
+        name, __salt__.get("win_mssql_reporting.install"), __opts__, name=name,
         media_path=media_path, sha256=sha256, edition=edition, accept_license=accept_license,
     )
 
 
 def catalog_present(name, database="ReportServer", instance_name="MSSQLSERVER"):
-    """Provision a fresh local catalog pair using native WMI-generated SQL scripts."""
+    """Preview generates scripts only; a matching local catalog pair is unchanged.
+
+    .. code-block:: yaml
+
+        reporting_catalog:
+          win_mssql_reporting.catalog_present:
+            - name: SSRS
+            - database: ReportServer
+            - instance_name: MSSQLSERVER
+    """
     return _apply(
-        name, __salt__["win_mssql_reporting.create_catalog"], __opts__, name=name,
+        name, __salt__.get("win_mssql_reporting.create_catalog"), __opts__, name=name,
         database=database, instance_name=instance_name,
     )
 
 
 def managed(
-    name, report_server_directory=None, reports_directory=None, report_server_urls=None,
-    reports_urls=None, use_ssl=None, allow_disable=False, allow_wildcard=False,
+    name, settings, allow_disable=False, allow_wildcard=False,
 ):
-    """Manage virtual directories and URL reservations, leaving unspecified settings intact."""
+    """Preview only drift; matching directories and additive reservations are unchanged.
+
+    .. code-block:: yaml
+
+        reporting_web:
+          win_mssql_reporting.managed:
+            - name: SSRS
+            - settings:
+                reports_directory: Reports
+    """
     return _apply(
-        name, __salt__["win_mssql_reporting.manage"], __opts__, name=name,
-        report_server_directory=report_server_directory, reports_directory=reports_directory,
-        report_server_urls=report_server_urls, reports_urls=reports_urls, use_ssl=use_ssl,
+        name, __salt__.get("win_mssql_reporting.manage"), __opts__, name=name,
+        settings=settings,
         allow_disable=allow_disable, allow_wildcard=allow_wildcard,
     )

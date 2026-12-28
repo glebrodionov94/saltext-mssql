@@ -7,8 +7,8 @@ import re
 from contextlib import closing
 from urllib.parse import urlsplit
 
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils import _rs_ops_provider
-from saltext.mssql.utils._instance_state import apply
 from saltext.mssql.utils._sql import execute_query
 
 _MEDIA = {"SSRS": "SQLServerReportingServices.exe", "PBIRS": "PowerBIReportServer.exe"}
@@ -59,34 +59,27 @@ def _url(value):
     return f"{parsed.scheme}://{host}:{parsed.port}"
 
 
-def plan(state, report_server_directory, reports_directory, report_server_urls, reports_urls,
-         use_ssl, allow_disable, allow_wildcard):
-    if use_ssl is not None and type(use_ssl) is not bool:
-        raise Refusal("use_ssl must be a boolean")
-    if use_ssl is False and allow_disable is not True:
-        raise Refusal("Disabling HTTPS enforcement requires allow_disable=True")
+def plan(state, values, allow_wildcard):
+    """Plan against a new native snapshot using previously validated values."""
+    use_ssl = values.get("use_ssl")
     directories = []
     reservations = []
     secure = []
     names = []
-    for app, prefix, directory, urls in (
-        ("web", "report_server", report_server_directory, report_server_urls),
-        ("portal", "reports", reports_directory, reports_urls),
-    ):
+    for app, prefix in (("web", "report_server"), ("portal", "reports")):
+        directory = values.get(prefix + "_directory")
+        urls = values.get(prefix + "_urls")
         old = state[prefix + "_directory"]
         existing = {_url(value) for value in state[prefix + "_urls"]}
-        if directory is not None:
-            if not isinstance(directory, str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_$-]{0,127}", directory):
-                raise Refusal("Use a single simple virtual directory name")
-            if old != directory:
-                if existing:
-                    raise Refusal("Changing a reserved virtual directory requires a maintenance window")
-                directories.append(("SetVirtualDirectory", app, directory))
+        if directory is not None and old != directory:
+            if existing:
+                raise Refusal("Changing a reserved virtual directory requires a maintenance window")
+            directories.append(("SetVirtualDirectory", app, directory))
         names.append((directory or old).casefold())
         if urls is not None:
-            if not isinstance(urls, (list, tuple)) or not urls or not names[-1]:
+            if not names[-1]:
                 raise Refusal("Specify a directory and a nonempty URL list")
-            wanted = {_url(value) for value in urls}
+            wanted = set(urls)
             for value in sorted(wanted - existing):
                 if urlsplit(value).hostname in ("+", "*") and allow_wildcard is not True:
                     raise Refusal("Wildcard URL reservations require allow_wildcard=True")
@@ -157,26 +150,62 @@ def execute_batches(conn, scripts, completed):
 
 
 def apply_state(state_name, function, opts, *args, **kwargs):
-    """Use the common Salt adapter without overriding explicit service consent."""
-    details = {}
+    """Use Salt's test mode and retain only domain evidence on valid outcomes."""
+    test = opts.get("test", False)
+    if type(test) is not bool:
+        return _operation.state(state_name, None, test)
+    kwargs.setdefault("confirm", not test)
+    try:
+        reply = function(*args, test=test, **kwargs)
+    except Exception:
+        reply = _operation.outcome("failed", "Report server operation unavailable", stage="dispatch")
+    result = _operation.state(state_name, reply, test)
+    # The shared adapter forwards the delta by reference only for valid replies.
+    if isinstance(reply, dict) and result["changes"] is reply.get("plan", reply.get("changes")):
+        for key in ("activation", "restart_required", "acknowledged", "readback", "operations",
+                    "requested_edition", "target"):
+            if key in reply:
+                result[key] = reply[key]
+    return result
 
-    def invoke(confirm, test):
-        options = {"confirm": confirm, **kwargs}
-        response = function(*args, test=test, **options)
-        if not isinstance(response, dict) or not isinstance(response.get("changes"), dict):
-            raise ValueError
-        if not isinstance(response.get("error") or response.get("comment"), str):
-            raise ValueError
-        if type(response["result"]) is not bool and not (test and response["result"] is None):
-            raise ValueError
-        if response.get("readback") in ("absent", "unchanged", "unexpected", "unknown"):
-            details["readback"] = response["readback"]
-        for field in ("activation", "acknowledged"):
-            if field in response:
-                details[field] = response[field]
-        return response
 
-    return {**apply(state_name, invoke, opts), **details}
+def item(name, state, settings, **metadata):
+    """One local report product; its catalog server is not a connection selector."""
+    observed = {k: v for k, v in state.items() if k not in ("name", "settings")}
+    return dict(result=True, exists=True, item=dict(
+        id={"name": name}, scope={}, state=observed, settings=settings, **metadata,
+    ))
+
+
+def web_arguments(values, allow_disable):
+    keys = ("report_server_directory", "reports_directory", "report_server_urls", "reports_urls", "use_ssl")
+    if not isinstance(values, dict) or not values or values.keys() - set(keys):
+        raise Refusal("Provide a nonempty mapping of supported web settings")
+    normalized = dict(values)
+    for key, value in values.items():
+        if key.endswith("_directory"):
+            if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_$-]{0,127}", value):
+                raise Refusal("Use a single simple virtual directory name")
+        elif key.endswith("_urls"):
+            if not isinstance(value, (list, tuple)) or not value:
+                raise Refusal("Specify a nonempty URL list")
+            try:
+                normalized[key] = sorted({_url(url) for url in value})
+            except ValueError:
+                raise Refusal("Specify valid HTTP(S) prefixes with explicit ports") from None
+        elif type(value) is not bool or (not value and not allow_disable):
+            raise Refusal("Use a boolean use_ssl; disabling requires allow_disable=True")
+    portal = values.get("reports_directory")
+    if portal and portal.casefold() == values.get("report_server_directory", "").casefold():
+        raise Refusal("The portal and web service need distinct virtual directories")
+    return normalized
+
+
+def web_delta(before, after):
+    old, new = projection(before), projection(after)
+    return {key: {"old": old[key], "new": new[key]} for key in (
+        "report_server_directory", "reports_directory", "report_server_urls", "reports_urls", "use_ssl"
+    ) if old[key] != new[key]}
 
 
 def settings(state):

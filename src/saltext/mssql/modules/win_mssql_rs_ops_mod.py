@@ -23,7 +23,7 @@ def service(name, status, timeout=60, confirm=False, test=False):
     """
     Ensure the local SSRS or PBIRS Windows service is running or stopped.
 
-    Return result, changes and a comment. A stop requires confirm=True.
+    Return status, plan for drift in preview or verified changes. A stop requires confirm=True.
     Use test=True to preview without writing. Timeout is 1-300 seconds.
     This does not change startup mode or configure the web service.
 
@@ -135,7 +135,7 @@ def restart(name, timeout=60, confirm=False, test=False):
     """
     Restart an already running local SSRS or PBIRS Windows service once.
 
-    Return result, changes and a comment. Requires confirm=True. Without
+    Return status, plan for drift in preview or verified changes. Requires confirm=True. Without
     test=True every invocation interrupts service. One 1-300 second wait
     budget covers stop and start. Inspect the service after any failure.
 
@@ -152,7 +152,7 @@ def web_service(name, enabled, confirm=False, test=False):
     """
     Ensure the report Web service flag through local native-mode CIM.
 
-    Return result, changes and a comment. Requires confirm=True, a running
+    Return status, plan for drift in preview or verified changes. Requires confirm=True, a running
     Windows service and an initialized instance. Preview with test=True.
     This neither tests HTTP accessibility nor manages portal URLs.
 

@@ -10,8 +10,8 @@ Admin провайдера WMI (обычно локальный админист
 
 ```powershell
 salt-call --local win_mssql_rs_identity.info name=SSRS
-salt-call --local win_mssql_rs_identity.plan name=SSRS service_account='LAB\Reports' unattended_account='LAB\Reader'
-salt-call --local win_mssql_rs_identity.plan name=SSRS smtp_server=mail.example.org sender_email_address=reports@example.org
+salt-call --local win_mssql_rs_identity.plan name=SSRS 'settings={"service_account":"LAB\\Reports","unattended_account":"LAB\\Reader"}'
+salt-call --local win_mssql_rs_identity.plan name=SSRS 'settings={"smtp_server":"mail.example.org","sender_email_address":"reports@example.org"}'
 salt-call --local win_mssql_rs_identity.plan_unattended_removal name=SSRS expected_account='LAB\Reader' allow_remove=True
 ```
 
@@ -20,6 +20,8 @@ salt-call --local win_mssql_rs_identity.plan_unattended_removal name=SSRS expect
 Модуль не запрашивает секреты, не читает файл конфигурации, не проверяет вход,
 не подключается к SMTP и не отправляет письма.
 
+Наблюдения находятся в `item.state`. Передавайте непустой `item.settings`
+в `plan` как `settings`, без `null`, паролей и дополнительных ключей.
 `info` читает из `MSReportServer_ConfigurationSetting`:
 
 - `WindowsServiceIdentityActual` и `WindowsServiceIdentityConfigured` отдельно.
@@ -38,7 +40,7 @@ salt-call --local win_mssql_rs_identity.plan_unattended_removal name=SSRS expect
 В плане пропущенные поля не управляются. Неизвестное запрошенное значение,
 неподдерживаемый формат, отсутствующее свойство или ошибка чтения дают
 `result: false` без сырых ошибок. При совпадении `result: true`, `changes: {}`;
-при расхождении `result: null` и пары `old`/`new`. Это не разрешение на запись.
+при расхождении `status: planned`, `result: true` и пары `old`/`new` в `plan`. Это не разрешение на запись.
 
 ## Удаление записи для автоматического выполнения
 
@@ -51,7 +53,7 @@ salt-call --local win_mssql_rs_identity.plan_unattended_removal name=SSRS expect
 Нужны права чтения и выполнения методов WMI Admin, а также изменения конфигурации
 Report Server. Предварительная проверка не гарантирует право записи.
 
-В отличие от сравнения `plan_unattended_removal`, следующий просмотр проверяет
+Как и `plan_unattended_removal`, следующий просмотр проверяет
 наличие метода, `IsInitialized=true`, GUID `InstallationID` и строку
 `UnattendedExecutionAccount`. Параметры SMTP и службы для удаления не нужны.
 

@@ -165,12 +165,13 @@ loopback HTTP endpoints for a lab.
 local_reporting_web:
   win_mssql_reporting.managed:
     - name: SSRS
-    - report_server_directory: ReportServer
-    - reports_directory: Reports
-    - report_server_urls:
-      - 'http://localhost:8080'
-    - reports_urls:
-      - 'http://localhost:8080'
+    - settings:
+        report_server_directory: ReportServer
+        reports_directory: Reports
+        report_server_urls:
+          - 'http://localhost:8080'
+        reports_urls:
+          - 'http://localhost:8080'
 ```
 
 Reservations are additive. Existing URLs are preserved. Wildcard hosts
@@ -188,13 +189,14 @@ requires `allow_disable: true`.
 secure_reporting_web:
   win_mssql_reporting.managed:
     - name: PBIRS
-    - report_server_directory: ReportServer
-    - reports_directory: Reports
-    - report_server_urls:
-      - 'https://192.0.2.1:443'
-    - reports_urls:
-      - 'https://192.0.2.1:443'
-    - use_ssl: true
+    - settings:
+        report_server_directory: ReportServer
+        reports_directory: Reports
+        report_server_urls:
+          - 'https://192.0.2.1:443'
+        reports_urls:
+          - 'https://192.0.2.1:443'
+        use_ssl: true
 ```
 
 ## Fresh local catalog
@@ -228,7 +230,7 @@ Catalog batches and WMI operations commit independently. A failure can leave
 a partially configured server. Review completed steps and recover the affected
 databases before retrying. No automatic cleanup drops a partially created catalog.
 Schedule a controlled report service restart after configuration. Check
-`configuration.initialized` and verify the portal after restart. A verified
+`item.state.configuration.initialized` and verify the portal after restart. A verified
 binding alone does not establish service readiness.
 
 ```powershell
@@ -238,11 +240,15 @@ salt-call --local win_mssql_reporting.info SSRS configuration=True
 
 ## Interpreting Reporting Services results
 
-For the same `name` (SSRS or PBIRS), pass only nonempty `settings` as keyword
-arguments, not the full inventory. For example, take `settings` from
+Use `item.id.name` (SSRS or PBIRS) on the same Minion. Local products have
+`scope: {}`. An absent installation returns `exists: false, item: null`;
+a failed read does not prove absence. Keep the native observations under
+`item.state` separate from the nonempty `item.settings` mapping passed as
+one `settings` argument. Omit unmanaged fields. Nulls, unknown keys and
+empty requests are refused. For example, take `item.settings` from
 `win_mssql_reporting.info` with `configuration=True` and compare it with
 `win_mssql_reporting.manage` using `test=True`. With unchanged inputs this
-returns `result: true`, `changes: {}`. The equivalent web projection from
+returns `result: true`, `status: noop`, `changes: {}`. The equivalent web projection from
 `win_mssql_rs_web.info` also excludes empty directories, empty URL sets,
 consent and `secure_connection_level` (an integer, not a Boolean policy).
 `win_mssql_rs_identity.info` projects matching service names, a nonempty
@@ -259,8 +265,16 @@ Catalog `script_inputs.DatabaseName` and `ServerVersion` retain native WMI
 spelling. A binding comparison marks HTTP.sys ownership unknown and warns
 about another application's HTTPS reservation on that port. It cannot prove TLS.
 
-On setup, web or binding failure, `progress.completed` contains only verified
-steps. `acknowledged` records method responses or batch counts, not proof of
+Execution previews return `result: true`, `status: planned`, `changes: {}`
+and `plan` with old/new values when drift exists. Only the State maps this
+to `result: null` with the plan in `changes`. Verified writes return `applied`.
+Setup media, edition, license and catalog selectors stay flat: they are
+creation inputs, not update settings. `requested_edition` is not verified.
+Web `operations` lists proposed or verified methods, separate from field deltas.
+
+On setup, web or binding failure, inspect `error.code` and `error.stage`.
+`partial` carries only verified fields in `changes`; `uncertain` indicates
+an unverified outcome. `acknowledged` records method responses or batch counts, not proof of
 registration, binding or permissions. `readback: unknown` means inspect first;
 never automatically retry. Unattended removal also passes its readback through
 the state. `activation.target` distinguishes `windows` from `service`;

@@ -21,8 +21,8 @@ def test_absent_without_media_or_edition_reads():
         local, "value", return_value=None
     ):
         data = api.inventory("pbirs")
-        assert data["result"] is True and data["installed"] is False
-        assert data["name"] == "PBIRS" and data["edition"] is None
+        assert data["result"] is True and data["exists"] is False and data["item"] is None
+        assert data["metadata"]["name"] == "PBIRS" and data["metadata"]["edition"] is None
 
 
 def _registered_version(monkeypatch, version):
@@ -51,8 +51,8 @@ def installed(monkeypatch):
 def test_edition_is_product_specific_and_local(installed, name, code, edition):
     installed.return_value.stdout = json.dumps(code).encode()
     result = api.inventory(name)
-    assert result["result"] is True and result["edition"] == edition
-    assert result["edition_id"] == code
+    assert result["result"] is True and result["item"]["state"]["edition"] == edition
+    assert result["item"]["state"]["edition_id"] == code
     args, kwargs = installed.call_args
     assert kwargs["timeout"] <= 30
     assert json.loads(kwargs["input"]) == {"name": name, "major": 15}
@@ -65,7 +65,7 @@ def test_edition_is_product_specific_and_local(installed, name, code, edition):
 def test_bad_or_wrong_product_edition_is_not_absence(installed, bad):
     installed.return_value.stdout = bad
     result = api.inventory("SSRS")
-    assert not result["result"] and result["installed"] and "secret" not in str(result)
+    assert not result["result"] and result["metadata"]["installed"] and "secret" not in str(result)
 
 
 def test_provider_error_is_not_returned(installed):
