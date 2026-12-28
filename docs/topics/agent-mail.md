@@ -46,3 +46,12 @@ exclusive change window: registry changes are not transactional. Inspect
 is restarted. `restart_required` indicates the impact of this operation, not
 whether an earlier change is still pending. Matching settings return success
 without writes and do not prove that the running Agent has reloaded them.
+
+Use `info.settings` with `manage(**settings, test=True)` on the same instance.
+A stale or incomplete binding has null settings. `phase` identifies the stage
+and `outcome` distinguishes `planned`, `applied`, `noop`, `failed`, `partial`
+and `uncertain`. On a failed verification, `changes` contains only requested
+values confirmed by readback with matching profile IDs. `activation` is
+`restart_after_apply` for a plan, `restart_required` for verified changes,
+`inspect` after a possibly partial write and `unknown` otherwise. Do not
+restart on a failure just because `restart_required` is true.

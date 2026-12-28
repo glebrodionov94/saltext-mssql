@@ -66,12 +66,13 @@ def test_rotation_is_explicit_and_verifies_identity(db, port):
     args = dict(_CONFIG, **_AUTH, tcp_port=port, update_password=True)
     db.data(_ACCOUNT, _PROFILE, [_LINK])
     preview = api.manage(**args, test=True)
-    assert preview["result"] is None and preview["changes"]["password_updated"]
+    assert preview["result"] is None and preview["changes"]["password_rotation"] == "planned"
     db.cursor.execute.assert_not_called()
     db.data(_ACCOUNT, _PROFILE, [_LINK])
     db.data(dict(_ACCOUNT, port=port), _PROFILE, [_LINK])
     applied = api.manage(**args, confirm=True)
-    assert applied["result"] is True and applied["changes"] == preview["changes"]
+    assert applied["result"] is True
+    assert applied["changes"] == dict(preview["changes"], password_rotation="submitted")
     _private(applied)
     (sql, params), = db.commands()
     assert "update_account_sp" in sql and _AUTH["password"] in params
@@ -232,7 +233,8 @@ def test_sql2019_authenticated_rotation_and_default_promotion_pin_existing_ids(d
     db.data(*existing, [_PUBLIC])
     db.data(*existing, promoted)
     applied = state.managed(**args, update_password=True)
-    assert applied["result"] is True and applied["changes"] == preview["changes"]
+    assert applied["result"] is True
+    assert applied["changes"] == dict(preview["changes"], password_rotation="submitted")
     _private(applied)
     db.data(*existing, promoted)
     repeat = state.managed(**args)
@@ -272,3 +274,48 @@ def test_binding_drift_during_authenticated_rotation_rolls_back(db):
     db.conn.rollback.assert_called_once()
     db.conn.commit.assert_not_called()
     _private(response)
+
+
+@pytest.mark.parametrize('field,value', [
+    ('tcp_port', 0), ('enable_ssl', False), ('email_address', ''), ('logging_level', 'normal'),
+    ('description', ''), ('profile_description', ''), ('use_default_credentials', False),
+    ('mail_server_name', 'host'), ('reply_to_address', ''), ('display_name', 'ops'),
+])
+def test_absent_rejects_settings_before_connection(db, field, value):
+    db.existing()
+    result = api.manage('Ops', 'Alerts', ensure='absent', allow_drop=True, confirm=True,
+                        **{field: value})
+    assert result['result'] is False
+    db.connect.assert_not_called()
+
+
+def test_pair_settings_roundtrip(db):
+    for _ in range(3):
+        db.data(dict(baseline._ACCOUNT, description='account'),
+                dict(_PROFILE, description='profile'), [_LINK])
+    settings = api.info('Ops', 'Alerts')['settings']
+    assert settings['profile_description'] == 'profile'
+    assert settings['account_description'] == 'account'
+    assert settings['tcp_port'] == 25 and 'logging_level' not in settings
+    assert api.manage('Ops', 'Alerts', test=True, **settings)['changes'] == {}
+    assert state.managed('Ops', 'Alerts', **settings)['result'] is True
+    assert not db.commands()
+
+
+def test_split_description_preserves_account_and_repeats(db):
+    account = dict(baseline._ACCOUNT, description="account")
+    profile = dict(_PROFILE, description="profile")
+    db.data(account, _PROFILE, [_LINK])
+    db.data(account, profile, [_LINK])
+    db.data(account, profile, [_LINK])
+    result = state.managed(**_CONFIG, profile_description="profile")
+    assert result["result"] is True and set(result["changes"]) == {"profile"}
+    repeat = state.managed(**_CONFIG, profile_description="profile")
+    assert repeat["result"] is True and not repeat["changes"]
+    (command,) = db.commands()
+    assert "update_profile_sp" in command[0]
+
+
+def test_description_ambiguity_is_invalid(db):
+    assert api.manage(**_CONFIG, description="both", account_description="a", test=True)["result"] is False
+    db.connect.assert_not_called()

@@ -19,7 +19,18 @@ def managed(
     allow_replace=False,
     allow_drop=False,
 ):
-    """Manage the named fail-safe assignment. Replacement requires allow_replace=True."""
+    """Manage the named assignment. Replacement requires allow_replace=True.
+
+    Preview plans changes without writing. Matching name and mask return
+    success without changes; cached addresses and delivery are not verified.
+
+    .. code-block:: yaml
+
+        agent_fallback:
+          win_mssql_agent_failsafe.managed:
+            - name: DBA
+            - notification_method: NotifyEmail
+    """
     return _apply(
         name,
         __salt__["win_mssql_agent.manage_failsafe"],

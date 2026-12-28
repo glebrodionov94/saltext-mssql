@@ -31,6 +31,9 @@ def test_bulk_alerts(provider, count):
     ]
     rows = [dict(row, command="private", notification_message="private") for row in expected]
     query.side_effect = [CAPS, {"rows": rows}]
+    for row in expected:
+        key = "severity" if row["severity"] else "message_id"
+        row["settings"] = {key: row[key], "enabled": row["enabled"]}
     result = agent.alert_list()
     assert json.loads(json.dumps(result)) == {"result": True, "alerts": expected}
     connect.assert_called_once_with("MSSQLSERVER", {}, 10, "msdb")

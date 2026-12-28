@@ -148,7 +148,8 @@ def _remaining(start, timeout):
 def run(salt, pillar, source, database, instance_name, saltenv, encoding, timeout,
         source_hash, confirm, test):
     """Return only fixed diagnostics and metadata, never file or provider text."""
-    result = dict(result=False, sha256="", batches=0, comment="Invalid SQL file arguments.")
+    result = dict(result=False, sha256="", batches=0, batches_completed=0, phase="validate",
+                  outcome="failed", comment="Invalid SQL file arguments.")
     try:
         if (type(test) is not bool or type(confirm) is not bool
                 or type(timeout) is not int or not 1 <= timeout <= 86400
@@ -176,9 +177,10 @@ def run(salt, pillar, source, database, instance_name, saltenv, encoding, timeou
         batches = _batches(_decode(data, encoding))
         result["batches"] = len(batches)
         if test:
-            result.update(result=True, comment="SQL file parsed; no SQL executed.")
+            result.update(result=True, phase="preview", outcome="planned", comment="SQL file parsed; no SQL executed.")
             return result
         result["comment"] = "SQL session could not be opened; no batches submitted."
+        result["phase"] = "connect"
         start = monotonic()
         with closing(_connection.connect(instance_name, pillar, timeout, database)) as conn:
             for index, batch in enumerate(batches, 1):
@@ -189,11 +191,13 @@ def run(salt, pillar, source, database, instance_name, saltenv, encoding, timeou
                 # pyodbc copies the statement timeout at cursor creation.
                 conn.timeout = _remaining(start, timeout)
                 with closing(conn.cursor()) as cursor:
+                    result.update(phase="execute", outcome="uncertain")
                     cursor.execute(batch)
                     while cursor.nextset():
                         _remaining(start, timeout)
+                    result["batches_completed"] = index
                     _remaining(start, timeout)
     except Exception:
         return result
-    result.update(result=True, comment="SQL file executed successfully.")
+    result.update(result=True, phase="execute", outcome="applied", comment="SQL file executed successfully.")
     return result

@@ -19,6 +19,14 @@ install-admin-procedures:
 
 Direct calls with `confirm=True` execute each time. The state records success locally in the minion cache by instance, database and state name. A changed file runs again only with `run_on_change: true`. Cache loss can replay SQL; a restored database can still have an old marker. Protect the cache. Use independently idempotent scripts. A failure can leave completed batches committed. Inspect the database before clearing an uncertain marker; never blindly retry. `GO` separates batches on one session, preserving temporary tables and Agent tokens. The ODBC budget is not a hard process deadline.
 
+`phase` identifies validation, preview, connection or execution (`validate`,
+`preview`, `connect`, `execute`). `outcome` is `planned`, `applied`, `failed`
+before submission or `uncertain` after a possible submission. `batches` counts
+planned batches; `batches_completed` counts those whose ODBC results were
+fully drained. Neither counter proves commit or application-level success.
+For example, failure while draining batch two can leave one completed batch
+and an unknown second outcome. Inspect the database; do not replay automatically.
+
 ### Inspect the local file marker
 
 ```powershell
@@ -79,9 +87,9 @@ DSC, `sqlcmd` или оболочку. Это границы API, а не под
 на оператор, целые 1–86400. Отдельная проверка версии через `server_info`
 использует собственные лимиты 5 с. Это не общий дедлайн задания.
 Перед выполнением SQL модуль сверяет установленный тайм-аут оператора,
-а перед записью проверяет, что ODBC работает в режиме `autocommit`.
-При несовпадении запись не запускается. Модуль не переключает режим
-транзакции и не повторяет запрос после тайм-аута или отмены.
+а перед записью проверяет исходный `autocommit=True`, отключает его на
+выделенном соединении и проверяет новый режим. Без подтверждения режима
+запись не запускается. Нет повтора после тайм-аута или отмены.
 
 Поддерживается один оператор ASCII до 65536 байт с необязательной конечной
 `;`. Имена схемы, таблицы и столбцов — латинские буквы, цифры и `_`,
@@ -108,8 +116,8 @@ UTF-16 без NUL, в порядке маркеров. Без `GO`, коммен
   модуль проверяет ключ отдельно: в этом примере он выполняет
   `SELECT COUNT(*) AS value FROM dbo.Markers WHERE id = ?` с параметром `7`.
   Нужна ровно одна строка. При отсутствии ключа, дубликатах или ошибке
-  чтения модуль возвращает `ReadError` без записи. Проверка не блокирует
-  конкурентные изменения и не заменяет уникальное ограничение таблицы.
+  чтения модуль возвращает `ReadError` без записи. Предварительная проверка
+  не блокирует конкурентов и не заменяет уникальное ограничение таблицы.
 
 В отличие от `SqlScript` и `SqlScriptQuery` в DSC, где отсутствие результата
 Test (`$null`) означает соответствие, здесь нужен явный счётчик `1`.
@@ -158,9 +166,16 @@ reports-marker:
 Сначала выполните `state.apply` с `test=True`. Для фактического применения
 нужен логический `confirm: true`; для execution-функции — одновременно
 `test=False confirm=True`. При совпадении запись не выполняется. При нуле
-строк модуль вызывает `win_mssql.execute` один раз с подтверждением, затем
-заново выполняет Test через `win_mssql.query`. Это отдельные соединения,
-не единая транзакция. Для успеха Test должен найти одну строку, а Set —
+строк модуль открывает транзакцию и берёт эксклюзивную блокировку
+`sys.sp_getapplock` для всех ограниченных записей в этой базе (ожидание
+ограничено `statement_timeout`). Он повторяет проверку с `HOLDLOCK`, включая
+проверку ключа `UPDATE`. Если конкурент уже установил маркер, записи нет.
+Иначе Set выполняется один раз, с проверкой счётчика до фиксации. Эти
+внутренние проверки используют только сгенерированный запрос с параметрами
+от имени проверенного `saltext_mssql_reader` с последующим `REVERT`.
+Исходный Test до транзакции и повторное независимое чтение после фиксации
+выполняются через `win_mssql.query` с `WITH NO REVERT`.
+Для успеха Test должен найти одну строку, а Set —
 сообщить об одной затронутой строке либо вернуть `rowcount: -1` (число
 неизвестно). Ноль или несколько затронутых строк означают ошибку проверки,
 даже если повторное чтение обнаружило маркер.
@@ -168,6 +183,11 @@ reports-marker:
 Состояние возвращает только проверенный переход `compliant` от `false` к
 `true` или пустой `changes`; в предварительном просмотре оно никогда не
 сообщает о выполнении Set. При отказе возвращается `result: false`; после
-успешного Set без подтверждённого результата — также `changes: {set_executed: true}`.
+выполненного Set при неопределённом исходе — также `changes: {set_executed: true}`.
+Это свидетельство исполнения, не подтверждение фиксации. Если откат после
+ошибки проверки завершился без ошибки, State оставляет `changes` пустым.
+В execution поле `phase` указывает этап, `outcome` — `planned`, `noop`,
+`applied`, `failed` или `uncertain` (например, при ошибке фиксации,
+отката или контрольного чтения после фиксации).
 Ошибка драйвера или тайм-аут не доказывают откат. Проверьте запись вручную
 перед повтором: автоматического повтора или компенсации нет.

@@ -18,7 +18,7 @@ _ERRORS = {
     "UnsupportedEngine": "Cannot verify a supported local SQL Server engine",
     "ReadError": "Cannot verify the restricted marker count",
     "WriteError": "Write failed. Verify the outcome before retrying",
-    "VerificationError": "Write completed but marker could not be verified",
+    "VerificationError": "Statement executed; commit or marker uncertain. Inspect before retrying",
 }
 
 
@@ -92,6 +92,9 @@ def applied(name, database=None, test_sql=None, set_sql=None, test_parameters=No
             if kind == "VerificationError":
                 evidence = report.get("changes")
                 if test or not isinstance(evidence, dict) or evidence.get("set_executed") is not True:
+                    return ret
+                if report.get("outcome") == "failed":
+                    ret["comment"] = "Marker verification failed; rollback returned without error"
                     return ret
                 ret["changes"] = {"set_executed": True}
             ret["comment"] = _ERRORS.get(kind, ret["comment"])

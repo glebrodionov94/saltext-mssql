@@ -22,6 +22,23 @@ reads are not atomic and do not establish effective access.
 Addresses, descriptions and host names are visible in inventory and changes;
 keep secrets out of those fields.
 
+## Reusing settings
+
+For the linked `Ops` / `Alerts` pair, pass `info.settings` unchanged to
+`manage("Ops", "Alerts", **settings, test=True)` on the same instance.
+This mapping uses `reply_to_address`, `mail_server_name` and `tcp_port`;
+it excludes global `logging_level`, grants, identities and secrets. Null
+means no standalone projection (unlinked, external credentials or unsupported
+settings). For bulk inventory join accounts and profiles by the IDs in
+`links` before combining their `settings`; `external_credentials` reports
+presence only. Do not create new links by combining unrelated inventory rows.
+
+Use `account_description` and `profile_description` separately to preserve
+different descriptions. Omission preserves the corresponding value; `""`
+clears it. Alternatively, set `description` for both, never together with
+an individual description. `ensure=absent` rejects present-only settings
+before connecting, even with `allow_drop=True` or when both objects are absent.
+
 ## Preview and apply
 
 Both `managed` and `absent` return `result: true` and empty `changes` on a
@@ -56,7 +73,9 @@ With `update_password=False` (default), creation writes the password once.
 Changing only the supplied password does nothing on repeat. For rotation
 or an authenticated account setting change, preview and apply once with
 `update_password=True`, then reset it. Every such apply writes even if
-metadata matches. Verification covers the account settings and identity,
+metadata matches. Keep this flag out of persistent Pillar. For an existing
+account `changes.password_rotation` is `planned` in preview and `submitted`
+after the procedure and commit, not a password comparison. Verification covers the account settings and identity,
 not the stored password, TLS negotiation or delivery. For a public pair,
 include `public_profile: true` during rotation too. Preview first, then
 apply only if the expected account, grant and rotation changes are listed.

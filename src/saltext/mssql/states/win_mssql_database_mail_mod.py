@@ -17,7 +17,7 @@ def managed(
     display_name=None, reply_to_address=None, description=None, tcp_port=None,
     use_default_credentials=None, enable_ssl=None, logging_level=None,
     username=None, password=None, update_password=False,
-    public_profile=None, default_profile=None,
+    public_profile=None, default_profile=None, account_description=None, profile_description=None,
 ):
     """
     Manage a mail account and profile without sending mail.
@@ -25,6 +25,9 @@ def managed(
     Test mode previews changes. A matching pair returns success with no changes.
     For SMTP authentication supply username and password together over SSL.
     Set update_password=True only for deliberate rotation, then reset it.
+    Use account_description and profile_description independently, or description
+    for both. Rotation reports planned or submitted, never password equality.
+
     Public access requires public_profile=True; default_profile=True never
     replaces another public default. Shared pairs cannot opt in.
 
@@ -42,6 +45,7 @@ def managed(
         email_address=email_address, mail_server_name=mail_server_name, instance_name=instance_name,
         display_name=display_name, reply_to_address=reply_to_address, description=description,
         tcp_port=tcp_port, use_default_credentials=use_default_credentials, enable_ssl=enable_ssl,
+        account_description=account_description, profile_description=profile_description,
         logging_level=logging_level, username=username, password=password,
         update_password=update_password, public_profile=public_profile, default_profile=default_profile,
     )

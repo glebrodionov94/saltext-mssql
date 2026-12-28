@@ -11,12 +11,19 @@ def apply_agent_state(state_name, function, opts, ensure, allow_drop=False, **kw
         ret["comment"] = "Removing SQL Agent configuration requires allow_drop=True"
         return ret
     try:
-        preview = bool(opts.get("test"))
+        preview = opts.get("test", False)
+        if type(preview) is not bool or type(allow_drop) is not bool:
+            raise ValueError
         response = function(ensure=ensure, confirm=not preview, test=preview, **kwargs)
-        ret["result"] = response["result"]
+        status = response["result"]
+        if type(status) is not bool and not (status is None and preview):
+            raise ValueError
+        if not isinstance(response.get("changes"), dict):
+            raise ValueError
+        ret["result"] = status
         ret["comment"] = response.get("error") or response.get("comment", "")
         if ret["result"] is not False:
             ret["changes"] = response["changes"]
-    except Exception as exc:
-        ret.update(result=False, comment=str(exc))
+    except Exception:
+        ret.update(result=False, comment="SQL Agent operation failed; inspect before retrying.")
     return ret

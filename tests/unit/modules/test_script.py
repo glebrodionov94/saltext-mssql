@@ -31,6 +31,22 @@ def api(monkeypatch):
         "win_mssql.query": sql.query, "win_mssql.execute": sql.execute,
         "win_mssql.server_info": sql.server_info,
     }, raising=False)
+    monkeypatch.setattr(module, "__pillar__", {}, raising=False)
+    conn = sql.connect.return_value
+    conn.autocommit = True
+    cursor = conn.cursor.return_value
+    cursor.nextset.return_value = False
+    cursor.fetchmany.side_effect = [[(0,)], [(1,)], [(1,)]]
+
+    def record(statement, params=()):
+        if statement.lstrip().lower().startswith(("insert", "update")):
+            report = sql.execute(statement=statement, parameters=params, confirm=True, **TARGET)
+            if not report["result"]:
+                raise RuntimeError(report["error"])
+            cursor.rowcount = report["rowcount"]
+
+    cursor.execute.side_effect = record
+    monkeypatch.setattr(module._script, "connect", sql.connect, raising=False)
     return module, sql
 
 
@@ -99,10 +115,12 @@ def test_preview_write_verify_repeat(api):
     module, sql = api
     sql.query.side_effect = [row(0), row(0), row(1), row(1)]
     preview = module.apply(**OPTIONS)
-    assert preview == {"result": True, "changes": {"compliant": {"old": False, "new": True}}}
+    assert preview == {"result": True, "phase": "preview", "outcome": "planned",
+                       "changes": {"compliant": {"old": False, "new": True}}}
     sql.execute.assert_not_called()
-    assert module.apply(**OPTIONS, test=False, confirm=True) == preview
-    assert module.apply(**OPTIONS, test=False, confirm=True) == {"result": True, "changes": {}}
+    assert module.apply(**OPTIONS, test=False, confirm=True) == dict(preview, phase="verify", outcome="applied")
+    assert module.apply(**OPTIONS, test=False, confirm=True) == {"result": True, "changes": {},
+                                                               "phase": "read", "outcome": "noop"}
     sql.execute.assert_called_once_with(statement=WRITE, parameters=(7,), confirm=True, **TARGET)
     assert sql.query.call_args_list == [call(statement=READ, parameters=(7,), **TARGET)] * 4
 
@@ -179,11 +197,13 @@ def test_bound_update_has_a_one_row_limit(api, caplog):
     assert not sql.mock_calls
     sql.query.side_effect = [row(0), row(1), row(0), row(1), row(1), row(1)]
     preview = module.apply(**{**args, "test": True}, set_sql=update)
-    assert preview == {"result": True, "changes": {"compliant": {"old": False, "new": True}}}
+    assert preview == {"result": True, "phase": "preview", "outcome": "planned",
+                       "changes": {"compliant": {"old": False, "new": True}}}
     sql.execute.assert_not_called()
     result = module.apply(**args, set_sql=update)
-    assert result == preview
-    assert module.apply(**args, set_sql=update) == {"result": True, "changes": {}}
+    assert result == dict(preview, phase="verify", outcome="applied")
+    assert module.apply(**args, set_sql=update) == {"result": True, "changes": {},
+                                                               "phase": "read", "outcome": "noop"}
     assert sql.query.call_count == 6
     sql.execute.assert_called_once_with(statement=update, parameters=tuple(data), confirm=True,
                                        **TARGET)
@@ -282,9 +302,9 @@ def test_real_query_and_execute_with_recording_odbc(api, monkeypatch):
     module, sql = api
     monkeypatch.setitem(module.__salt__, "win_mssql.query", core.query)
     monkeypatch.setitem(module.__salt__, "win_mssql.execute", core.execute)
-    cursors = [MagicMock() for _ in range(3)]
+    cursors = [MagicMock() for _ in range(2)]
     sessions = []
-    for cursor, count in zip(cursors, (0, 0, 1)):
+    for cursor, count in zip(cursors, (0, 1)):
         cursor.nextset.return_value = None
         cursor.description = [("VALUE",)]
         cursor.rowcount = 1
@@ -294,19 +314,28 @@ def test_real_query_and_execute_with_recording_odbc(api, monkeypatch):
         session.cursor.return_value = cursor
         sessions.append(session)
     connect = Mock(side_effect=sessions)
-    monkeypatch.setattr(core, "_sql_connect", connect)
     monkeypatch.setattr(core, "_reader_connect", connect)
     args = dict(OPTIONS, test_sql=READ.upper(), set_sql=WRITE.upper())
     report = module.apply(**args, test=False, confirm=True)
     assert report["result"] is True
-    assert connect.call_args_list == [call("MSSQLSERVER", 5, "Reports")] * 3
-    for cursor in (cursors[0], cursors[2]):
+    assert connect.call_args_list == [call("MSSQLSERVER", 5, "Reports")] * 2
+    for cursor, session in zip(cursors, sessions):
         assert "WITH NO REVERT" in cursor.execute.call_args_list[0].args[0]
         statement, values = cursor.execute.call_args.args
         assert READ.upper() in statement and values == (7,)
-    cursors[1].execute.assert_called_once_with(WRITE.upper(), (7,))
-    for session in sessions:
         session.close.assert_called_once_with()
+    sql.connect.assert_called_once_with("MSSQLSERVER", {}, 5, "Reports", restricted_reader=True)
+    writer = sql.connect.return_value
+    assert writer.autocommit is False and writer.timeout == 30
+    setup, probe, write, verify = writer.cursor.return_value.execute.call_args_list
+    assert "sp_getapplock" in setup.args[0] and "Transaction" in setup.args[0]
+    for operation in (probe, verify):
+        statement, values = operation.args
+        assert "HOLDLOCK" in statement and "EXECUTE AS USER" in statement and "REVERT" in statement
+        assert "sys.database_permissions" in statement and values == ("Reports", 7)
+    assert write == call(WRITE.upper(), (7,))
+    writer.commit.assert_called_once_with()
+    writer.close.assert_called_once_with()
 
 
 @pytest.mark.parametrize("probe", [
@@ -332,7 +361,9 @@ def test_readback_cannot_override_contradictory_write_count(api, count):
     result = module.apply(**OPTIONS, test=False, confirm=True)
     assert result["result"] is False and result["error_type"] == "VerificationError"
     assert result["changes"] == {"set_executed": True}
-    assert sql.query.call_count == 2 and sql.execute.call_count == 1
+    assert sql.query.call_count == 1 and sql.execute.call_count == 1
+    sql.connect.return_value.rollback.assert_called_once()
+    sql.connect.return_value.commit.assert_not_called()
 
 
 def test_unknown_odbc_count_requires_matching_readback(api):
@@ -350,3 +381,72 @@ def test_control_separators_are_not_stripped_for_preview(api, options):
     result = module.apply(**{**OPTIONS, **options})
     assert result["result"] is False and result["error_type"] == "InvalidInput"
     assert not sql.mock_calls
+
+
+@pytest.mark.parametrize("stage", ["lock", "verification", "commit", "rollback"])
+def test_transaction_failure_has_no_replay(api, stage):
+    module, sql = api
+    sql.query.return_value = row(0)
+    conn = sql.connect.return_value
+    cursor = conn.cursor.return_value
+    if stage == "lock":
+        cursor.execute.side_effect = RuntimeError("private")
+    elif stage == "commit":
+        conn.commit.side_effect = RuntimeError("private")
+    else:
+        cursor.fetchmany.side_effect = [[(0,)], [(2,)]]
+        if stage == "rollback":
+            conn.rollback.side_effect = RuntimeError("private")
+    result = module.apply(**OPTIONS, test=False, confirm=True)
+    assert result["result"] is False and "private" not in str(result)
+    assert result["outcome"] == ("uncertain" if stage in ("commit", "rollback") else "failed")
+    assert sql.execute.call_count == (0 if stage == "lock" else 1)
+    conn.rollback.assert_called_once()
+    sql.query.assert_called_once()
+
+
+def test_two_clients_recheck_the_marker_after_lock(api):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Lock
+
+    module, sql = api
+    first_reads = Barrier(2)
+    lock = Lock()
+    writes = []
+    sessions = []
+
+    def query(**kwargs):
+        if not writes:
+            first_reads.wait(timeout=5)
+            return row(0)
+        return row(len(writes))
+
+    def connect(*args, **kwargs):
+        conn = Mock(autocommit=True)
+        sessions.append(conn)
+        cursor = conn.cursor.return_value
+        cursor.nextset.return_value = False
+        cursor.rowcount = 1
+
+        def execute(statement, params=()):
+            if "sp_getapplock" in statement:
+                assert lock.acquire(timeout=5)
+            elif "HOLDLOCK" in statement:
+                assert lock.locked()
+                cursor.fetchmany.return_value = [(len(writes),)]
+            elif statement == WRITE:
+                assert lock.locked()
+                writes.append(params)
+            else:
+                pytest.fail("Unexpected SQL")
+
+        cursor.execute.side_effect = execute
+        conn.commit.side_effect = conn.rollback.side_effect = lock.release
+        return conn
+
+    sql.connect.side_effect = connect
+    sql.query.side_effect = query
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: module.apply(**OPTIONS, test=False, confirm=True), range(2)))
+    assert sorted(result["outcome"] for result in results) == ["applied", "noop"]
+    assert writes == [(7,)] and len(sessions) == 2 and not lock.locked()

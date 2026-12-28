@@ -48,6 +48,24 @@ operator with a valid address, and an enabled alert. Only SQL events written to
 the Windows application log can trigger these alerts. These states do not
 configure Database Mail, enable Agent XPs, restart services or send test mail.
 
+## Reading settings
+
+For reads use `operator_info`, `alert_info`, `notification_info` and
+`failsafe_info`. The four `manage_*` functions reject `ensure=info`.
+For example, use the `name` and `settings` of the `IO825` entry from
+`alert_list` or `alert_info` with `manage_alert(name, **settings, test=True)`.
+The projection contains `enabled` and exactly one positive selector; the
+zero in the raw row is not an input. Null `settings` means unsupported,
+not an empty patch. `failsafe_info` similarly projects the method string
+in `failsafe.settings`; masks 3, 5 and 6 have no supported input spelling.
+Do not treat the string `"None"` (mask zero) as omission.
+
+`notification_info` distinguishes `alert_exists`, `operator_exists`,
+`email_enabled` and `exists` (any notification bit). For example, mask 2
+means a subscription exists without email. `pending` lists missing parents
+(`alert`, `operator`) on reads and conditional create previews. Removing
+an already absent email subscription needs no parent creation.
+
 ## State behavior
 
 - `win_mssql_agent_operator.present` preserves omitted `email_address` and
@@ -116,7 +134,11 @@ Fail-safe management requires sysadmin. It follows Microsoft's
 and [write](https://github.com/microsoft/sqlmanagementobjects/blob/main/src/Microsoft/SqlServer/Management/Smo/AlertSystemBase.cs)
 paths using the internal SQL Server procedures `xp_instance_regread` and
 `sp_MSsetalertinfo`. These interfaces can change between builds. The module
-checks for the setter before writing and reads back the name and mask.
+checks for the setter before writing and reads back **only the name and mask**.
+Changing an operator address alone does not rewrite the assignment. Cached
+addresses and delivery are not verified; check them on the target build.
+A missing operator blocks apply; if the assignment already matches but its
+operator is missing, preview fails rather than claiming an empty plan.
 Registry writes cannot be rolled back in a SQL transaction. Inspect the
 assignment after any verification failure.
 

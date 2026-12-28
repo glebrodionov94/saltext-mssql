@@ -29,11 +29,11 @@ _READ = {
     """,
     "notification": """
         SELECT a.name AS alert_name, o.name AS operator_name, n.notification_method
-        FROM dbo.sysalerts AS a WITH (HOLDLOCK)
-        CROSS JOIN dbo.sysoperators AS o WITH (HOLDLOCK)
+        FROM (VALUES (1)) AS seed(i)
+        LEFT JOIN dbo.sysalerts AS a WITH (HOLDLOCK) ON a.name = ?
+        LEFT JOIN dbo.sysoperators AS o WITH (HOLDLOCK) ON o.name = ?
         LEFT JOIN dbo.sysnotifications AS n WITH (HOLDLOCK)
           ON n.alert_id = a.id AND n.operator_id = o.id
-        WHERE a.name = ? AND o.name = ?
     """,
 }
 
@@ -49,18 +49,18 @@ def _validate(kind, keys, ensure, fields):
         _text(value, key, 128)
     operator = keys["name"] if kind == "operator" else keys.get("operator_name", "")
     if "%" in operator:
-        raise ValueError("Operator names cannot contain %")
+        raise _plans.AgentError("Operator names cannot contain %")
     if ensure not in ("info", "present", "absent"):
-        raise ValueError("ensure must be present or absent")
+        raise _plans.AgentError("ensure must be present or absent")
     if ensure != "present" and fields:
-        raise ValueError("Only present accepts resource properties")
+        raise _plans.AgentError("Only present accepts resource properties")
     if "enabled" in fields and not isinstance(fields["enabled"], bool):
-        raise ValueError("enabled must be a boolean")
+        raise _plans.AgentError("enabled must be a boolean")
     if kind == "operator" and "email_address" in fields:
         _text(fields["email_address"], "email_address", 100)
     if kind == "alert" and ensure == "present":
         if ("severity" in fields) == ("message_id" in fields):
-            raise ValueError("Specify exactly one of severity or message_id")
+            raise _plans.AgentError("Specify exactly one of severity or message_id")
         for key, maximum in (("severity", 25), ("message_id", 2147483647)):
             if key not in fields:
                 # Explicitly reset the old selector when switching alert type.
@@ -68,13 +68,13 @@ def _validate(kind, keys, ensure, fields):
                 continue
             value = fields[key]
             if type(value) is not int or not 1 <= value <= maximum:
-                raise ValueError(f"{key} must be an integer from 1 to {maximum}")
+                raise _plans.AgentError(f"{key} must be an integer from 1 to {maximum}")
 
 
 def _read(conn, kind, keys):
     rows = execute_query(conn, _READ[kind], tuple(keys.values()))["rows"]
     if len(rows) > 1:
-        raise RuntimeError(f"Ambiguous SQL Agent {kind} lookup")
+        raise _plans.AgentError(f"Ambiguous SQL Agent {kind} lookup")
     return rows[0] if rows else None
 
 
@@ -84,8 +84,8 @@ def _plan(kind, current, ensure, fields):
         old_mask = (current or {}).get("notification_method") or 0
         new_mask = old_mask | 1 if ensure == "present" else old_mask & ~1
         return {"notification_method": new_mask} if new_mask else None
-    if kind == "alert" and current and not (current["severity"] or current["message_id"]):
-        raise ValueError("Only SQL Server message and severity alerts can be managed")
+    if kind == "alert" and current and not _selector(current):
+        raise _plans.AgentError("Only SQL Server message and severity alerts can be managed")
     return fields if ensure == "present" else None
 
 
@@ -108,7 +108,7 @@ def _diff(kind, current, desired):
 
 def _check_write(conn, proc, caps):
     if caps["agent_xps"] != 1:
-        raise RuntimeError("SQL Server Agent XPs must be enabled before changes")
+        raise _plans.AgentError("SQL Server Agent XPs must be enabled before changes")
     if proc == "master.dbo.sp_MSsetalertinfo":
         # The fail-safe planner already checked sysadmin and the master procedure.
         return
@@ -119,10 +119,10 @@ def _check_write(conn, proc, caps):
         (proc,),
     )["rows"][0]
     if row["can_execute"] != 1:
-        raise PermissionError(f"EXECUTE permission required on msdb.{proc}")
+        raise _plans.AgentError(f"EXECUTE permission required on msdb.{proc}")
     if proc in ("dbo.sp_update_alert", "dbo.sp_update_notification", "dbo.sp_delete_notification"):
         if row["is_admin"] != 1:
-            raise PermissionError(f"sysadmin required for msdb.{proc}")
+            raise _plans.AgentError(f"sysadmin required for msdb.{proc}")
 
 
 def _execute(conn, proc, arguments):
@@ -158,45 +158,89 @@ class _RollbackUncertain(RuntimeError):
 
 
 def _failure(exc):
-    if isinstance(exc, ODBCError) and getattr(exc, "rollback_uncertain", False):
-        category = exc.classification or (exc.args[0] if len(exc.args) == 2 else None)
-        detail = f" ({category})" if category else ""
-        message = f"{exc}{detail}; rollback outcome uncertain"
-    else:
+    message = "SQL Agent procedure failed; check the target before retrying."
+    if isinstance(exc, (_plans.AgentError, _RollbackUncertain)):
         message = str(exc)
+    elif isinstance(exc, ODBCError):
+        message = "ODBC statement failed"
+        if exc.classification == "permission_denied":
+            message += " (permission_denied)"
+        elif len(exc.args) == 2 and exc.args[0] in ("HYT00", "HYT01", "S1T00", "HY008", "08001"):
+            message += f" ({exc.args[0]})"
+        if getattr(exc, "rollback_uncertain", False):
+            message += "; rollback outcome uncertain"
     return {"result": False, "changes": {}, "error": message}
+
+
+def _selector(row):
+    severity, message = row["severity"], row["message_id"]
+    if type(severity) is int and type(message) is int:
+        if 1 <= severity <= 25 and message == 0:
+            return "severity"
+        elif 1 <= message <= 2147483647 and severity == 0:
+            return "message_id"
+    return None
+
+
+def _alert(row):
+    key = _selector(row)
+    settings = None
+    if key and type(row["enabled"]) is bool:
+        settings = {key: row[key], "enabled": row["enabled"]}
+    return dict(name=row["name"], severity=row["severity"], message_id=row["message_id"],
+                enabled=row["enabled"], settings=settings)
+
+
+def _notification(row):
+    mask = row["notification_method"]
+    pending = [key for key in ("alert", "operator") if row[key + "_name"] is None]
+    if mask is not None and (pending or type(mask) is not int or mask < 0):
+        raise _plans.AgentError("Inconsistent notification metadata")
+    return dict(alert_exists="alert" not in pending, operator_exists="operator" not in pending,
+                email_enabled=bool((mask or 0) & 1), pending=pending)
 
 
 def _capabilities(conn):
     caps = execute_query(conn, _CAPABILITIES)["rows"][0]
     if (caps["major"] or 0) < 11 or caps["engine"] not in (2, 3):
-        raise RuntimeError("Requires SQL Server 2012+ with Agent support (no Express)")
+        raise _plans.AgentError("Requires SQL Server 2012+ with Agent support (no Express)")
     return caps
 
 
-def _run(kind, keys, instance_name, ensure="info", *, confirm=False, test=False, **options):
+_INFO = object()
+
+
+def _run(kind, keys, instance_name, ensure=_INFO, *, confirm=False, test=False, **options):
     try:
+        if ensure is _INFO:
+            ensure = "info"
+        elif ensure not in ("present", "absent"):
+            raise _plans.AgentError("Use a dedicated info function for reads")
         fields = {key: value for key, value in options.items() if value is not None}
         _validate(kind, keys, ensure, fields)
-        if not isinstance(test, bool):
-            raise ValueError("test must be a boolean")
+        if type(confirm) is not bool or type(test) is not bool:
+            raise _plans.AgentError("test and confirm must be booleans")
         if ensure != "info" and not test and confirm is not True:
-            raise ValueError("Changing SQL Server Agent requires confirm=True")
+            raise _plans.AgentError("Changing SQL Server Agent requires confirm=True")
         with closing(connect(instance_name, __pillar__, 10, "msdb")) as conn:
             caps = _capabilities(conn)
             if not test and ensure != "info":
                 # Preserve the resolved names and notification bits through verification.
                 conn.autocommit = False
             current = _read(conn, kind, keys)
+            meta = _notification(current) if kind == "notification" else {}
             exists = _exists(kind, current)
             if ensure == "info":
-                return {"result": True, "exists": exists, kind: current if exists else None}
+                if kind == "alert" and exists:
+                    current = _alert(current)
+                return {"result": True, "exists": exists, kind: current if exists else None, **meta}
             desired = _plan(kind, current, ensure, fields)
             changes = _diff(kind, current, desired)
             if not changes:
                 return {"result": True, "changes": {}, "comment": f"No {kind} changes required"}
-            if kind == "notification" and current is None and not test:
-                raise ValueError("The SQL Agent alert and operator must both exist")
+            if meta.get("pending") and not test:
+                return dict(result=False, changes={}, **meta,
+                            error="The SQL Agent alert and operator must both exist")
             action = "update" if exists else "add"
             if desired is None:
                 action = "delete"
@@ -204,15 +248,16 @@ def _run(kind, keys, instance_name, ensure="info", *, confirm=False, test=False,
             _check_write(conn, proc, caps)
             if test:
                 comment = f"Would {action} {kind}"
-                if kind == "notification" and current is None:
+                if meta.get("pending"):
                     comment += " once both the alert and operator exist"
-                return {"result": None, "changes": changes, "comment": comment}
+                return {"result": None, "changes": changes, "comment": comment, **meta}
             phase = "statement"
             try:
                 _execute(conn, proc, {**keys, **(desired or {})})
                 phase = "verification"
-                if _diff(kind, _read(conn, kind, keys), desired):
-                    raise RuntimeError(f"SQL Agent {kind} verification failed after {action}")
+                after = _read(conn, kind, keys)
+                if (kind == "notification" and _notification(after)["pending"]) or _diff(kind, after, desired):
+                    raise _plans.AgentError(f"SQL Agent {kind} verification failed after {action}")
                 phase = "commit"
                 conn.commit()
             except Exception as exc:
@@ -268,7 +313,7 @@ def manage_operator(
 
 def alert_info(name, instance_name="MSSQLSERVER"):
     """
-    Read a local SQL Agent alert.
+    Read an alert; settings is null for unsupported selectors.
 
     CLI Example:
 
@@ -313,7 +358,7 @@ def manage_alert(
 
 def notification_info(alert_name, operator_name, instance_name="MSSQLSERVER"):
     """
-    Read the notification method bitmask for one alert and operator.
+    Read the full mask, parent existence, pending parents and email_enabled.
 
     CLI Example:
 
@@ -335,6 +380,7 @@ def manage_email_notification(
 ):
     """
     Manage only the email bit of an alert subscription. Preserve pager and net send.
+    A conditional preview lists missing parents under pending.
 
     CLI Example:
 
@@ -359,7 +405,7 @@ def _apply_plan(conn, plan, planner, ensure, options):
             or after.pending
             or plan.attachment_schedule_id != after.attachment_schedule_id
         ):
-            raise RuntimeError("SQL Agent post-write verification failed")
+            raise _plans.AgentError("SQL Agent post-write verification failed")
         if transactional:
             phase = "commit"
             conn.commit()
@@ -372,19 +418,22 @@ def _apply_plan(conn, plan, planner, ensure, options):
 def _resource(planner, instance_name, ensure, confirm=False, test=False, **options):
     kind = planner.__name__
     try:
-        if ensure not in ("info", "present", "absent"):
-            raise ValueError("ensure must be present or absent")
-        if not isinstance(test, bool):
-            raise ValueError("test must be a boolean")
+        if ensure is _INFO:
+            ensure = "info"
+        elif ensure not in ("present", "absent"):
+            raise _plans.AgentError("ensure must be present or absent")
+        if type(confirm) is not bool or type(test) is not bool:
+            raise _plans.AgentError("test and confirm must be booleans")
         if ensure != "info" and not test and confirm is not True:
-            raise ValueError("Changing SQL Server Agent requires confirm=True")
+            raise _plans.AgentError("Changing SQL Server Agent requires confirm=True")
+        _plans.validate_failsafe(ensure, **options)
         with closing(connect(instance_name, __pillar__, 10, "msdb")) as conn:
             caps = _capabilities(conn)
             plan = planner(conn, ensure, **options)
             if ensure == "info":
                 return {"result": True, "exists": plan.current is not None, kind: plan.current}
-            if plan.pending and not test:
-                raise ValueError(plan.pending)
+            if plan.pending and (not test or not plan.changes):
+                return dict(result=False, changes={}, pending=["operator"], error=plan.pending)
             if not plan.changes and not plan.pending:
                 return {"result": True, "changes": {}, "comment": f"No {kind} changes required"}
             for proc, _ in plan.calls:
@@ -393,6 +442,7 @@ def _resource(planner, instance_name, ensure, confirm=False, test=False, **optio
                 return {
                     "result": None,
                     "changes": plan.changes,
+                    "pending": ["operator"] if plan.pending else [],
                     "comment": plan.pending or f"Would update SQL Agent {kind}",
                 }
             _apply_plan(conn, plan, planner, ensure, options)
@@ -403,7 +453,7 @@ def _resource(planner, instance_name, ensure, confirm=False, test=False, **optio
 
 def failsafe_info(instance_name="MSSQLSERVER"):
     """
-    Read the instance-wide fail-safe assignment and notification mask.
+    Read the assignment and mask. settings is null for unsupported masks.
 
     CLI Example:
 
@@ -414,7 +464,7 @@ def failsafe_info(instance_name="MSSQLSERVER"):
     return _resource(
         _plans.failsafe,
         instance_name,
-        "info",
+        _INFO,
     )
 
 
@@ -429,6 +479,7 @@ def manage_failsafe(
 ):
     """
     Manage the named fail-safe assignment. Replacement requires allow_replace=True.
+    Only the name and mask are verified, not cached operator addresses.
 
     CLI Example:
 
@@ -488,7 +539,7 @@ def alert_list(instance_name="MSSQLSERVER"):
     Return local SQL Agent alerts in ``alerts``, ordered by name and ID.
 
     Each entry has the ``alert_info`` fields: name, message_id, severity and
-    enabled. Requires SQL Server 2012+ with Agent support and SELECT on
+    enabled, plus settings (null for unsupported selectors). Requires SQL Server 2012+ with Agent support and SELECT on
     msdb.dbo.sysalerts. An empty list means no rows; a failed read returns
     ``result=False`` without inventory. No message text or commands are read.
 
@@ -510,11 +561,7 @@ def alert_list(instance_name="MSSQLSERVER"):
     try:
         with closing(connect(instance_name, __pillar__, 10, "msdb")) as conn:
             _capabilities(conn)
-            fields = ("name", "message_id", "severity", "enabled")
-            alerts = [
-                {field: row[field] for field in fields}
-                for row in execute_query(conn, sql)["rows"]
-            ]
+            alerts = [_alert(row) for row in execute_query(conn, sql)["rows"]]
         return {"result": True, "alerts": alerts}
     except Exception:
         return {"result": False, "error": "Cannot read Agent alerts; check msdb SELECT permissions"}

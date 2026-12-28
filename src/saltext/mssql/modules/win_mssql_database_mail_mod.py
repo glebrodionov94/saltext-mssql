@@ -25,6 +25,8 @@ def info(name, profile_name, instance_name="MSSQLSERVER"):
     """
     Return account and profile settings without SMTP credentials.
 
+    ``settings`` is reusable for a linked pair without external credentials,
+    otherwise null. It excludes grants and global logging.
     ``sequence_number`` is null without a link. ``public_profile`` and
     ``default_profile`` describe the direct public grant only; ``private_grants``
     reports other principals without naming them. Reads are not atomic.
@@ -48,6 +50,8 @@ def info(name, profile_name, instance_name="MSSQLSERVER"):
                 "other_profiles", "granted", "next_sequence", "logging_level",
             )
             return {"result": True, "enabled": status["enabled"], "broker": status["broker"],
+                    "settings": _mail.settings(current["account"], current["external_credentials"],
+                                               current["profile"]) if current["linked"] else None,
                     "sequence_number": current["associations"].get((current["account_id"], pid)),
                     "public_profile": (pid, 0) in grants,
                     "default_profile": grants.get((pid, 0), False),
@@ -79,7 +83,7 @@ def manage(
     description=None, tcp_port=None, use_default_credentials=None, enable_ssl=None,
     logging_level=None, allow_drop=False, confirm=False, test=False,
     username=None, password=None, update_password=False,
-    public_profile=None, default_profile=None,
+    public_profile=None, default_profile=None, account_description=None, profile_description=None,
 ):
     """
     Reconcile an account, its profile and membership in one msdb transaction.
@@ -88,6 +92,9 @@ def manage(
     requires confirm=True. Removal also requires allow_drop=True and a
     private, dedicated pair. Failures return result=False and empty changes;
     check the target after a provider failure before retrying.
+
+    Use account_description and profile_description independently, or description
+    for both. Rotation reports planned or submitted, never password equality.
 
     Supply username and password together only via protected inputs, never
     on the command line. SSL is required. Set update_password=True for a
@@ -103,6 +110,8 @@ def manage(
     try:
         _mail.text(name, "account")
         _mail.text(profile_name, "profile")
+        if type(confirm) is not bool or type(allow_drop) is not bool:
+            raise _mail.MailError("confirm and allow_drop must be booleans")
         if type(test) is not bool or not (test or confirm is True):
             raise _mail.MailError("Use test=True or confirm=True")
         if ensure not in ("present", "absent"):
@@ -112,9 +121,14 @@ def manage(
         _mail.validate_auth(ensure, username, password, update_password, use_default_credentials)
         _mail.access.validate(ensure, public_profile, default_profile, _mail.MailError)
         access = public_profile is True
+        if description is not None:
+            if account_description is not None or profile_description is not None:
+                raise _mail.MailError("Do not combine shared and individual descriptions")
+            account_description = profile_description = description
         args = (name, profile_name, ensure, email_address, mail_server_name, display_name,
-                reply_to_address, description, tcp_port, use_default_credentials, enable_ssl,
+                reply_to_address, account_description, tcp_port, use_default_credentials, enable_ssl,
                 logging_level)
+        _mail.validate_settings(*args[2:], profile_description)
         with closing(connect(instance_name, __pillar__, 15, "msdb")) as conn:
             status = _mail.capabilities(conn)
             if ensure == "present" and not all(status.values()):
@@ -128,7 +142,7 @@ def manage(
                 before = _mail.snapshot(conn, name, profile_name, username=username, access_requested=access)
                 plan = _mail.plan(before, *args, authenticated=username is not None,
                                   update_password=update_password, public_profile=public_profile,
-                                  default_profile=default_profile)
+                                  default_profile=default_profile, profile_description=profile_description)
                 if not plan.calls:
                     if not test:
                         conn.rollback()
@@ -141,6 +155,8 @@ def manage(
                 if not _mail.verified(before, after, plan.changes):
                     raise _mail.MailError("Database Mail verification failed")
                 conn.commit()
+                if "password_rotation" in plan.changes:
+                    plan.changes["password_rotation"] = "submitted"
                 return {"result": True, "changes": plan.changes, "comment": "Verified Database Mail settings"}
             except Exception:
                 if not test:
@@ -155,7 +171,7 @@ def _inventory_account(row):
         raise ValueError("Invalid SMTP port")
     if not row["name"] or not row["servername"] or not row["email_address"]:
         raise ValueError("Incomplete account")
-    return {
+    account = {
         "account_id": _mail._id(row, "account"),
         "name": row["name"],
         "email_address": row["email_address"],
@@ -168,6 +184,9 @@ def _inventory_account(row):
         "use_default_credentials": _mail._bit(row["use_default_credentials"]),
         "username_present": row["username"] not in (None, ""),
     }
+    account["external_credentials"] = account["username_present"]
+    account["settings"] = _mail.settings(account, account["external_credentials"])
+    return account
 
 
 def _inventory(conn):
@@ -187,6 +206,7 @@ def _inventory(conn):
         if pid in profiles or not row["name"]:
             raise ValueError("Duplicate or incomplete profile")
         profiles[pid] = dict(profile_id=pid, name=row["name"], description=row["description"] or "",
+                             settings={"profile_description": row["description"] or ""},
                              granted=False, public=False, public_default=False)
     links = {}
     for row in _mail._rows(conn, "EXEC dbo.sysmail_help_profileaccount_sp", "profile_id",
@@ -221,7 +241,8 @@ def list(instance_name="MSSQLSERVER"):
     Success returns ``result=True``, effective Database Mail XPs (``enabled``),
     msdb Service Broker (``broker``), ``accounts``, ``profiles``, delivery
     ``links`` (with sequence_number) and direct ``grants`` keyed by numeric IDs.
-    Accounts expose only ``username_present`` for SMTP logins. Profiles report
+    Account and profile settings use manage argument names. SMTP logins expose
+    presence only (``username_present`` and ``external_credentials``). Profiles report
     ``granted``, ``public`` and ``public_default``; effective access is not inferred.
 
     Requires sysadmin and SQL Server 2012 or later with Database Mail support.

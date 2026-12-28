@@ -79,7 +79,8 @@ class AgentGuardTests(unittest.TestCase):
         self.conn.commit.assert_not_called()
 
     def test_notification_mask_and_both_parents_locked_before_write(self):
-        self.rows = [{"notification_method": 6}, {"notification_method": 7}]
+        self.rows = [dict(alert_name="IO", operator_name="Ops", notification_method=mask)
+                     for mask in (6, 7)]
         result = agent.manage_email_notification("IO", "Ops", confirm=True)
         self.assertIs(result["result"], True, result)
         sql, autocommit = self.reads[0]
@@ -88,3 +89,57 @@ class AgentGuardTests(unittest.TestCase):
             self.assertIn(table + " WITH (HOLDLOCK)", sql)
         self.assertEqual(self.cursor.execute.call_args.args[1], ("IO", "Ops", 7))
         self.conn.commit.assert_called_once()
+
+    def test_redact_provider_and_loader_errors(self):
+        with patch.object(agent, "connect", side_effect=ValueError("synthetic-secret")):
+            self.assertNotIn("synthetic-secret", str(agent.manage_operator("Ops", test=True)))
+        with patch.dict(operator.__salt__, {"win_mssql_agent.manage_operator":
+                                           unittest.mock.Mock(side_effect=RuntimeError("synthetic-secret"))}):
+            result = operator.present("Ops")
+            self.assertIs(result["result"], False)
+            self.assertNotIn("synthetic-secret", str(result))
+
+    def test_strict_test_and_mutation_ensure(self):
+        self.opts["test"] = "false"
+        with patch.object(agent, "connect") as connect:
+            self.assertIs(operator.present("Ops")["result"], False)
+            for function, args in ((agent.manage_operator, ("Ops",)), (agent.manage_alert, ("IO",)),
+                                   (agent.manage_email_notification, ("IO", "Ops")),
+                                   (agent.manage_failsafe, ("Ops",))):
+                self.assertIs(function(*args, ensure="info")["result"], False)
+            connect.assert_not_called()
+
+    def test_parent_flags_and_pending(self):
+        missing = dict(alert_name="IO", operator_name=None, notification_method=None)
+        self.rows = [missing, missing, dict(missing, operator_name="Ops", notification_method=2)]
+        info = agent.notification_info("IO", "Ops")
+        self.assertTrue(info["alert_exists"])
+        self.assertFalse(info["operator_exists"] or info["email_enabled"] or info["exists"])
+        preview = agent.manage_email_notification("IO", "Ops", test=True)
+        self.assertEqual(preview["pending"], ["operator"])
+        info = agent.notification_info("IO", "Ops")
+        self.assertTrue(info["exists"] and info["operator_exists"])
+        self.assertFalse(info["email_enabled"])
+        self.cursor.execute.assert_not_called()
+
+    def test_alert_settings_roundtrip(self):
+        row = dict(name="IO", enabled=False, severity=0, message_id=825)
+        self.rows = [row, row, dict(row, message_id=0)]
+        settings = agent.alert_info("IO")["alert"]["settings"]
+        self.assertEqual(settings, dict(enabled=False, message_id=825))
+        self.assertEqual(agent.manage_alert("IO", **settings, test=True)["changes"], {})
+        self.assertIsNone(agent.alert_info("IO")["alert"]["settings"])
+        self.cursor.execute.assert_not_called()
+
+    def test_ambiguous_alert_is_not_managed(self):
+        self.rows = [dict(name="IO", severity=17, message_id=825, enabled=True)]
+        result = agent.manage_alert("IO", severity=17, test=True)
+        self.assertIs(result["result"], False)
+        self.cursor.execute.assert_not_called()
+
+    def test_pending_on_apply_refusal(self):
+        self.rows = [dict(alert_name=None, operator_name="Ops", notification_method=None)]
+        result = agent.manage_email_notification("IO", "Ops", confirm=True)
+        self.assertIs(result["result"], False)
+        self.assertEqual(result["pending"], ["alert"])
+        self.cursor.execute.assert_not_called()

@@ -37,7 +37,8 @@ def reads(api, monkeypatch, *rows, save=0):
 def test_info_uses_instance_registry_not_legacy_email_profile(agent, monkeypatch):
     api, conn = agent
     query = reads(api, monkeypatch, row(1, "Ops", 7, None, None))
-    assert api.info("DEV") == {"result": True, "enabled": True, "profile_name": "Ops",
+    assert api.info("DEV") == {"settings": dict(enabled=True, profile_name="Ops", save_in_sent_folder=False),
+                               "result": True, "enabled": True, "profile_name": "Ops",
                               "profile_exists": True, "save_in_sent_folder": False}
     api.connect.assert_called_once_with("DEV", {}, 10, "msdb")
     sql = query.call_args_list[0].args[1]
@@ -54,10 +55,12 @@ def test_preview_write_verify_repeat(agent, monkeypatch):
     after = row(1, "Ops", 7)
     query = reads(api, monkeypatch, before, before, after, after)
     preview = api.manage(True, "ops", test=True)
+    assert preview["outcome"] == "planned" and preview["activation"] == "restart_after_apply"
     assert preview["result"] is None and preview["restart_required"]
     cursor.execute.assert_not_called()
     applied = api.manage(True, "ops", confirm=True)
     assert applied["result"] and applied["changes"] == preview["changes"]
+    assert applied["activation"] == "restart_required" and applied["outcome"] == "applied"
     assert applied["restart_required"] and "Agent" in applied["comment"]
     assert api.manage(True, "ops", confirm=True)["changes"] == {}
     cursor.execute.assert_called_once()
@@ -75,6 +78,8 @@ def test_save_only_drift(agent, monkeypatch):
     item = row(1, "Ops", 7)
     reads(api, monkeypatch, item, item)
     result = api.manage(True, "Ops", save_in_sent_folder=True, confirm=True)
+    assert result["phase"] == "verify" and result["outcome"] == "uncertain"
+    assert result["activation"] == "inspect"
     assert not result["result"] and result["restart_required"]
     sql, _ = cursor.execute.call_args.args
     assert "@email_save_in_sent_folder" in sql and "databasemail" not in sql
@@ -141,6 +146,7 @@ def test_save_only_verified_and_repeat(agent, monkeypatch):
         "save_in_sent_folder": {"old": True, "new": False}
     }
     repeat = api.manage(True, "Ops", save_in_sent_folder=False, test=True)
+    assert repeat["outcome"] == "noop" and repeat["activation"] == "unknown"
     assert repeat["result"] and not repeat["restart_required"] and not repeat["changes"]
     cursor.execute.assert_called_once()
 
@@ -148,7 +154,8 @@ def test_save_only_verified_and_repeat(agent, monkeypatch):
 def test_no_write_without_prerequisites(agent, monkeypatch):
     api, conn = agent
     monkeypatch.setattr(api._mail, "capabilities", lambda _: {"enabled": False, "broker": True})
-    assert not api.manage(True, "Ops", confirm=True)["result"]
+    result = api.manage(True, "Ops", confirm=True)
+    assert result["result"] is False and result["outcome"] == "failed"
     conn.cursor.assert_not_called()
 
 
@@ -157,4 +164,26 @@ def test_unreadable_save_does_not_mean_false(agent, monkeypatch, value):
     api, conn = agent
     reads(api, monkeypatch, row(), save=value)
     assert api.manage(True, "Ops", confirm=True)["result"] is False
+    conn.cursor.assert_not_called()
+
+
+def test_readback_reports_confirmed_subset_only(agent, monkeypatch):
+    api, conn = agent
+    conn.cursor.return_value.nextset.return_value = False
+    reads(api, monkeypatch, row(), row(1, "Ops", 7))
+    result = api.manage(True, "Ops", save_in_sent_folder=True, confirm=True)
+    assert result["result"] is False and result["outcome"] == "partial"
+    assert result["activation"] == "inspect"
+    assert result["changes"] == {"enabled": {"old": False, "new": True},
+                                 "profile_name": {"old": None, "new": "Ops"}}
+    conn.cursor.return_value.execute.assert_called_once()
+
+
+def test_configured_settings_roundtrip(agent, monkeypatch):
+    api, conn = agent
+    reads(api, monkeypatch, row(1, "Ops", 7, None, None), row(1, "Ops", 7))
+    settings = api.info()["settings"]
+    assert settings == dict(enabled=True, profile_name="Ops", save_in_sent_folder=False)
+    result = api.manage(**settings, test=True)
+    assert result["outcome"] == "noop" and result["changes"] == {}
     conn.cursor.assert_not_called()

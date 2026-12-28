@@ -214,9 +214,61 @@ class Plan:
             self.calls.append((procedure, params))
 
 
+def validate_settings(ensure, email_address, mail_server_name, display_name, reply_to_address,
+                      description, tcp_port, use_default_credentials, enable_ssl, logging_level,
+                      profile_description):
+    if ensure == "absent":
+        if any(value is not None for value in (
+                email_address, mail_server_name, display_name, reply_to_address, description,
+                tcp_port, use_default_credentials, enable_ssl, logging_level, profile_description)):
+            raise MailError("Removal does not accept mail settings")
+        return
+    if profile_description not in (None, ""):
+        text(profile_description, "profile description", 256)
+    if logging_level is not None and (
+            not isinstance(logging_level, str) or logging_level.lower() not in _LEVELS):
+        raise MailError("logging_level must be Normal, Extended or Verbose")
+    _address(email_address)
+    if display_name is not None:
+        text(display_name, "display_name")
+    if reply_to_address is not None:
+        _address(reply_to_address)
+    if description is not None and description != "":
+        text(description, "description", 256)
+    if tcp_port is not None and (type(tcp_port) is not int or not 1 <= tcp_port <= 65535):
+        raise MailError("tcp_port must be an integer from 1 to 65535")
+    for value in (use_default_credentials, enable_ssl):
+        if value is not None and type(value) is not bool:
+            raise MailError("Authentication and TLS switches must be booleans")
+    if not re.fullmatch(r"[a-zA-Z0-9_.:-]+", text(mail_server_name, "mail_server_name")):
+        raise MailError("Invalid SMTP host")
+
+
+def settings(account, external, profile=None):
+    """Project only values the caller can submit without supplying secrets."""
+    if external or not account:
+        return None
+    result = dict(email_address=account["email_address"], mail_server_name=account["mailserver_name"],
+                  display_name=account["display_name"], reply_to_address=account["replyto_address"],
+                  tcp_port=account["port"], enable_ssl=account["enable_ssl"],
+                  use_default_credentials=account["use_default_credentials"],
+                  account_description=account["description"])
+    if profile:
+        result["profile_description"] = profile["description"]
+    try:
+        validate_settings("present", result["email_address"], result["mail_server_name"],
+                          result["display_name"], result["reply_to_address"], result["account_description"],
+                          result["tcp_port"], result["use_default_credentials"], result["enable_ssl"],
+                          None, result.get("profile_description"))
+    except MailError:
+        return None
+    return {key: value for key, value in result.items() if value is not None}
+
+
 def plan(current, name, profile_name, ensure, email_address, mail_server_name, display_name,
          reply_to_address, description, tcp_port, use_default_credentials, enable_ssl, logging_level,
-         authenticated=False, update_password=False, public_profile=None, default_profile=None):
+         authenticated=False, update_password=False, public_profile=None, default_profile=None,
+         profile_description=None):
     result = Plan()
     account, profile = current["account"], current["profile"]
     grant = access.reconcile(current, public_profile, default_profile, MailError)
@@ -246,26 +298,14 @@ def plan(current, name, profile_name, ensure, email_address, mail_server_name, d
             result.add("account", account, None, "delete_account", account_id=account_id)
         return result
 
-    if description is not None and description != "":
-        text(description, "description", 256)
-    if tcp_port is not None and (type(tcp_port) is not int or not 1 <= tcp_port <= 65535):
-        raise MailError("tcp_port must be an integer from 1 to 65535")
-    for value in (use_default_credentials, enable_ssl):
-        if value is not None and type(value) is not bool:
-            raise MailError("Authentication and TLS switches must be booleans")
-    if not re.fullmatch(r"[a-zA-Z0-9_.:-]+", text(mail_server_name, "mail_server_name")):
-        raise MailError("Invalid SMTP host")
     wanted = dict(account) if account else {
         "display_name": email_address, "replyto_address": email_address,
         "description": "", "port": 25, "use_default_credentials": False, "enable_ssl": True,
     }
-    wanted.update(email_address=_address(email_address), mailserver_name=mail_server_name)
+    wanted.update(email_address=email_address, mailserver_name=mail_server_name)
     optional = dict(port=tcp_port, enable_ssl=enable_ssl,
-                    use_default_credentials=use_default_credentials, description=description)
-    if display_name is not None:
-        optional["display_name"] = text(display_name, "display_name")
-    if reply_to_address is not None:
-        optional["replyto_address"] = _address(reply_to_address)
+                    use_default_credentials=use_default_credentials, description=description,
+                    display_name=display_name, replyto_address=reply_to_address)
     wanted.update({key: value for key, value in optional.items() if value is not None})
     if authenticated:
         if not wanted["enable_ssl"]:
@@ -275,12 +315,12 @@ def plan(current, name, profile_name, ensure, email_address, mail_server_name, d
         if account and wanted != account and not update_password:
             raise MailError("Authenticated account changes require explicit update_password=True")
         if account and update_password:
-            result.changes["password_updated"] = True
+            result.changes["password_rotation"] = "planned"
             if wanted == account:
                 result.calls.append(("update_account", dict(account_ref, **wanted)))
     result.add("account", account, wanted, "update_account" if account else "add_account",
                **account_ref, **wanted)
-    desired_profile = {"description": description if description is not None
+    desired_profile = {"description": profile_description if profile_description is not None
                        else (profile or {}).get("description", "")}
     result.add("profile", profile, desired_profile, "update_profile" if profile else "add_profile",
                **profile_ref, **desired_profile)
@@ -299,9 +339,7 @@ def plan(current, name, profile_name, ensure, email_address, mail_server_name, d
         result.add("default_profile", False if current["granted"] else None, grant, procedure,
                    **profile_ref, principal_name="public", is_default=grant)
     if logging_level is not None:
-        level = str(logging_level).lower()
-        if level not in _LEVELS:
-            raise MailError("logging_level must be Normal, Extended or Verbose")
+        level = logging_level.lower()
         result.add("logging_level", current["logging_level"], level, "configure",
                    parameter_name="LoggingLevel", parameter_value=_LEVELS[level])
     return result

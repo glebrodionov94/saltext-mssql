@@ -34,6 +34,7 @@ def test_preview(tmp_path, provider, encoding):
     for source in (str(path), "salt://db/trusted.SQL"):
         result = api.execute_file(source, test=True, saltenv="qa", source_hash=digest.upper())
         assert result["result"] is True and result["sha256"] == digest
+        assert result["outcome"] == "planned" and result["batches_completed"] == 0
         assert result["batches"] == 3 and result["comment"]
     cache.assert_called_once_with("salt://db/trusted.SQL", saltenv="qa")
     provider.assert_not_called()
@@ -110,6 +111,8 @@ def test_late_error(script, provider):
     cursor.nextset.side_effect = [False, RuntimeError("secret")]
     result = api.execute_file("C:/x.sql", confirm=True)
     assert result["result"] is False and "secret" not in str(result)
+    assert result["outcome"] == "uncertain" and result["batches_completed"] == 1
+    assert result["phase"] == "execute" and result["batches"] == 3
     assert "batch 2" in result["comment"] and "partial" in result["comment"]
     assert cursor.execute.call_count == 2
     provider.return_value.close.assert_called_once()

@@ -86,7 +86,7 @@ class AgentTests(unittest.TestCase):
         self.connect.assert_not_called()
 
     def test_info(self):
-        self.rows = [None, {"severity": 17}, {"notification_method": 2}]
+        self.rows = [None, dict(name="A", severity=17, message_id=0, enabled=True), {"alert_name": "A", "operator_name": "O", "notification_method": 2}]
         self.assertFalse(agent.operator_info("O")["exists"])
         self.assertEqual(agent.alert_info("A")["alert"]["severity"], 17)
         info = agent.notification_info("A", "O")
@@ -112,7 +112,8 @@ class AgentTests(unittest.TestCase):
 
     def test_preview_and_noop(self):
         self.opts["test"] = True
-        self.rows = [None, {"severity": 17, "message_id": 0}, None, None]
+        self.rows = [None, {"severity": 17, "message_id": 0}, None,
+                     dict(alert_name=None, operator_name=None, notification_method=None)]
         plan = alert.present("Sev17", severity=17)
         self.assertIsNone(plan["result"])
         self.assertEqual(plan["changes"]["alert"]["new"]["severity"], 17)
@@ -194,7 +195,7 @@ class AgentTests(unittest.TestCase):
         self.assert_write("delete_operator", {"name": "O"})
 
     def test_missing_operator_or_alert(self):
-        self.rows = [None, None]
+        self.rows = [dict(alert_name=None, operator_name=None, notification_method=None)] * 2
         self.assertIs(notification.email_present("A", "O")["result"], False)
         self.assertEqual(notification.email_absent("A", "O", allow_drop=True)["changes"], {})
         self.cursor.execute.assert_not_called()
@@ -205,7 +206,8 @@ class AgentTests(unittest.TestCase):
         ):
             with self.subTest(old=old):
                 self.conn.reset_mock()
-                self.rows = [{"notification_method": old}, {"notification_method": new}]
+                self.rows = [dict(alert_name="A", operator_name="O", notification_method=mask)
+                             for mask in (old, new)]
                 if new and new & 1:
                     result = notification.email_present("A", "O")
                 else:

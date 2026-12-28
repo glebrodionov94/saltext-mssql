@@ -122,3 +122,25 @@ class AgentFailsafeTests(unittest.TestCase):
         self.assertIn("sp_MSsetalertinfo", failsafe.managed("DBA")["comment"])
         self.assertIn("must exist", failsafe.managed("DBA")["comment"])
         self.cursor.execute.assert_not_called()
+
+    def test_failsafe_settings_roundtrip(self):
+        self.rows = [_ACCESS, _DBA, _ACCESS, _DBA, _OPERATOR, _ACCESS,
+                     dict(_DBA, notification_method=3)]
+        settings = agent.failsafe_info()["failsafe"]["settings"]
+        self.assertEqual(settings, {"notification_method": "NotifyEmail"})
+        self.assertEqual(agent.manage_failsafe("DBA", **settings, test=True)["changes"], {})
+        self.assertIsNone(agent.failsafe_info()["failsafe"]["settings"])
+        self.cursor.execute.assert_not_called()
+
+    def test_validate_method_before_connect(self):
+        for args in (dict(notification_method=3), dict(notification_method="unknown"),
+                     dict(allow_replace=1), dict(ensure="absent", notification_method="Pager")):
+            self.assertIs(agent.manage_failsafe("DBA", test=True, **args)["result"], False)
+        self.connect.assert_not_called()
+
+    def test_missing_operator_without_diff_is_not_a_valid_plan(self):
+        self.rows = [_ACCESS, _DBA, None]
+        result = agent.manage_failsafe("DBA", test=True)
+        self.assertIs(result["result"], False)
+        self.assertEqual(result["pending"], ["operator"])
+        self.cursor.execute.assert_not_called()

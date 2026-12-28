@@ -383,7 +383,7 @@ class DatabaseMailTests(unittest.TestCase):
         self.assertEqual(set(result), {
             "result", "enabled", "broker", "account", "profile", "external_credentials",
             "linked", "other_accounts", "other_profiles", "granted", "next_sequence",
-            "logging_level", "sequence_number", "public_profile", "default_profile", "private_grants",
+            "settings", "logging_level", "sequence_number", "public_profile", "default_profile", "private_grants",
         })
 
     def test_deferred_provider_failure_rolls_back_without_disclosure(self):

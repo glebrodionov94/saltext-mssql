@@ -6,9 +6,11 @@ import os
 import re
 import stat
 from collections.abc import Mapping
+from contextlib import closing
 from pathlib import Path
 
-from saltext.mssql.utils._query import failure
+from saltext.mssql.utils._connection import connect
+from saltext.mssql.utils._query import _PROOF, failure
 
 
 _NAME = r"[a-z_][a-z0-9_]{0,127}"
@@ -130,7 +132,7 @@ def _count(salt, target, statement, params):
 
 
 def run(salt, operation, instance, database, timeout, statement_timeout, read, params,
-        write=None, values=None, test=True, confirm=False):
+        write=None, values=None, test=True, confirm=False, pillar=None):
     try:
         target = _target(instance, database, timeout, statement_timeout)
         if type(test) is not bool or type(confirm) is not bool or (not test and not confirm):
@@ -163,23 +165,104 @@ def run(salt, operation, instance, database, timeout, statement_timeout, read, p
     except Exception:
         return failure("ReadError", "Cannot verify the restricted marker count.")
     if value == 1:
-        return {"result": True, "changes": {}}
+        return {"result": True, "changes": {}, "phase": "read", "outcome": "noop"}
     planned = {"compliant": {"old": False, "new": True}}
     if test:
-        return {"result": True, "changes": planned}
+        return {"result": True, "changes": planned, "phase": "preview", "outcome": "planned"}
+    return _apply(salt, target, pillar, read, params, marker, write, planned)
+
+
+# Serialize restricted writers in this database before taking range locks. No
+# caller SQL or marker values are included in the application lock resource.
+_LOCK = """
+SET XACT_ABORT ON;
+IF @@TRANCOUNT = 0 BEGIN TRANSACTION;
+DECLARE @rc int;
+EXEC @rc = sys.sp_getapplock @Resource = N'saltext-mssql:restricted-marker',
+    @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = ?;
+IF ISNULL(@rc, -1) < 0 THROW 50000, 'Marker lock unavailable', 1;
+"""
+
+
+def _locked_count(cursor, database, table, columns, params):
+    # This reversible switch surrounds generated SQL only. Never pass the
+    # caller's SELECT to a session that can revert to the writer. Both public
+    # preflight and independent post-commit read retain WITH NO REVERT.
+    source = ".".join(f"[{part}]" for part in table.split("."))
+    predicate = " AND ".join(f"[{column}] = ?" for column in columns)
+    statement = f"""
+        EXECUTE AS USER = 'saltext_mssql_reader';
+        IF USER_NAME() <> N'saltext_mssql_reader' OR DB_NAME() <> ?
+           OR NOT EXISTS ({_PROOF}) THROW 50000, 'Reader unavailable', 1;
+        SELECT COUNT(*) AS value FROM {source} WITH (HOLDLOCK) WHERE {predicate};
+        REVERT;
+    """
+    cursor.execute(statement, (database, *params))
+    (row,) = cursor.fetchmany(2)
+    (value,) = row
+    if cursor.nextset() or type(value) is not int or value not in (0, 1):
+        raise ValueError
+    return value
+
+
+def _apply(salt, target, pillar, read, params, marker, write, planned):
+    database = target["database"]
+    table, columns = marker
+    phase = "connect"
+    executed = False
+    uncertain = False
     try:
-        report = salt["win_mssql.execute"](statement=write, parameters=values, confirm=True, **target)
-        if report.get("result") is not True:
+        with closing(connect(target["instance_name"], pillar, target["timeout"], database,
+                             restricted_reader=True)) as conn:
+            conn.timeout = target["statement_timeout"]
+            if (conn.autocommit is not True or type(conn.timeout) is not int
+                    or conn.timeout != target["statement_timeout"]):
+                raise ValueError
+            conn.autocommit = False
+            if conn.autocommit is not False:
+                raise ValueError
+            try:
+                with closing(conn.cursor()) as cursor:
+                    phase = "lock"
+                    cursor.execute(_LOCK, (target["statement_timeout"] * 1000,))
+                    if cursor.nextset():
+                        raise ValueError
+                    phase = "read"
+                    if _locked_count(cursor, database, table, columns, params):
+                        conn.rollback()
+                        return dict(result=True, changes={}, phase=phase, outcome="noop")
+                    if write.lstrip().lower().startswith("update"):
+                        if not _locked_count(cursor, database, table, columns[1:], params[1:]):
+                            raise ValueError
+                    phase = "write"
+                    cursor.execute(write, params)
+                    affected = cursor.rowcount
+                    while cursor.nextset():
+                        pass
+                    executed = True
+                    phase = "verify"
+                    if (_locked_count(cursor, database, table, columns, params) != 1
+                            or type(affected) is not int or affected not in (-1, 1)):
+                        raise ValueError
+                phase = "commit"
+                uncertain = True
+                conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    uncertain = True
+                raise
+        phase = "verify"
+        if _count(salt, target, read, params) != 1:
             raise ValueError
     except Exception:
-        return failure("WriteError", "Write failed. Verify the outcome before retrying.")
-    try:
-        verified = _count(salt, target, read, params)
-        affected = report.get("rowcount")
-        # -1 is ODBC's unknown count, not a reported zero-row update.
-        if verified != 1 or type(affected) is not int or affected not in (-1, 1):
-            raise ValueError
-    except Exception:
-        error = failure("VerificationError", "Write completed but marker could not be verified.")
-        return {**error, "changes": {"set_executed": True}}
-    return {"result": True, "changes": planned}
+        if executed:
+            error = failure("VerificationError", "Cannot confirm the marker. Inspect before retrying.")
+            error["changes"] = {"set_executed": True}
+        elif phase in ("read", "connect", "lock"):
+            error = failure("ReadError", "Cannot lock or verify the restricted marker count.")
+        else:
+            error = failure("WriteError", "Write failed. Verify the outcome before retrying.")
+        return dict(error, phase=phase, outcome="uncertain" if uncertain else "failed")
+    return dict(result=True, changes=planned, phase=phase, outcome="applied")

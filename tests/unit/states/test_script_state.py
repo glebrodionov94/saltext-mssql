@@ -95,3 +95,12 @@ def test_verification_failure_requires_explicit_evidence(state, result, changes)
     ret = module.applied("marker", confirm=True, **OPTIONS)
     assert ret["result"] is False and ret["changes"] == {}
     assert "completed" not in ret["comment"]
+
+
+def test_rolled_back_statement_does_not_trigger_onchanges(state):
+    module, apply = state
+    apply.return_value = {"result": False, "error_type": "VerificationError", "outcome": "failed",
+                          "changes": {"set_executed": True}}
+    result = module.applied("marker", confirm=True, **OPTIONS)
+    assert result["result"] is False and result["changes"] == {}
+    assert "rollback" in result["comment"]
