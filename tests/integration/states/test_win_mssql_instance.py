@@ -55,8 +55,8 @@ class InstanceIntegrationTests(unittest.TestCase):
         before = api.trace_flags(_INSTANCE)
         self.assertTrue(before["result"], before)
         self.opts["test"] = True
-        preview = trace.managed(_INSTANCE, include=[3226])
-        self.assertIs(preview["result"], True if 3226 in before["flags"] else None, preview)
+        preview = trace.managed(self.name, settings={"include": [3226]}, instance_name=_INSTANCE)
+        self.assertIs(preview["result"], True if 3226 in before["item"]["state"]["flags"] else None, preview)
         self.assertEqual(before, api.trace_flags(_INSTANCE))
 
     def test_directory_preview_only(self):
@@ -72,10 +72,11 @@ class InstanceIntegrationTests(unittest.TestCase):
     def test_alias_lifecycle(self):
         before = api.alias_info(self.name)
         self.assertTrue(before["result"], before)
-        self.assertTrue(all(value is None for value in before["views"].values()))
+        self.assertIs(before["exists"], False)
+        self.assertIsNone(before["item"])
         self.addCleanup(self._cleanup, alias)
-        self._apply(alias.present, server_name="sql-test.invalid", tcp_port=1433)
-        self._apply(alias.present, server_name="sql-test.invalid", protocol="NP")
+        self._apply(alias.present, settings={"server_name": "sql-test.invalid", "tcp_port": 1433})
+        self._apply(alias.present, settings={"server_name": "sql-test.invalid", "protocol": "NP"})
 
     @unittest.skipUnless(_MAIL, "Allow temporary private Database Mail objects")
     def test_mail_lifecycle(self):

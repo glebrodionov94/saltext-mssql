@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from saltext.mssql.modules import win_mssql_configuration_mod as cfg
 from saltext.mssql.states import win_mssql_configuration_mod as state
 
 MIN = "min server memory (MB)"
@@ -30,11 +31,12 @@ def catalog(monkeypatch):
         target["value"] = value
         if target["is_dynamic"]:
             target["value_in_use"] = value
-        return {"result": True, "changes": changes, "pending_restart": not target["is_dynamic"]}
+        return {"status": "applied", "result": True, "changes": changes, "pending_restart": not target["is_dynamic"]}
 
     write = Mock(side_effect=apply)
-    monkeypatch.setattr(state, "__salt__", {"win_mssql_configuration.options": read,
-                                           "win_mssql_configuration.set_option": write}, raising=False)
+    monkeypatch.setattr(cfg, "_options", read)
+    monkeypatch.setattr(cfg, "set_option", write)
+    monkeypatch.setattr(state, "__salt__", {"win_mssql_configuration.settings": cfg.settings}, raising=False)
     monkeypatch.setattr(state, "__opts__", {"test": False}, raising=False)
     return rows, read, write
 
@@ -141,8 +143,8 @@ def test_read_errors(catalog, response):
 def test_partial_cleanup_failure(catalog):
     _, _, write = catalog
     write.side_effect = [
-        {"result": True, "changes": {"value": {"old": 5, "new": 6}}},
-        {"result": False, "error": "secret", "manual_intervention_required": True,
+        {"status": "applied", "result": True, "changes": {"value": {"old": 5, "new": 6}}},
+        {"status": "partial", "result": False, "error": "secret", "manual_intervention_required": True,
          "name": FLAG, "value": 1, "value_in_use": 1, "is_dynamic": True, "cleanup_error": "secret",
          "changes": {"value": {"old": 0, "new": 1}}},
     ]

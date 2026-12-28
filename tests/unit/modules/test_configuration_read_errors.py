@@ -23,7 +23,7 @@ def test_provider_error_is_private(monkeypatch, operation, stage):
     monkeypatch.setattr(cfg, "execute_query", query)
     if operation == "guard":
         info = {"result": True, "exists": True, "option": _option(TARGET)}
-        monkeypatch.setattr(cfg, "option_info", Mock(return_value=info))
+        monkeypatch.setattr(cfg, "_read_option", Mock(return_value=info))
     if operation in ("set_option", "guard"):
         result = cfg.set_option(TARGET, 1, confirm=True)
     elif operation == "options":
@@ -45,10 +45,9 @@ def _option(name, active=0, advanced=False):
 
 def _loader(monkeypatch, reader, preview):
     writer = Mock()
-    monkeypatch.setattr(state, "__salt__", {
-        "win_mssql_configuration.option_info": reader,
-        "win_mssql_configuration.set_option": writer,
-    }, raising=False)
+    monkeypatch.setattr(cfg, "_read_option", reader)
+    monkeypatch.setattr(cfg, "_write", writer)
+    monkeypatch.setattr(state, "__salt__", {"win_mssql_configuration.set_option": cfg.set_option}, raising=False)
     monkeypatch.setattr(state, "__opts__", {"test": preview}, raising=False)
     return writer
 
@@ -76,9 +75,9 @@ def test_pending_configuration_is_not_a_read_error(monkeypatch, preview):
     monkeypatch.setattr(cfg, "__pillar__", {}, raising=False)
     monkeypatch.setattr(cfg, "connect", Mock(return_value=conn))
     monkeypatch.setattr(cfg, "execute_query", Mock(return_value={"rows": rows}))
-    writer = _loader(monkeypatch, cfg.option_info, preview)
+    writer = _loader(monkeypatch, cfg._read_option, preview)
     assert cfg.option_info(TARGET)["pending_options"] == {"other": (0, 1)}
-    assert "other" in cfg.set_option(TARGET, 1, confirm=True)["error"]
+    assert "other" in cfg.set_option(TARGET, 1, confirm=True)["error"]["message"]
     result = state.managed(TARGET, 1)
     assert result["result"] is False and not result["changes"]
     assert "other" in result["comment"]

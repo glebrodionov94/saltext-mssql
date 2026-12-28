@@ -1,6 +1,6 @@
 """Manage SQL Server startup trace flags without restarting the service."""
 
-from saltext.mssql.utils._instance_state import apply as _apply
+from saltext.mssql.utils._instance_operation import apply as _apply
 
 __virtualname__ = "win_mssql_trace_flag"
 _FUNCTION = "win_mssql_instance.manage_trace_flags"
@@ -12,8 +12,8 @@ def __virtual__():
     return __virtualname__
 
 
-def managed(name, flags=None, include=None, exclude=None, clear_all=False, allow_remove=False):
-    """Use the local instance name. Choose flags, include/exclude or clear_all.
+def managed(name, settings, instance_name="MSSQLSERVER", allow_remove=False):
+    """Use instance_name, not the state ID. Choose flags, include/exclude or clear_all.
     Use unique integers 1..2147483647. Removal requires allow_remove=True.
     Preview and already matching sets do not write.
 
@@ -21,10 +21,10 @@ def managed(name, flags=None, include=None, exclude=None, clear_all=False, allow
 
         trace_backup:
           win_mssql_trace_flag.managed:
-            - name: MSSQLSERVER
-            - include: [3226]
+            - instance_name: MSSQLSERVER
+            - settings: {include: [3226]}
     """
     return _apply(
-        name, __salt__[_FUNCTION], __opts__, instance_name=name, flags=flags, include=include,
-        exclude=exclude, clear_all=clear_all, allow_remove=allow_remove,
+        name, __salt__[_FUNCTION], __opts__, instance_name=instance_name,
+        settings=settings, allow_remove=allow_remove,
     )

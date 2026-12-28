@@ -2,6 +2,8 @@
 
 import re
 
+from saltext.mssql.utils._connection import _local_server
+
 FLAG = "show advanced options"
 READ_ERROR = "Cannot read SQL Server configuration"
 
@@ -40,7 +42,15 @@ def catalog(rows):
 
 def verified_delta(result, name, desired):
     """Accept failure progress only for a verified target plus failed cleanup."""
+    if result.get("status") not in ("applied", "partial", "noop"):
+        if result.get("result") is True:
+            raise Refusal("Invalid configuration receipt")
+        return {}
     delta = result.get("changes")
+    if (result["status"] == "noop") != (delta == {}) or (
+        result.get("result") is not (result["status"] != "partial")
+    ):
+        raise Refusal("Invalid configuration receipt")
     if result.get("result") is not True:
         if (result.get("result") is not False or not result.get("cleanup_error")
                 or result.get("name", "").casefold() != name.casefold()
@@ -63,10 +73,7 @@ def verified_delta(result, name, desired):
 
 
 def validate_value(option, value):
-    if isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value):
-        value = int(value)
-    if type(value) is not int:
-        raise Refusal("SQL Server configuration requires an integer")
+    value = integer(value)
     if not option["minimum"] <= value <= option["maximum"]:
         raise Refusal(
             f"{option['name']} must be between {option['minimum']} and {option['maximum']}"
@@ -140,3 +147,47 @@ def read_plan(name, value, instance, reader):
     option = read(name, instance, reader)
     desired, changes, enable = plan(option, value, reader, instance)
     return option, desired, changes, enable
+
+
+def guard(instance, test, confirm):
+    if type(test) is not bool or type(confirm) is not bool or not (test or confirm):
+        raise Refusal("Use test=True or confirm=True")
+    try:
+        _local_server(instance)
+    except ValueError:
+        raise Refusal("Specify a local SQL instance_name") from None
+
+
+def integer(value):
+    if isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value):
+        try:
+            return int(value)
+        except ValueError:
+            pass
+    if type(value) is not int:
+        raise Refusal("SQL Server configuration requires an integer")
+    return value
+
+
+def item(row, instance):
+    name = row["name"]
+    settings = {}
+    if (row["minimum"] <= row["value"] <= row["maximum"]
+            and not (row["is_dynamic"] and pending_change(row))
+            and not (name.casefold() == "max server memory (mb)" and row["value"] == 0)):
+        settings[name] = row["value"]
+    return {"id": {"name": name}, "scope": {"instance_name": instance}, "settings": settings,
+            "state": {k: row[k] for k in ("minimum", "maximum", "is_dynamic", "is_advanced",
+                                          "value", "value_in_use")}}
+
+
+def option(reader, name, instance):
+    """Validate the public option selector before using it as a planner input."""
+    reply = reader(name, instance)
+    if reply["result"] is not True or reply["exists"] is not True:
+        raise Refusal(READ_ERROR)
+    target = reply["item"]
+    if target["scope"] != {"instance_name": instance} or not isinstance(reply["pending_options"], dict):
+        raise Refusal(READ_ERROR)
+    return {"result": True, "exists": True, "pending_options": reply["pending_options"],
+            "option": dict(target["state"], name=target["id"]["name"])}

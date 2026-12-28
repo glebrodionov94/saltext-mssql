@@ -2,6 +2,8 @@
 
 import pytest
 
+import saltext.mssql.modules.win_mssql_maxdop_mod as api
+from saltext.mssql.utils import _configuration
 import saltext.mssql.states.win_mssql_maxdop_mod as state
 
 
@@ -19,15 +21,16 @@ def server(monkeypatch):
         assert instance == "REPORTS"
         assert name in (_OPTION, "show advanced options")
         option = row.copy() if name == _OPTION else dict(row, name=name, value=1, value_in_use=1, is_advanced=False)
-        return {"result": True, "exists": True, "option": option, "pending_options": pending}
+        return {"result": True, "exists": True, "item": _configuration.item(option, instance), "pending_options": pending}
 
     def write(name, value, instance_name, confirm):
         writes.append((name, value, instance_name, confirm))
         changes = {"value": {"old": row["value"], "new": value}}
         row.update(value=value, value_in_use=value)
-        return {"result": True, "changes": changes, **row}
+        return {"status": "applied", "result": True, "changes": changes, **row}
 
-    monkeypatch.setattr(state, "__salt__", {
+    monkeypatch.setattr(state, "__salt__", {"win_mssql_maxdop.manage": api.manage}, raising=False)
+    monkeypatch.setattr(api, "__salt__", {
         "win_mssql_configuration.option_info": read,
         "win_mssql_configuration.set_option": write,
     }, raising=False)
@@ -39,7 +42,7 @@ def server(monkeypatch):
 def test_invalid_value_never_plans_or_writes(server, value):
     for preview in (True, False):
         state.__opts__["test"] = preview
-        ret = state.managed(value, "REPORTS")
+        ret = state.managed('REPORTS', {"value": value}, 'REPORTS')
         assert ret["result"] is False and ret["changes"] == {}
     assert not server[2]
 
@@ -49,31 +52,31 @@ def test_pending_configuration_blocks_preview_and_apply(server):
     pending["remote access"] = (0, 1)
     for preview in (True, False):
         state.__opts__["test"] = preview
-        assert state.managed(1, "REPORTS")["result"] is False
+        assert state.managed('REPORTS', {"value": 1}, 'REPORTS')["result"] is False
     pending.clear()
     row["value_in_use"] = 1
-    assert state.managed(4, "REPORTS")["result"] is False
+    assert state.managed('REPORTS', {"value": 4}, 'REPORTS')["result"] is False
     assert not writes
 
 
 def test_label_preview_apply_repeat_and_drift(server):
     row, _, writes = server
-    expected = {"max_degree_of_parallelism": {"old": 4, "new": 0}}
+    expected = {"value": {"old": 4, "new": 0}}
     state.__opts__["test"] = True
-    preview = state.managed(name="reset", value="0", instance_name="REPORTS")
+    preview = state.managed('reset', {"value": '0'}, 'REPORTS')
     assert preview["name"] == "reset" and preview["result"] is None
     assert preview["changes"] == expected and not writes
     state.__opts__["test"] = False
-    applied = state.managed("0", "REPORTS", name="reset")
+    applied = state.managed('reset', {"value": '0'}, 'REPORTS')
     assert applied["result"] is True and applied["changes"] == expected
     for preview_mode in (True, False):
         state.__opts__["test"] = preview_mode
-        repeat = state.managed(0, "REPORTS")
+        repeat = state.managed('REPORTS', {"value": 0}, 'REPORTS')
         assert repeat["result"] is True and repeat["changes"] == {}
         assert repeat["name"] == "REPORTS"
     assert writes == [(_OPTION, 0, "REPORTS", True)]
     row.update(value=4, value_in_use=4)
-    assert state.managed(0, "REPORTS")["changes"] == expected
+    assert state.managed('REPORTS', {"value": 0}, 'REPORTS')["changes"] == expected
     assert len(writes) == 2
 
 
@@ -81,15 +84,15 @@ def test_label_preview_apply_repeat_and_drift(server):
 def test_success_requires_verified_readback(server, field):
     row, _, writes = server
     key = "win_mssql_configuration.set_option"
-    write = state.__salt__[key]
+    write = api.__salt__[key]
 
     def stale(*args, **kwargs):
         result = write(*args, **kwargs)
         row[field] = 4
         return result
 
-    state.__salt__[key] = stale
-    ret = state.managed(1, "REPORTS")
+    api.__salt__[key] = stale
+    ret = state.managed('REPORTS', {"value": 1}, 'REPORTS')
     assert ret["result"] is False and ret["changes"] == {}
     assert len(writes) == 1
 
@@ -97,10 +100,10 @@ def test_success_requires_verified_readback(server, field):
 def test_provider_noop_does_not_report_planned_changes(server):
     def concurrent(*args, **kwargs):
         server[0].update(value=1, value_in_use=1)
-        return {"result": True, "changes": {}, **server[0]}
+        return {"status": "noop", "result": True, "changes": {}, **server[0]}
 
-    state.__salt__["win_mssql_configuration.set_option"] = concurrent
-    ret = state.managed(1, "REPORTS")
+    api.__salt__["win_mssql_configuration.set_option"] = concurrent
+    ret = state.managed('REPORTS', {"value": 1}, 'REPORTS')
     assert ret["result"] is True and ret["changes"] == {}
 
 
@@ -115,8 +118,8 @@ def test_failed_write_is_not_replayed_or_disclosed(server, raises):
             raise ValueError("provider secret")
         return {"result": False, "error": "provider secret", "manual_intervention_required": True}
 
-    state.__salt__["win_mssql_configuration.set_option"] = fail
-    ret = state.managed(1, "REPORTS")
+    api.__salt__["win_mssql_configuration.set_option"] = fail
+    ret = state.managed('REPORTS', {"value": 1}, 'REPORTS')
     assert ret["result"] is False and len(writes) == 1
     assert "provider secret" not in ret["comment"]
     if not raises:
@@ -132,14 +135,14 @@ def test_preview_apply_repeat_and_drift(server, mode, target):
         calls.append(instance_name)
         return _automatic_plan(row)
 
-    state.__salt__["win_mssql_sizing.plan"] = plan
+    api.__salt__["win_mssql_sizing.plan"] = plan
 
     def reconcile():
         if mode == "absent":
             return state.absent("parallelism", "REPORTS")
-        return state.managed(name="parallelism", instance_name="REPORTS", dynamic_alloc=True)
+        return state.managed('parallelism', {"dynamic_alloc": True}, 'REPORTS')
 
-    expected = {"max_degree_of_parallelism": {"old": 4, "new": target}}
+    expected = {"value": {"old": 4, "new": target}}
     state.__opts__["test"] = True
     preview = reconcile()
     assert preview["result"] is None and preview["name"] == "parallelism"
@@ -181,8 +184,8 @@ def _automatic_plan(row):
 ])
 def test_only_explicit_dynamic_mode_calls_sizing(server, kwargs):
     calls = []
-    state.__salt__["win_mssql_sizing.plan"] = lambda **kw: calls.append(kw)
-    ret = state.managed(instance_name="REPORTS", **kwargs)
+    api.__salt__["win_mssql_sizing.plan"] = lambda **kw: calls.append(kw)
+    ret = state.managed('REPORTS', kwargs, 'REPORTS')
     assert not calls
     if kwargs.get("dynamic_alloc") is False:
         assert ret["result"] is True
@@ -194,10 +197,10 @@ def test_only_explicit_dynamic_mode_calls_sizing(server, kwargs):
 def test_ambiguous_test_rejected_before_provider_access(server, flag):
     calls = []
     state.__opts__["test"] = flag
-    state.__salt__["win_mssql_sizing.plan"] = lambda **kw: calls.append(kw)
-    assert state.managed(1, "REPORTS")["result"] is False
+    api.__salt__["win_mssql_sizing.plan"] = lambda **kw: calls.append(kw)
+    assert state.managed('REPORTS', {"value": 1}, 'REPORTS')["result"] is False
     assert state.absent("reset", "REPORTS")["result"] is False
-    assert state.managed(instance_name="REPORTS", dynamic_alloc=True)["result"] is False
+    assert state.managed('REPORTS', {"dynamic_alloc": True}, 'REPORTS')["result"] is False
     assert not calls and not server[2]
 
 
@@ -225,10 +228,10 @@ def test_reject_unsafe_sizing_before_write(server, key, bad):
             raise ValueError("provider secret")
         return plan
 
-    state.__salt__["win_mssql_sizing.plan"] = sizing
+    api.__salt__["win_mssql_sizing.plan"] = sizing
     for preview in (True, False):
         state.__opts__["test"] = preview
-        ret = state.managed(instance_name="REPORTS", dynamic_alloc=True)
+        ret = state.managed('REPORTS', {"dynamic_alloc": True}, 'REPORTS')
         assert ret["result"] is False and ret["changes"] == {}
         assert "provider secret" not in ret["comment"]
     assert not writes
@@ -237,16 +240,16 @@ def test_reject_unsafe_sizing_before_write(server, key, bad):
 @pytest.mark.parametrize("valid", [True, False])
 def test_cleanup_failure(server, valid):
     key = "win_mssql_configuration.set_option"
-    setter = state.__salt__[key]
+    setter = api.__salt__[key]
 
     def fail(*args, **kwargs):
         result = setter(*args, **kwargs)
-        result.update(result=False, cleanup_error="SECRET", manual_intervention_required=True)
+        result.update(status="partial", result=False, cleanup_error="SECRET", manual_intervention_required=True)
         if not valid:
             result["value_in_use"] = 4
         return result
 
-    state.__salt__[key] = fail
+    api.__salt__[key] = fail
     result = state.absent("reset", "REPORTS")
     assert result["result"] is False and "SECRET" not in str(result)
     assert bool(result["changes"]) is valid and len(server[2]) == 1
@@ -257,6 +260,20 @@ def test_cleanup_failure(server, valid):
 def test_automatic_version_gate(server, major, accepted):
     plan = _automatic_plan(server[0])
     plan["evidence"]["major_version"] = major
-    state.__salt__["win_mssql_sizing.plan"] = lambda **kwargs: plan
-    assert state.managed(instance_name="REPORTS", dynamic_alloc=True)["result"] is accepted
+    api.__salt__["win_mssql_sizing.plan"] = lambda **kwargs: plan
+    assert state.managed('REPORTS', {"dynamic_alloc": True}, 'REPORTS')["result"] is accepted
     assert bool(server[2]) is accepted
+
+@pytest.mark.parametrize("bad", [None, {}, [], {"unknown": 1}, {"dynamic_alloc": None}])
+def test_invalid_settings_before_read(monkeypatch, bad):
+    monkeypatch.setattr(api, "__salt__", {"win_mssql_configuration.option_info": lambda *_: pytest.fail("read")}, raising=False)
+    result = api.manage(bad, test=True)
+    assert result["status"] == "failed" and result["changes"] == {}
+
+
+
+def test_read_settings_no_change(server):
+    api.__salt__["win_mssql_sizing.plan"] = lambda **kwargs: _automatic_plan(server[0])
+    item = api.info("REPORTS")["item"]
+    assert api.manage(item["settings"], "REPORTS", test=True)["status"] == "noop"
+    assert not server[2]

@@ -1,0 +1,1 @@
+Move SQL configuration batches, memory, MAXDOP and engine service reconciliation into execution functions. Use explicit preview plans, verified changes and structured errors. Migrate instance inventory and complex state inputs to reusable settings; use instance_name instead of the trace flag state ID.

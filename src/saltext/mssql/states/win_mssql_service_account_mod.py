@@ -1,6 +1,6 @@
 """Configure a SQL service identity through the local SQL WMI provider."""
 
-from saltext.mssql.utils._instance_state import apply as _apply
+from saltext.mssql.utils._instance_operation import apply as _apply
 
 __virtualname__ = "win_mssql_service_account"
 _FUNCTION = "win_mssql_host.manage_service_account"

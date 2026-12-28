@@ -51,9 +51,11 @@ def test_single_read(provider):
         assert "sys." + view in sql
     assert "committed_kb as total_server_memory_kb" in sql
     assert "committed_target_kb as target_server_memory_kb" in sql
-    assert json.loads(json.dumps(result)) == {"result": True, "memory": SAMPLE}
-    assert result["memory"]["system_low_memory_signal_state"] is True
-    assert result["memory"]["system_high_memory_signal_state"] is False
+    assert json.loads(json.dumps(result)) == {
+        "result": True, "exists": True, "item": {"id": {}, "scope": {"instance_name": "LAB01"},
+        "settings": {}, "state": SAMPLE}}
+    assert result["item"]["state"]["system_low_memory_signal_state"] is True
+    assert result["item"]["state"]["system_high_memory_signal_state"] is False
 
 
 @pytest.mark.parametrize("stage", ["connect", "query", "close"])
@@ -91,7 +93,7 @@ def test_unlimited_settings(provider):
     row.update(max_server_memory_configured_mb=0, max_server_memory_active_mb=2147483647,
                min_server_memory_active_mb=128)
     result = memory.info()
-    assert result["settings"] == {"max_memory_mb": 2147483647, "min_memory_mb": 128}
-    assert result["memory"]["max_server_memory_configured_mb"] == 0
+    assert result["item"]["settings"] == {"max_memory_mb": 2147483647, "min_memory_mb": 128}
+    assert result["item"]["state"]["max_server_memory_configured_mb"] == 0
     row["max_server_memory_active_mb"] = 8192
-    assert "settings" not in memory.info()
+    assert memory.info()["item"]["settings"] == {}

@@ -72,7 +72,7 @@ def test_numeric_projection(server, monkeypatch, args):
 
 @pytest.fixture
 def db(server, monkeypatch):
-    monkeypatch.setattr(cfg, "option_info", server.info)
+    monkeypatch.setattr(cfg, "_read_option", server.info)
     monkeypatch.setattr(cfg, "execute_query", server.query)
     return server
 
@@ -86,7 +86,7 @@ def test_restore_after_failure(db, step):
     db.fail = {step}
     result = apply()
     assert not result["result"] and f"failure {step}" not in str(result)
-    assert ("sp_configure failed" if step == 3 else "RECONFIGURE failed") in result["error"]
+    assert ("sp_configure failed" if step == 3 else "RECONFIGURE failed") in result["error"]["message"]
     if step == 4:
         # Restoring via RECONFIGURE would also retry the failed target activation.
         assert db.active[TARGET] == 5 and len(db.calls) == 4
@@ -100,7 +100,7 @@ def test_both_errors(db):
     db.fail = {3, 4}
     result = apply()
     assert not result["result"] and result["manual_intervention_required"]
-    assert "Configuration failed: sp_configure failed" in result["error"]
+    assert "Configuration failed: sp_configure failed" in result["error"]["message"]
     assert "Restore failed: sp_configure failed" in result["cleanup_error"]
     assert "failure 3" not in str(result) and "failure 4" not in str(result)
 
@@ -119,7 +119,7 @@ def test_ambiguous(db, original):
 
 
 def test_unreadable(db, monkeypatch):
-    monkeypatch.setattr(cfg, "option_info", lambda n, i: (
+    monkeypatch.setattr(cfg, "_read_option", lambda n, i: (
         {"result": False, "error": "unavailable"} if n == FLAG else db.info(n, i)
     ))
     assert not apply()["result"] and not db.calls

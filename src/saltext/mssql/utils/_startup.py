@@ -83,24 +83,31 @@ def _numbers(values):
     return set(values)
 
 
-def plan(raw, exact, include, exclude, clear_all, allow_remove):
+def validate(exact, include, exclude, clear_all, allow_remove):
     if type(allow_remove) is not bool:
         raise Refusal("allow_remove must be a boolean")
     if type(clear_all) is not bool:
         raise Refusal("clear_all must be a boolean")
     if sum((exact is not None, include is not None or exclude is not None, clear_all)) != 1:
         raise Refusal("Choose exactly one mode: flags, include/exclude, or clear_all")
-    old = set(flags(raw))
-    if clear_all:
-        new = set()
-    elif exact is not None:
-        new = _numbers(exact)
-    else:
+    if exact is not None:
+        _numbers(exact)
+    elif not clear_all:
         add = _numbers(include) if include is not None else set()
         remove = _numbers(exclude) if exclude is not None else set()
         if add & remove:
             raise Refusal("A flag cannot be included and excluded together")
-        new = (old | add) - remove
+
+
+def plan(raw, exact, include, exclude, clear_all, allow_remove):
+    validate(exact, include, exclude, clear_all, allow_remove)
+    old = set(flags(raw))
+    if clear_all:
+        new = set()
+    elif exact is not None:
+        new = set(exact)
+    else:
+        new = (old | set(include or [])) - set(exclude or [])
     if old == new:
         return raw, {}
     if old - new and allow_remove is not True:

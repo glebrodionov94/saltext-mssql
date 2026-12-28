@@ -4,7 +4,8 @@ import ntpath
 from contextlib import closing
 
 from saltext.mssql.utils import _instance_registry as _registry
-from saltext.mssql.utils import _startup
+from saltext.mssql.utils import _startup, _operation
+from saltext.mssql.utils._connection import _local_server
 from saltext.mssql.utils import _startup_parameters as _params
 from saltext.mssql.utils._connection import connect
 from saltext.mssql.utils._discovery import discover_instances
@@ -59,21 +60,37 @@ def _finish(changes, test, restart=False):
         comment = "Would change local configuration"
     else:
         comment = "Verified local configuration"
-    result = {"result": None if changes and test else True, "changes": changes, "comment": comment}
+    status = ("planned" if test else "applied") if changes else "noop"
     if changes and restart:
-        result["restart_required"] = True
-        result["comment"] += ". Schedule a SQL Server restart to activate the change"
-    return result
+        comment += ". Schedule a SQL Server restart to activate the change"
+        return _operation.outcome(status, comment, changes, restart_required=True)
+    return _operation.outcome(status, comment, changes)
 
 
-def _failure(exc):
-    if isinstance(exc, (str, _params.Refusal, _startup.Refusal, _registry.Refusal)):
-        message = str(exc)
-    elif isinstance(exc, PermissionError):
-        message = "Local configuration access or write denied"
-    else:
-        message = "Cannot verify local SQL configuration; inspect before retrying or restarting"
-    return {"result": False, "changes": {}, "error": message}
+def _message(exc):
+    if isinstance(exc, (_params.Refusal, _startup.Refusal, _registry.Refusal)):
+        return str(exc)
+    if isinstance(exc, PermissionError):
+        return "Local configuration access or write denied"
+    return "Cannot verify local SQL configuration; inspect before retrying or restarting"
+
+
+def _failure(exc, attempted=False):
+    return _operation.outcome("uncertain" if attempted else "failed", _message(exc),
+                              stage="write_or_verify" if attempted else "preflight",
+                              code="access_denied" if isinstance(exc, PermissionError) else "instance_failed")
+
+
+def _item(identity, scope, settings, state):
+    return {"result": True, "exists": True, "item": {
+        "id": identity, "scope": scope, "settings": settings, "state": state,
+    }}
+
+
+def _settings(settings, allowed):
+    if (not isinstance(settings, dict) or not settings or settings.keys() - allowed
+            or None in settings.values()):
+        raise _registry.Refusal("Specify only supported non-null settings")
 
 
 def alias_info(name, include_settings=False):
@@ -90,17 +107,17 @@ def alias_info(name, include_settings=False):
         if type(include_settings) is not bool:
             return {"result": False, "error": "include_settings must be boolean"}
         values = {view: _registry.read(key) for view, key in _registry.alias_keys(name).items()}
-        result = {"result": True, "views": values, **_registry.alias_settings(values)}
-        if include_settings and "settings" not in result:
-            result.update(settings=None, reason="Missing, divergent or unsupported alias views")
-        return result
-    except Exception:
-        return {"result": False, "error": "Cannot read local alias views"}
+        if all(value is None for value in values.values()):
+            return {"result": True, "exists": False, "item": None}
+        parsed = _registry.alias_settings(values)
+        return _item({"name": name}, {}, parsed.get("settings", {}),
+                     {"views": values, "conflict": parsed["conflict"]})
+    except Exception as exc:
+        return {"result": False, "error": _message(exc)}
 
 
 def manage_alias(
-    name, server_name=None, protocol="TCP", tcp_port=None, use_dynamic_tcp_port=False,
-    ensure="present", allow_drop=False, confirm=False, test=False,
+    name, settings=None, ensure="present", allow_drop=False, confirm=False, test=False,
 ):
     """
     Manage only the local client registry. Never connect to the alias target.
@@ -109,16 +126,19 @@ def manage_alias(
 
     .. code-block:: bash
 
-        salt-call --local win_mssql_instance.manage_alias ERP server_name=SQL01 test=True
+        salt-call --local win_mssql_instance.manage_alias name=ERP settings='{"server_name": "SQL01"}' test=True
     """
+    attempted = False
     try:
         _guard(confirm, test)
         if type(allow_drop) is not bool:
             raise _registry.Refusal("allow_drop must be a boolean")
         keys = _registry.alias_keys(name)
         if ensure == "present":
-            new = _registry.alias_target(server_name, protocol, tcp_port, use_dynamic_tcp_port)
-        elif ensure == "absent" and allow_drop is True:
+            _settings(settings, {"server_name", "protocol", "tcp_port", "use_dynamic_tcp_port"})
+            new = _registry.alias_target(settings.get("server_name"), settings.get("protocol", "TCP"),
+                                         settings.get("tcp_port"), settings.get("use_dynamic_tcp_port", False))
+        elif ensure == "absent" and allow_drop is True and settings is None:
             new = None
         else:
             raise _registry.Refusal("Use present or absent with allow_drop=True")
@@ -130,11 +150,12 @@ def manage_alias(
             if old != new and (not old or not new or old.casefold() != new.casefold()):
                 changes[label] = {"old": old, "new": new}
         _registry.check_access(keys, changes)
-        if not test:
+        if changes and not test:
+            attempted = True
             _registry.apply(keys, changes)
         return _finish(changes, test)
     except Exception as exc:
-        return _failure(exc)
+        return _failure(exc, attempted)
 
 
 def location_info(location_type, instance_name="MSSQLSERVER"):
@@ -150,15 +171,16 @@ def location_info(location_type, instance_name="MSSQLSERVER"):
     try:
         key = _registry.location_key(_instance(instance_name), location_type)
         path = _registry.read(key)
-        result = {"result": True, "path": path, "inherited": path is None}
+        settings = {}
         if path is not None:
             try:
-                result["settings"] = {"path": _registry.directory(path)}
+                settings = {"path": _registry.directory(path)}
             except _registry.Refusal:
                 pass  # The configured override can point to an unavailable directory.
-        return result
+        return _item({"location_type": location_type}, {"instance_name": instance_name},
+                     settings, {"path": path, "inherited": path is None})
     except Exception as exc:
-        return _failure(exc)
+        return {"result": False, "error": _message(exc)}
 
 
 def manage_location(location_type, path, instance_name="MSSQLSERVER", confirm=False, test=False):
@@ -171,6 +193,7 @@ def manage_location(location_type, path, instance_name="MSSQLSERVER", confirm=Fa
 
         salt-call --local win_mssql_instance.manage_location Log 'D:\SQL\Logs' test=True
     """
+    attempted = False
     try:
         _guard(confirm, test)
         path = _registry.directory(path)
@@ -178,14 +201,15 @@ def manage_location(location_type, path, instance_name="MSSQLSERVER", confirm=Fa
         old = _registry.read(key)
         changes = {}
         if not old or ntpath.normcase(ntpath.normpath(old)) != ntpath.normcase(path):
-            changes[key[1]] = {"old": old, "new": path}
-            keys = {key[1]: key}
+            changes["path"] = {"old": old, "new": path}
+            keys = {"path": key}
             _registry.check_access(keys, changes)
             if not test:
+                attempted = True
                 _registry.apply(keys, changes)
         return _finish(changes, test, restart=key[1] != "BackupDirectory")
     except Exception as exc:
-        return _failure(exc)
+        return _failure(exc, attempted)
 
 
 def trace_flags(instance_name="MSSQLSERVER"):
@@ -201,14 +225,14 @@ def trace_flags(instance_name="MSSQLSERVER"):
     try:
         raw = _startup.parameters(_instance(instance_name)["service_name"])
         flags = _startup.flags(raw)
-        return {"result": True, "flags": flags,
-                "settings": {"flags": flags} if flags else {"clear_all": True}}
+        return _item({}, {"instance_name": instance_name},
+                     {"flags": flags} if flags else {"clear_all": True}, {"flags": flags})
     except Exception as exc:
-        return _failure(exc)
+        return {"result": False, "error": _message(exc)}
 
 
 def manage_trace_flags(
-    instance_name="MSSQLSERVER", flags=None, include=None, exclude=None, clear_all=False,
+    instance_name="MSSQLSERVER", settings=None,
     allow_remove=False, confirm=False, test=False,
 ):
     """
@@ -219,19 +243,25 @@ def manage_trace_flags(
 
     .. code-block:: bash
 
-        salt-call --local win_mssql_instance.manage_trace_flags include='[3226]' test=True
+        salt-call --local win_mssql_instance.manage_trace_flags settings='{"include": [3226]}' test=True
     """
+    attempted = False
     try:
         _guard(confirm, test)
+        _settings(settings, {"flags", "include", "exclude", "clear_all"})
+        args = (settings.get("flags"), settings.get("include"), settings.get("exclude"),
+                settings.get("clear_all", False), allow_remove)
+        _startup.validate(*args)
         service = _instance(instance_name)["service_name"]
         old = _startup.parameters(service)
-        new, changes = _startup.plan(old, flags, include, exclude, clear_all, allow_remove)
+        new, changes = _startup.plan(old, *args)
         if changes and not test:
+            attempted = True
             if _startup.parameters(service, old, new) != new:
                 raise _registry.Refusal("Verify the WMI startup parameters before restarting SQL Server")
         return _finish(changes, test, restart=True)
     except Exception as exc:
-        return _failure(exc)
+        return _failure(exc, attempted)
 
 
 def _startup_snapshot(instance_name):
@@ -256,13 +286,14 @@ def startup_parameters(instance_name="MSSQLSERVER"):
     try:
         current = _startup_snapshot(instance_name)[3]
         settings = {k: current[k] for k in ("trace_flags", "internal_trace_flags")}
-        return dict(result=True, settings=settings, **current)
+        return _item({}, {"instance_name": instance_name}, settings,
+                     {k: current[k] for k in _params.FILES.values()})
     except Exception:
-        return _failure("Cannot verify local SQL service, startup layout or active files")
+        return {"result": False, "error": "Cannot verify local SQL service, startup layout or active files"}
 
 
 def manage_startup_parameters(
-    instance_name="MSSQLSERVER", trace_flags=None, internal_trace_flags=None,
+    instance_name="MSSQLSERVER", settings=None,
     allow_remove=False, confirm=False, test=False,
 ):
     """
@@ -277,23 +308,76 @@ def manage_startup_parameters(
 
     .. code-block:: bash
 
-        salt-call --local win_mssql_instance.manage_startup_parameters instance_name=ERP trace_flags='[3226]' test=True
+        salt-call --local win_mssql_instance.manage_startup_parameters instance_name=ERP settings='{"trace_flags": [3226]}' test=True
     """
+    attempted = False
     try:
         _guard(confirm, test)
-    except ValueError as exc:
-        return _failure(exc)
-    try:
+        _settings(settings, {"trace_flags", "internal_trace_flags"})
+        if type(allow_remove) is not bool:
+            raise _registry.Refusal("allow_remove must be a boolean")
+        for flags in settings.values():
+            if flags != []:
+                _startup._numbers(flags)
         before = _startup_snapshot(instance_name)
         _, service, raw, current = before
-        new, changes = _params.plan(raw, current, trace_flags, internal_trace_flags, allow_remove)
+        new, changes = _params.plan(raw, current, settings.get("trace_flags"),
+                                    settings.get("internal_trace_flags"), allow_remove)
         if changes and not test:
             if _startup_snapshot(instance_name) != before:
-                return _failure("SQL service or startup parameters changed during preflight")
+                raise _registry.Refusal("SQL service or startup parameters changed during preflight")
+            attempted = True
             if _startup.parameters(service, raw, new) != new:
-                return _failure("WMI readback mismatch; inspect startup parameters before restarting")
+                raise _registry.Refusal("WMI readback mismatch; inspect startup parameters before restarting")
         return _finish(changes, test, restart=True)
-    except _params.Refusal as exc:
-        return _failure(exc)
-    except Exception:
-        return _failure("Check SQL service identity, active files and WMI settings before retrying or restarting")
+    except Exception as exc:
+        return _failure(exc, attempted)
+
+
+def manage_service(instance_name, runtime_state, timeout=60, allow_stop=False, confirm=False, test=False):
+    """Plan or verify a stable running/stopped local engine service, not SQL readiness.
+
+    Stopping requires allow_stop=True even for a preview or no-op. Use a
+    timeout of at least five seconds. Never restart or retry implicitly.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_instance.manage_service instance_name=ERP runtime_state=running test=True
+    """
+    attempted = False
+    try:
+        _guard(confirm, test)
+        if runtime_state not in ("running", "stopped") or type(allow_stop) is not bool:
+            raise _registry.Refusal("Specify running or stopped and a boolean allow_stop")
+        if runtime_state == "stopped" and not allow_stop:
+            raise _registry.Refusal("Stopping SQL Server is disruptive. Set allow_stop=True explicitly.")
+        if type(timeout) is not int or timeout < 5:
+            raise _registry.Refusal("Require integer timeout of at least 5 seconds")
+        _local_server(instance_name)
+        read = __salt__["win_mssql_windows.service_status"]
+        current = read(instance_name)
+        old = current.get("state")
+        if current.get("result") is not True or old not in ("running", "stopped"):
+            raise _registry.Refusal("Cannot verify a stable SQL Server service state")
+        if old == runtime_state:
+            return _operation.outcome("noop", f"SQL Server service is already {runtime_state}")
+        changes = {"runtime_state": {"old": old, "new": runtime_state}}
+        if test:
+            return _operation.outcome("planned", f"SQL Server service would be {runtime_state}", changes)
+        action = "start" if runtime_state == "running" else "stop"
+        attempted = True
+        result = __salt__["win_mssql_windows.service_control"](
+            instance_name, action=action, confirm=True, timeout=timeout
+        )
+        if result.get("result") is not True or result.get("output") not in ([], [action]):
+            raise _registry.Refusal("SQL Server service control failed; inspect before retrying")
+        final = read(instance_name)
+        if final.get("result") is not True or final.get("state") != runtime_state:
+            raise _registry.Refusal("Cannot verify SQL Server service after control")
+        if not result["output"]:
+            return _operation.outcome("noop", f"SQL Server service is already {runtime_state}")
+        return _operation.outcome("applied", f"SQL Server service is now {runtime_state}", changes)
+    except Exception as exc:
+        return _failure(exc, attempted)
