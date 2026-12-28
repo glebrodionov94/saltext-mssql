@@ -73,7 +73,8 @@ def test_documented_examples_compile_offline():
         compiler = salt.state.Compiler(salt.config.DEFAULT_MINION_OPTS.copy(), {})
         high = compiler.pad_funcs(salt.utils.yaml.safe_load(text))
         assert not compiler.verify_high(high)
-        chunks, errors = compiler.compile_high_data(high)
+        compiled = compiler.compile_high_data(high)
+        chunks, errors = (compiled, []) if isinstance(compiled, list) else compiled
         assert not errors and len(chunks) == 1
         chunk = chunks[0]
         assert chunk["state"] == "win_mssql_database_state" and chunk["fun"] == action

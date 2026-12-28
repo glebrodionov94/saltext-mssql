@@ -29,6 +29,7 @@ _________
     _instance_state
     _monitoring
     _odbc
+    _operation
     _permission_state
     _permissions
     _platform

@@ -25,7 +25,8 @@ def compile_example(name, lab, host="sql01", report=None, exists=False):
     compiler = salt.state.Compiler(salt.config.DEFAULT_MINION_OPTS.copy(), {})
     high = compiler.pad_funcs(salt.utils.yaml.safe_load(text))
     assert not compiler.verify_high(high)
-    chunks, errors = compiler.compile_high_data(high)
+    compiled = compiler.compile_high_data(high)
+    chunks, errors = (compiled, []) if isinstance(compiled, list) else compiled
     assert not errors and chunks
     return chunks
 
@@ -50,12 +51,19 @@ def test_local_stages(stage, lab):
     lab[opt] = True
     assert compile_example(path, lab, "other")[0]["fun"] == "fail_without_changes"
     rows = compile_example(path, lab, host)
-    assert len(rows) >= 2 and rows[-1]["require"]
+    # Salt 3007 returns chunks before requisite sorting. Check the actual edges.
+    chunks = {row["__id__"]: row for row in rows}
+    assert len(chunks) == len(rows) >= 2
+    if stage in ("primary", "secondary"):
+        assert chunks["lab_partner" if stage == "primary" else "lab_role"]["require"]
     if stage == "backup":
-        assert rows[0]["role"] == "PRIMARY" and rows[1]["require"]
+        assert chunks["lab_primary_role"]["role"] == "PRIMARY"
+        assert {"win_mssql_ag": "lab_primary_role"} in chunks["lab_copy"]["require"]
+        assert {"module": "lab_copy"} in chunks["lab_verify"]["require"]
     if stage == "restore":
         assert compile_example(path, lab, host, exists=True)[0]["fun"] == "fail_without_changes"
-        params = rows[-1]["win_mssql_backup.restore_database"]
+        assert {"module": "lab_verify"} in chunks["lab_restore"]["require"]
+        params = chunks["lab_restore"]["win_mssql_backup.restore_database"]
         assert {"replace": False} in params and {"confirm": True} in params
 
 
@@ -117,5 +125,6 @@ def test_native_render(tmp_path, lab):
         compiler = salt.state.Compiler(opts, salt.loader.render(opts, {"saltutil.runner": runner, "win_mssql.database_info": lambda **kw: {"result": True, "exists": False}}))
         high = compiler.render_template(str(path), saltenv="base")
         assert high and not compiler.verify_high(high), path
-        rows, errors = compiler.compile_high_data(high)
+        compiled = compiler.compile_high_data(high)
+        rows, errors = (compiled, []) if isinstance(compiled, list) else compiled
         assert not errors and rows and all(row["fun"] != "fail_without_changes" for row in rows), path
