@@ -339,7 +339,7 @@ def _run(planner, instance, ensure, confirm, test, **options):
     try:
         connection = connect(instance, __pillar__, 10, "msdb")
     except Exception:
-        return {"result": False, "error": "Unsupported or unavailable SQL Server Agent connection"}
+        return {"result": False, "changes": {}, "error": "Unsupported or unavailable SQL Server Agent connection"}
     outcome = None
     try:
         with closing(connection) as conn:
@@ -352,7 +352,7 @@ def _run(planner, instance, ensure, confirm, test, **options):
                 if caps["agent_xps"] != 1 or service["running"] != 1:
                     raise RuntimeError("Agent unavailable")
             except Exception:
-                return {"result": False, "error": "Unsupported or unavailable SQL Server Agent"}
+                return {"result": False, "changes": {}, "error": "Unsupported or unavailable SQL Server Agent"}
             if not test:
                 conn.autocommit = False
             plan = planner(conn, ensure, **options)
