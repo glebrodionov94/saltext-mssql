@@ -20,6 +20,7 @@ def connect(monkeypatch):
 def catalog(connect):
     # Exercise the actual projections, joins and filters, not SQL Server permissions.
     db = sqlite3.connect(":memory:")
+    db.create_function("HAS_PERMS_BY_NAME", 3, lambda *_: 1)
     db.executescript(r"""
         ATTACH DATABASE ':memory:' AS sys;
         CREATE TABLE sys.server_principals (
@@ -82,11 +83,18 @@ def test_login_info_reports_enabled_windows_login(catalog):
     assert result["login"]["is_policy_checked"] is None
 
 
-def test_login_info_name_match_can_be_a_server_role(catalog):
-    # Unlike login_list, exists alone is not a login-type assertion.
-    result = security.login_info("operators")
-    assert result["result"] is True and result["exists"] is True
-    assert result["login"]["login_type"] == "SERVER_ROLE"
+@pytest.mark.parametrize("name", ["operators", "##internal##"])
+def test_login_info_rejects_non_inventory_type_or_name(catalog, name):
+    result = security.login_info(name)
+    assert result["result"] is False and "exists" not in result
+    assert "type" in result["error"]
+
+
+def test_login_hidden_is_not_absent(catalog):
+    catalog.create_function("HAS_PERMS_BY_NAME", 3, lambda *_: 0)
+    result = security.login_info("unseen")
+    assert not result["result"] and "exists" not in result
+    assert "visibility" in result["error"]
 
 
 def test_login_info_no_visible_match(catalog):

@@ -271,11 +271,10 @@ def role_plan(query, name, row, database, options, noun, identities):
                 continue
             todo.append((f"{action.lower()}:{member}", {"member": member, "present": action == "ADD"},
                          f"ALTER {noun} {ident(name)} {action} MEMBER {ident(member)}"))
-    if exact:
-        if len({member.casefold() for member in seen}) != len(seen):
-            raise Refusal("Ambiguous role member spelling")
-        if direct_members(query, row, database) != members:
-            raise Refusal("Direct membership changed during planning")
+    if len({member.casefold() for member in seen}) != len(seen):
+        raise Refusal("Ambiguous role member spelling")
+    if exact and direct_members(query, row, database) != members:
+        raise Refusal("Direct membership changed during planning")
     return todo
 
 
@@ -367,3 +366,45 @@ def state(salt, opts, name, kind, instance_name, database=None, **options):
         message = "Principal would change" if test else "Principal changes verified"
     return {"name": name, "result": None if ok and test and changes else ok,
             "changes": changes, "comment": result.get("error", message)}
+
+
+def settings(kind, row):
+    """Project present options only, never infer authority or exact membership."""
+    mapped = row.pop("mapped_type", None)
+    try:
+        ident(row["name"])
+        if kind == "role":
+            ident(row["owner"])
+            return {"owner": row["owner"]}
+        if kind == "login":
+            row["enabled"] = not _bit(row["is_disabled"])
+            ident(row["default_database_name"])
+            sql = row["login_type"] == "SQL_LOGIN"
+            if not sql and row["login_type"] not in ("WINDOWS_LOGIN", "WINDOWS_GROUP"):
+                return None
+            result = {"login_type": "sql" if sql else "windows",
+                      "default_database": row["default_database_name"]}
+            if sql:
+                result.update(check_policy=_bit(row["is_policy_checked"]),
+                              check_expiration=_bit(row["is_expiration_checked"]))
+                if result["check_expiration"] and not result["check_policy"]:
+                    return None
+            return result
+        auth, login = row["authentication_type"], row["login_name"]
+        expected = {"SQL_USER": (1, "S"), "WINDOWS_USER": (3, "U"), "WINDOWS_GROUP": (3, "G")}
+        if type(auth) is not int:
+            return None
+        if login is None:
+            if auth != 0 or row["user_type"] != "SQL_USER":
+                return None
+        else:
+            ident(login)
+            if expected.get(row["user_type"]) != (auth, mapped):
+                return None
+        result = {"login_name": login}
+        if row["default_schema_name"] is not None:
+            ident(row["default_schema_name"])
+            result["default_schema"] = row["default_schema_name"]
+        return result
+    except (Refusal, KeyError):
+        return None

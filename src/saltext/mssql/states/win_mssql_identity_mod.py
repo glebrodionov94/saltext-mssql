@@ -32,6 +32,7 @@ def language(name, language, expected_sid, instance_name="MSSQLSERVER", allow_ch
     outcome = __salt__[_MANAGE](name=name, language=language, expected_sid=expected_sid,
                                 instance_name=instance_name, test=test, confirm=not test)
     if outcome.get("result") is not True:
+        ret["changes"] = outcome.get("confirmed", {})
         ret["comment"] = outcome.get("error", "Unable to verify login language")
         return ret
     ret["changes"] = outcome["changes"]

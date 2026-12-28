@@ -121,7 +121,8 @@ def test_create_server_role_confirmed(connect, owner, suffix, monkeypatch):
         "team]1", owner=owner, instance_name="REPORTS", confirm=True
     )
 
-    assert result == {"result": True, "role": "team]1", "rowcount": -1}
+    assert result == {"result": True, "role": "team]1", "name": "team]1", "rowcount": -1,
+                      "attempted": True, "verified": False, "status": "accepted"}
     assert _statement(connect, "master", 15) == "CREATE SERVER ROLE [team]]1]" + suffix
 
 
@@ -129,7 +130,8 @@ def test_drop_server_role_confirmed(connect, monkeypatch):
     _role_preflight(monkeypatch, exists=True)
     result = security.drop_server_role("team]1", instance_name="REPORTS", confirm=True)
 
-    assert result == {"result": True, "role": "team]1", "rowcount": -1}
+    assert result == {"result": True, "role": "team]1", "name": "team]1", "rowcount": -1,
+                      "attempted": True, "verified": False, "status": "accepted"}
     assert _statement(connect, "master", 15) == "DROP SERVER ROLE [team]]1]"
 
 
@@ -160,5 +162,6 @@ def test_server_role_refusal_does_not_retry_or_cleanup(connect, operation, state
 
     result = operation("team", instance_name="REPORTS", confirm=True)
 
-    assert result == {"result": False, "error": reason}
+    assert result["result"] is False and result["status"] == "uncertain"
+    assert result["attempted"] and not result["verified"] and reason not in str(result)
     assert _statement(connect, "master", 15) == statement

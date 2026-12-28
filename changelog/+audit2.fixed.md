@@ -1,0 +1,1 @@
+Reject ambiguous role changes, pin permission grantees across writes and distinguish uncertain outcomes from verified changes. Principal lookups now require visibility and matching types. Add opt-in reusable settings and reject empty non-exact permission groups at every scope.

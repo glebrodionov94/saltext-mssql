@@ -66,7 +66,7 @@ def manage_language(name, language, expected_sid, instance_name="MSSQLSERVER",
                     test=True, confirm=False):
     """Plan or verify the default language of an existing SID-pinned SQL login.
 
-    Return result and changes. Preview by default, no changes on repeat.
+    Return status, plan, confirmed and changes. Preview by default; no changes on repeat.
     Applying requires test=False and confirm=True. No identity replacement.
     Use a quoted hexadecimal SID string from a trusted inventory.
 
@@ -76,11 +76,20 @@ def manage_language(name, language, expected_sid, instance_name="MSSQLSERVER",
 
         salt-call win_mssql_identity.manage_language name=app language=Deutsch expected_sid='"0x00112233445566778899AABBCCDDEEFF"' test=True
     """
+    outcome = {"result": False, "status": "failed", "phase": "plan",
+               "plan": {}, "confirmed": {}, "changes": {}}
     try:
         _identity.validate_language(name, language, expected_sid, test, confirm)
     except _security.Refusal as exc:
-        return {"result": False, "error": str(exc)}
+        return {**outcome, "error": str(exc)}
     except UnicodeEncodeError:
-        return {"result": False, "error": "Invalid login or language identifier encoding"}
-    return _call(_identity.manage_language, instance_name, None, name=name, language=language,
-                 expected_sid=expected_sid, test=test)
+        return {**outcome, "error": "Invalid login or language identifier encoding"}
+    outcome["test"] = test
+    result = _call(_identity.manage_language, instance_name, None, name=name, language=language,
+                   expected_sid=expected_sid, test=test, outcome=outcome)
+    if result is not outcome:
+        # Connection/close failures must not erase the write boundary or readback.
+        if outcome["confirmed"]:
+            outcome["status"] = "partial"
+        outcome.update(result)
+    return outcome

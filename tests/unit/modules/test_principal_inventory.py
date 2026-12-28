@@ -28,16 +28,18 @@ def connect(monkeypatch):
 @pytest.mark.parametrize("count", [2, 1000])
 def test_direct_inventory(connect, listing, info, key, args, detail, count):
     db = sqlite3.connect(":memory:")
+    db.create_function("HAS_PERMS_BY_NAME", 3, lambda *_: 1)
+    db.create_function("DB_NAME", 0, lambda: "Sales")
     scope = "database" if args else "server"
     db.executescript("""
         ATTACH DATABASE ':memory:' AS sys;
         CREATE TABLE sys.server_principals (
             principal_id INTEGER PRIMARY KEY, name, type, type_desc, is_disabled,
-            default_database_name, create_date, modify_date, sid, is_fixed_role
+            default_database_name, create_date, modify_date, sid, is_fixed_role, owning_principal_id, authentication_type
         );
         CREATE TABLE sys.database_principals (
             principal_id INTEGER PRIMARY KEY, name, type, type_desc, default_schema_name,
-            create_date, modify_date, sid, is_fixed_role
+            create_date, modify_date, sid, is_fixed_role, owning_principal_id, authentication_type
         );
         CREATE TABLE sys.sql_logins (principal_id, is_policy_checked, is_expiration_checked,
                                     password_hash);
@@ -85,8 +87,27 @@ def test_direct_inventory(connect, listing, info, key, args, detail, count):
             assert by_name[name][detail] == ["team'1", "team'2"]
         found = read(info, name, *args, "LAB", True)
         assert found["exists"] is True and found[key] == by_name[name]
-        missing = read(info, "app'1" if key == "role" else "unknown", *args, "LAB")
+        missing = read(info, "unknown", *args, "LAB")
         assert missing["exists"] is False and missing[key] is None
+        other = getattr(security, info)("app'1" if key == "role" else "team'1", *args, "LAB")
+        assert not other["result"] and "type" in other["error"]
+        db.execute(f"UPDATE sys.{scope}_principals SET owning_principal_id=1 WHERE type='R'")
+        db.execute(f"UPDATE sys.{scope}_principals SET type_desc=?, authentication_type=1 WHERE type='S'",
+                   ("SQL_USER" if args else "SQL_LOGIN",))
+        if not args:
+            db.execute("UPDATE sys.server_principals SET default_database_name='master', is_disabled=0")
+        projected = getattr(security, info)(name, *args, include_settings=True)[key]
+        if key == "role":
+            assert projected["settings"] == {"owner": "app'1"}
+        elif key == "user":
+            assert projected["authentication_type"] == 1 and projected["settings"] is None
+        else:
+            assert projected["settings"] == {"login_type": "sql", "default_database": "master",
+                                             "check_policy": True, "check_expiration": False}
+            assert projected["enabled"] is True
+        statements.clear()
+        bulk = getattr(security, listing)(*args, include_settings=True)[key + "s"]
+        assert len(statements) == 1 and projected in bulk
     finally:
         db.close()
 

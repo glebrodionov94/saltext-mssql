@@ -54,7 +54,8 @@ class PermissionTests(unittest.TestCase):
         elif "AS allowed" in sql:
             rows = [{"allowed": self.allowed}]
         elif "SELECT principal_id" in sql:
-            rows = [dict(row, name=params[0]) for row in self.principals]
+            rows = [{"name": params[0], "type": "S", "sid": "aabb",
+                     "create_date": "2025-01-01T00:00:00", **row} for row in self.principals]
             if "sys.database_principals" in sql:
                 for row in rows:
                     row.update(database_name="ERP", database_id=5)
@@ -91,6 +92,76 @@ class PermissionTests(unittest.TestCase):
 
     def statements(self):
         return [call.args[0] for call in self.cursor.execute.call_args_list]
+
+    def test_permission_identity_pin(self):
+        for change in ({"sid": "ccdd"}, {"type": "U"}, {"create_date": "2025-02-01"}):
+            self.overrides.clear()
+            self.snapshots = [[], [_entry("SELECT")]]
+            with patch.object(perms, "check_authority") as authority:
+                authority.side_effect = lambda *_: self.overrides.update({"database_principals": change})
+                result = database.managed("app", "ERP", {"grant": ["SELECT"]})
+            self.assertIs(result["result"], False)
+            self.cursor.execute.assert_not_called()
+            self.conn.commit.assert_not_called()
+
+    def test_permission_invalid_test(self):
+        for flag in (0, 1, None, "false"):
+            self.opts["test"] = flag
+            self.assertIs(server.managed("R", {"grant": ["ConnectSQL"]})["result"], False)
+            self.connect.assert_not_called()
+
+    def test_permission_empty_group(self):
+        for scope, args in (("server", {}), ("database", {"database": "ERP"}),
+                            ("schema", {"database": "ERP", "schema_name": "dbo"}),
+                            ("object", {"database": "ERP", "schema_name": "dbo", "object_name": "T"}),
+                            ("endpoint", {"endpoint": "E"})):
+            for field in ("permissions", "exclude"):
+                result = module.manage("R", scope, test=True, **args,
+                                       **{field: {"grant": ["SELECT"], "deny": []}})
+                self.assertIn("empty", result["error"])
+        self.connect.assert_not_called()
+
+    def test_settings_projection(self):
+        self.snapshots = [[_entry("CONNECT"), _entry("ALTER", "D")]] * 2 + [[]]
+        row = module.info("R", "endpoint", endpoint="E", include_settings=True)
+        self.assertEqual(row["settings"], {"permissions": {"grant": ["CONNECT"]}})
+        self.assertEqual(row["unmanaged"], {"ALTER": "deny"})
+        self.assertEqual(row["selectors"]["endpoint"], "E")
+        repeat = module.manage(test=True, **row["selectors"], **row["settings"])
+        self.assertEqual(repeat["status"], "noop")
+        self.assertEqual(repeat["changes"], {})
+        self.assertIsNone(module.info("R", "server", include_settings=True)["settings"])
+        self.cursor.execute.assert_not_called()
+
+    def test_settings_selectors_round_trip(self):
+        for scope, args, permission in (
+            ("server", {}, "CONNECT SQL"),
+            ("database", {"database": "ERP"}, "SELECT"),
+            ("schema", {"database": "ERP", "schema_name": "dbo"}, "SELECT"),
+            ("object", {"database": "ERP", "schema_name": "dbo", "object_name": "T"}, "SELECT"),
+        ):
+            self.snapshots = [[_entry(permission, "W")]] * 2
+            row = module.info("R", scope, instance_name="LAB", include_settings=True, **args)
+            self.assertEqual(row["selectors"]["instance_name"], "LAB")
+            if scope == "object":
+                self.assertEqual(row["selectors"]["object_type"], "Table")
+            self.assertEqual(row["settings"], {"permissions": {"grant_with_grant": [permission]}})
+            result = module.manage(test=True, **row["selectors"], **row["settings"])
+            self.assertEqual(result["status"], "noop")
+        self.cursor.execute.assert_not_called()
+
+    def test_commit_uncertain(self):
+        self.snapshots = [[], [_entry("SELECT")]]
+        self.conn.commit.side_effect = RuntimeError("credential-sentinel")
+        result = module.manage("R", "database", database="ERP", permissions={"grant": ["SELECT"]},
+                               confirm=True)
+        self.assertIs(result["result"], False)
+        self.assertEqual(result["status"], "uncertain")
+        self.assertEqual(result["phase"], "commit")
+        self.assertEqual(result["changes"], {})
+        self.assertEqual(result["confirmed"], {})
+        self.assertNotIn("credential-sentinel", str(result))
+        self.cursor.execute.assert_called_once()
 
     def test_virtual(self):
         with patch.object(module, "is_windows", return_value=False):
@@ -188,7 +259,7 @@ class PermissionTests(unittest.TestCase):
         self.conn.commit.assert_not_called()
 
     def test_info_requires_exact_principal_and_allows_database_public_zero(self):
-        self.principals = [{"principal_id": 0}]
+        self.principals = [{"principal_id": 0, "type": "R", "sid": None}]
         self.snapshots = [[]]
         self.assertTrue(module.info("public", "database", database="ERP")["result"])
         self.assertIn((0, 0, 0), [args for _, args in self.reads])

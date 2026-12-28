@@ -36,7 +36,7 @@ def list_(database=None, instance_name="MSSQLSERVER", principal=None):
         with closing(connect(instance_name, __pillar__, 10, database or "master")) as conn:
             try:
                 perms.check_visibility(conn, target)
-            except PermissionError:
+            except (PermissionError, perms.VisibilityError):
                 return {"result": False, "error": "Insufficient permission metadata visibility"}
             sql = f"""SELECT p.class, p.class_desc, p.major_id, p.minor_id,
                             p.grantee_principal_id, grantee.name AS grantee_name,
@@ -74,9 +74,12 @@ def info(
     object_name=None,
     object_type=None,
     endpoint=None,
+    include_settings=False,
 ):
     """
     Return direct permissions only, excluding inherited rights and column exceptions.
+    With include_settings, return selectors, reusable non-exact settings (None
+    for no manageable grants or denies) and unsupported entries in unmanaged.
 
     CLI Example:
 
@@ -85,6 +88,8 @@ def info(
         salt-call --local win_mssql_permission.info Reports database database=ERP
     """
     try:
+        if type(include_settings) is not bool:
+            raise perms.Refusal("include_settings must be a boolean")
         target = perms.Target(
             scope, principal, database, schema_name, object_name, endpoint, object_type
         )
@@ -92,23 +97,38 @@ def info(
             perms.check_visibility(conn, target)
             ids = perms.resolve(conn, target)
             current, columns = perms.snapshot(conn, target, ids)
-            return {
+            result = {
                 "result": True,
                 "principal": principal,
                 "scope": scope,
                 "permissions": current,
                 "column_exceptions": sorted({row[0] for row in columns}),
             }
-    except Exception as exc:
+            if include_settings:
+                supported = set(perms.available(conn, target, ids.kind).values())
+                groups, unmanaged = {}, {}
+                for name, state in sorted(current.items()):
+                    if name in supported:
+                        groups.setdefault(state, []).append(name)
+                    else:
+                        unmanaged[name] = state
+                selectors = dict(vars(target), instance_name=instance_name, object_type=ids.kind)
+                result.update(selectors={k: v for k, v in selectors.items() if v is not None},
+                              settings={"permissions": groups} if groups else None,
+                              unmanaged=unmanaged)
+            return result
+    except perms.Refusal as exc:
         return {"result": False, "error": str(exc)}
+    except Exception:
+        return {"result": False, "error": "Could not inspect direct permissions"}
 
 
 def _check_identity(conn, target, ids):
     if perms.resolve(conn, target) != ids:
-        raise RuntimeError("The SQL principal or securable changed during the operation")
+        raise perms.Refusal("The SQL principal or securable changed during the operation")
 
 
-def _apply(conn, target, ids, current, columns, changes):
+def _apply(conn, target, ids, current, changes):
     expected = current.copy()
     for name, change in changes.items():
         if change["new"] is None:
@@ -121,9 +141,7 @@ def _apply(conn, target, ids, current, columns, changes):
             cursor.execute(sql)
             while cursor.nextset():
                 pass
-    _check_identity(conn, target, ids)
-    if perms.snapshot(conn, target, ids) != (expected, columns):
-        raise RuntimeError("Direct permission verification failed")
+    return expected
 
 
 def manage(
@@ -146,10 +164,11 @@ def manage(
     """
     Apply or preview permission groups for one principal and one securable.
 
+    Return phase, status, plan and confirmed alongside changes.
     Supply lists keyed by grant, grant_with_grant, deny or revoke. The default
     leaves unlisted permissions untouched. Exact mode requires all three
     permission states and explicit permission to revoke unlisted entries.
-    At database scope, omit unused groups outside exact mode. An empty list
+    At every scope, omit unused groups outside exact mode. An empty list
     in permissions or exclude rejects the entire non-exact policy.
 
     CLI Example:
@@ -159,12 +178,23 @@ def manage(
         salt-call --local win_mssql_permission.manage Reports database database=ERP \
             permissions='{"grant": ["SELECT"]}' test=True
     """
+    status = "failed"
+    changes = {}
+    confirmed = {}
+    phase = "plan"
+
+    def reply(result, **fields):
+        return {"result": result, "status": status, "phase": phase,
+                "plan": changes, "confirmed": confirmed,
+                "changes": changes if result is None else confirmed, **fields}
+
     try:
-        if not isinstance(test, bool) or (not test and confirm is not True):
-            raise ValueError("Use test=True to preview or confirm=True to apply")
+        if type(test) is not bool or type(confirm) is not bool or (not test and not confirm):
+            raise perms.Refusal("Use test=True to preview or confirm=True to apply")
         target = perms.Target(
             scope, principal, database, schema_name, object_name, endpoint, object_type
         )
+        perms.validate_policy(target, None, permissions, exclude, exact, allow_revoke, allow_cascade)
         with closing(connect(instance_name, __pillar__, 15, database or "master")) as conn:
             if not test:
                 conn.autocommit = False
@@ -185,20 +215,34 @@ def manage(
                     allow_cascade,
                 )
                 if not changes:
-                    return {"result": True, "changes": {}, "comment": "Direct permissions match"}
+                    status = "noop"
+                    return reply(True, comment="Direct permissions match")
                 perms.check_authority(conn, target, ids, changes)
                 if test:
-                    return {
-                        "result": None,
-                        "changes": changes,
-                        "comment": "Would update direct permissions",
-                    }
-                _apply(conn, target, ids, current, columns, changes)
-                conn.commit()
+                    status = "planned"
+                    return reply(None, comment="Would update direct permissions")
+                status = "uncertain"
+                phase = "write"
+                expected = _apply(conn, target, ids, current, changes)
+                phase = "readback"
+                _check_identity(conn, target, ids)
+                if perms.snapshot(conn, target, ids) != (expected, columns):
+                    raise perms.Refusal("Direct permission verification failed")
             except Exception:
                 if not test:
                     conn.rollback()
+                status = "failed"
                 raise
-            return {"result": True, "changes": changes, "comment": "Updated direct permissions"}
+            # A failed commit acknowledgement is not proof of rollback.
+            phase = "commit"
+            conn.commit()
+            confirmed = changes
+            status = "applied"
+            return reply(True, comment="Updated direct permissions")
     except Exception as exc:
-        return {"result": False, "changes": {}, "error": str(exc)}
+        if confirmed:
+            status = "partial"
+        error = str(exc) if isinstance(exc, perms.Refusal) else "Permission operation failed"
+        if status == "uncertain":
+            error += "; outcome uncertain, inspect before retrying"
+        return reply(False, error=error)

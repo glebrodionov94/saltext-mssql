@@ -34,16 +34,18 @@ def test_inventory(monkeypatch, resource, listing, reader, key, flag, details):
 
     scope = {"database": "Sales"} if resource.startswith("database_") else {}
     args = tuple(scope.values()) + (("ERP", True) if details else ())
-    expected = dict(scope, instance_name="ERP" if details else "MSSQLSERVER", **{flag: details})
+    expected = dict(scope, include_settings=False, instance_name="ERP" if details else "MSSQLSERVER", **{flag: details})
     assert api.list(*args) is inventory.return_value
     inventory.assert_called_once_with(**expected)
     assert api.info("007", *args) is lookup.return_value
     lookup.assert_called_once_with("007", **expected)
 
+    api.info("007", *args, include_settings=True)
+    lookup.assert_called_with("007", **{**expected, "include_settings": True})
     lookup.return_value = {"result": False, "error": "denied"}
     assert api.info("007", *args) is lookup.return_value
 
     if key in ("login", "user"):
         kind = "SERVER_ROLE" if key == "login" else "DATABASE_ROLE"
         lookup.return_value = {"result": True, "exists": True, key: {key + "_type": kind}}
-        assert api.info("007", *args) == {"result": True, "exists": False, key: None}
+        assert api.info("007", *args)["result"] is False

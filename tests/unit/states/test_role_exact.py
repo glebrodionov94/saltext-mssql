@@ -193,3 +193,16 @@ def test_ambiguous_names_cannot_authorize_removal(catalog, collision):
     catalog["opts"]["test"] = False
     result = role.present("team", members=desired, exact=True, allow_remove=True)
     assert result["result"] is False and not catalog["writes"]
+
+
+@pytest.mark.parametrize("database", [None, "Lab"])
+def test_partial_rejects_case_collision_before_first_write(catalog, database):
+    for name in ("App", "app"):
+        principal(catalog, name, db=database or "master")
+    principal(catalog, "team", "R", database or "master")
+    for preview in (True, False):
+        catalog["opts"]["test"] = preview
+        kwargs = {"database": database} if database else {}
+        result = (dbrole if database else role).present("team", members=["App", "app"], **kwargs)
+        assert result["result"] is False and "Ambiguous" in result["comment"]
+        assert not catalog["writes"]

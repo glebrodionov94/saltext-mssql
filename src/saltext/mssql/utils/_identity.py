@@ -108,18 +108,19 @@ def _login(conn, name, language, expected_sid):
     return row
 
 
-def manage_language(conn, database, name, language, expected_sid, test):
+def manage_language(conn, database, name, language, expected_sid, test, outcome):
     before = _login(conn, name, language, expected_sid).copy()
     old = before["default_language"]
-    changes = {}
-    result = {"result": True, "changes": changes, "test": test}
     if old == language:
-        return result
+        outcome.update(result=True, status="noop")
+        return outcome
     if before["can_alter"] != 1:
         raise Refusal("Language changes require ALTER ANY LOGIN")
-    changes["default_language"] = {"old": old, "new": language}
+    changes = {"default_language": {"old": old, "new": language}}
+    outcome["plan"] = changes
     if test:
-        return result
+        outcome.update(result=True, status="planned", changes=changes)
+        return outcome
 
     # Recheck at the write boundary, not just at plan time. This is not a
     # metadata lock: the operator must exclude concurrent administration.
@@ -136,9 +137,11 @@ def manage_language(conn, database, name, language, expected_sid, test):
     cursor = conn.cursor()
     try:
         with contextlib.closing(cursor):
+            outcome.update(status="uncertain", phase="write")
             cursor.execute(statement, params)
             while cursor.nextset():
                 pass
+        outcome["phase"] = "readback"
         after = _login(conn, name, language, expected_sid)
     except Exception:
         raise Refusal("Login language change not verified; inspect before retrying") from None
@@ -146,4 +149,5 @@ def manage_language(conn, database, name, language, expected_sid, test):
             or after["create_date"] != before["create_date"]
             or after["default_language"] != language):
         raise Refusal("Login or language verification failed; inspect before retrying")
-    return result
+    outcome.update(result=True, status="applied", confirmed=changes, changes=changes)
+    return outcome

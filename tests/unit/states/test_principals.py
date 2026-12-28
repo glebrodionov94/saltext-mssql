@@ -237,7 +237,7 @@ def test_direct_permissions_independent_of_inherited(monkeypatch):
                          for name, kind in rows[params[-1]].items()]}
 
     monkeypatch.setattr(perms, "execute_query", query)
-    direct, _ = perms.snapshot(None, target, perms._Identity(300, 0, 7, None, None))
+    direct, _ = perms.snapshot(None, target, perms._Identity(300, 0, 7, None, None, "S", "aa", "2025-01-01T00:00:00"))
     names = {key: key for key in inherited}
     desired = {"grant": ["SELECT"], "deny": ["UPDATE"], "revoke": ["DELETE"]}
     for _ in range(2):
@@ -621,3 +621,88 @@ def test_role_cannot_become_fixed_between_member_changes(catalog):
     result = role.present("team", members=["alice", "bob"])
     assert result["result"] is False and not result["changes"]
     assert len(catalog["writes"]) == 1
+
+
+def test_principal_partial_status(catalog):
+    principal(catalog, "team", "R")
+    for member in ("alice", "bob"):
+        principal(catalog, member)
+    opts = {"members": ["alice", "bob"]}
+    plan = security.manage_principal("team", "server_role", options=opts)
+    assert plan["status"] == "planned" and plan["confirmed"] == {}
+    catalog["apply"] = lambda sql: catalog["members"].add("alice")
+    result = security.manage_principal("team", "server_role", options=opts, test=False, confirm=True)
+    assert result["status"] == "uncertain" and not result["result"]
+    assert result["phase"] == "readback"
+    assert result["plan"] == plan["changes"] and result["changes"] == result["confirmed"]
+    assert list(result["confirmed"]) == ["add:alice"]
+    assert len(catalog["writes"]) == 2
+
+
+def test_direct_mapping_metadata(catalog):
+    login_row = principal(catalog)
+    row = principal(catalog, "u", db="Lab", login_name="old", authentication_type=1)
+    changed = security.map_database_user("u", "app", "Lab", confirm=True)
+    assert changed["attempted"] and not changed["verified"] and changed["name"] == "u"
+    row.update(login_name="app", sid=login_row["sid"])
+    noop = security.map_database_user("u", "app", "Lab", confirm=True)
+    assert not noop["attempted"] and noop["verified"] and "rowcount" not in noop
+    assert len(catalog["writes"]) == 1
+
+
+@pytest.mark.parametrize("db", [None, "Lab"])
+def test_strict_membership_requires_both_nodes(catalog, db):
+    probe = security.database_role_membership if db else security.server_role_membership
+    args = ("team", "app", db) if db else ("team", "app")
+    assert not probe(*args)["result"]
+    principal(catalog, "team", "R", db or "master")
+    assert not probe(*args)["result"]
+    principal(catalog, db=db or "master")
+    assert probe(*args)["is_member"] is False
+    catalog["members"].add("app")
+    assert probe(*args)["is_member"] is True
+    catalog["visible"] = 0
+    assert not probe(*args)["result"]
+
+
+@pytest.mark.parametrize("kind,db", [("login", None), ("user", "Lab"),
+                                     ("server_role", None), ("database_role", "Lab")])
+def test_catalog_settings_round_trip(catalog, monkeypatch, kind, db):
+    is_role = kind.endswith("role")
+    principal(catalog, "app", db=db or "master", kind="R" if is_role else "S",
+              owner="lead", authentication_type=0, login_name=None, default_schema_name="reports",
+              default_database_name="master", is_policy_checked=1, is_expiration_checked=0)
+    principal(catalog, "lead", db=db or "master")
+    row = {"name": "app", "catalog_visible": 1, "supported": 1}
+    if is_role:
+        row.update(owner="lead")
+    elif db:
+        row.update(user_type="SQL_USER", authentication_type=0, login_name=None,
+                   default_schema_name="reports", mapped_type=None)
+    else:
+        row.update(login_type="SQL_LOGIN", is_disabled=0, default_database_name="master",
+                   is_policy_checked=1, is_expiration_checked=0)
+    with monkeypatch.context() as reader:
+        reader.setattr(security, "_query", lambda *_: {"rows": [row]})
+        info = getattr(security, ("database_user" if kind == "user" else kind) + "_info")
+        item = info("app", include_settings=True, **({"database": db} if db else {}))
+    settings = item["role" if is_role else kind]["settings"]
+    assert settings and not {"allow_drop", "exact", "password_profile"}.intersection(settings)
+    for test in (True, False):
+        reply = security.manage_principal("app", kind, database=db, options=settings,
+                                          test=test, confirm=not test)
+        assert reply["status"] == "noop" and reply["changes"] == {}
+    assert not catalog["writes"]
+
+
+@pytest.mark.parametrize("flag", ["absent", "allow_drop"])
+def test_present_does_not_accept_removal_flags(catalog, flag):
+    result = security.manage_principal("app", "login", options={flag: False}, test=False, confirm=True)
+    assert result["result"] is False and not catalog["writes"]
+
+
+def test_one_shot_preflight_is_not_an_attempt(catalog):
+    for result in (security.drop_login("app"), security.drop_login("app", confirm=True)):
+        assert result["result"] is False and result["status"] == "failed"
+        assert not result["attempted"] and not result["verified"]
+    assert not catalog["writes"]

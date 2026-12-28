@@ -141,7 +141,8 @@ def editable(**overrides):
 def test_language_preview_apply_repeat(monkeypatch, catalog):
     catalog.rows = [editable()]
     change = {"default_language": {"old": "us_english", "new": "Deutsch"}}
-    assert language(monkeypatch) == {"result": True, "changes": change, "test": True}
+    assert language(monkeypatch) == {"result": True, "changes": change, "test": True,
+                                     "status": "planned", "phase": "plan", "plan": change, "confirmed": {}}
     catalog.cursor.assert_not_called()
     writer = catalog.cursor.return_value
     writer.nextset.return_value = False
@@ -155,7 +156,8 @@ def test_language_preview_apply_repeat(monkeypatch, catalog):
 
     writer.execute.side_effect = apply
     result = language(monkeypatch, test=False, confirm=True)
-    assert result == {"result": True, "changes": change, "test": False}
+    assert result == {"result": True, "changes": change, "test": False,
+                      "status": "applied", "phase": "readback", "plan": change, "confirmed": change}
     assert len(catalog.reads) == 3
     assert language(monkeypatch, test=False, confirm=True)["changes"] == {}
     writer.execute.assert_called_once()
@@ -212,7 +214,8 @@ def test_language_creation_pin(monkeypatch, catalog, created):
     writer.execute.side_effect = lambda *_: catalog.rows[0].update(
         default_language="Deutsch", create_date=created)
     result = language(monkeypatch, test=False, confirm=True)
-    assert result["result"] is False and "changes" not in result
+    assert result["result"] is False and result["changes"] == result["confirmed"] == {}
+    assert result["status"] == "uncertain" and result["plan"]["default_language"]["new"] == "Deutsch"
     writer.execute.assert_called_once()
     sql, params = writer.execute.call_args.args
     assert "p.create_date" in sql and editable()["create_date"] in params
@@ -252,7 +255,8 @@ def test_language_uncertain_write_requires_inspection(monkeypatch, catalog, fail
         reads = Mock(side_effect=[{"rows": catalog.rows}, error])
         monkeypatch.setattr(_sql, "execute_query", reads)
     result = language(monkeypatch, test=False, confirm=True)
-    assert result["result"] is False and "changes" not in result
+    assert result["result"] is False and result["changes"] == result["confirmed"] == {}
+    assert result["status"] == "uncertain" and result["plan"]["default_language"]["new"] == "Deutsch"
     assert "credential-sentinel" not in str(result) + caplog.text
     assert "inspect before retrying" in result["error"]
     writer.execute.assert_called_once()

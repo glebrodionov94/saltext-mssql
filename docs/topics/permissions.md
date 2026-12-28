@@ -92,11 +92,19 @@ salt-call --local win_mssql_permission.info Reports object database=ERP schema_n
 ```
 
 The execution function `win_mssql_permission.manage` takes the same arguments
-as `info` plus the policy below. Supply `test=True` to preview or `confirm=True`
+as `info` except `include_settings`, plus the policy below. Supply `test=True` to preview or `confirm=True`
 to apply. Scope is one of `server`, `database`, `schema`, `object` or `endpoint`.
 Use separate unquoted names for each identifier, including names with dots.
 For the object state use `Schema` without `object_name`, or specify `Table`,
 `View` or `StoredProcedure` and an object name. The type must match the catalog.
+
+`info(include_settings=True)` retains the raw permission-to-state mapping and
+adds `selectors`, `settings` and `unmanaged`. When `settings` is not null,
+pass `**reply["selectors"], **reply["settings"], test=True` to `manage` to
+preview the same direct policy. Groups contain only manageable permissions;
+for example, endpoint rights other than CONNECT stay in `unmanaged`. Column
+exceptions remain separate. No usable permissions means `settings: null`, not
+an instruction to clear anything. No projection sets exact or removal flags.
 
 ## Policy and removal
 
@@ -112,7 +120,7 @@ spelling (`ViewServerState`). Permission keywords are resolved against
 `sys.fn_builtin_permissions` on the target engine. Unknown or conflicting
 entries fail before any change. An empty policy without exact mode is invalid.
 
-For database scope, omit groups you do not want to manage. In the default
+For every scope, omit groups you do not want to manage. In the default
 mode, each supplied list in `permissions` or `exclude` must contain at least
 one name. For example, `permissions: {grant: [SELECT], deny: []}` fails
 without granting SELECT. Omit `deny` to leave unrelated denies alone.
@@ -155,7 +163,7 @@ leaves a direct deny intact.
   major ID zero by design.
 - Permission rows must identify the resolved class, securable and grantee and
   include a valid grantor and minor ID. The module rechecks the target and
-  principal before each `GRANT`, `DENY` or `REVOKE` and again before commit.
+  principal (including type, SID and creation time) before each `GRANT`, `DENY` or `REVOKE` and again before commit.
   If an identity changes, the state stops and rolls back any earlier statements
   in that transaction. Avoid concurrent changes to the same principals or targets;
   the checks do not lock out other administrators.
@@ -172,8 +180,14 @@ leaves a direct deny intact.
   has a column exception, the state refuses that change. Multiple grantors
   for a single direct permission also stop the operation.
 - Each changing state verifies the principal, target, direct permission set
-  and column exceptions before committing its transaction. A failure rolls back
-  that state. Earlier successful states are separate transactions.
+  and column exceptions before committing its transaction. A pre-commit failure
+  attempts rollback. Earlier successful states are separate transactions.
+- `manage` reports `phase` (plan, write, readback or commit), `status`, `plan`
+  and `confirmed`. `changes` shows the plan in preview and confirmed changes
+  otherwise. A lost commit acknowledgement or failed rollback after submission
+  yields `uncertain`, not proof of rollback. Inspect before retrying. `partial`
+  preserves an acknowledged commit if closing the connection failed. State
+  requires a boolean test flag and never treats integer zero as approval.
 
 ## Integration tests
 
