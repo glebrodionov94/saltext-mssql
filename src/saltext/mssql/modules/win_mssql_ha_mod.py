@@ -1,9 +1,9 @@
 """Local endpoint and WSFC availability group operations."""
 
 import time
-from collections.abc import Mapping
 from contextlib import closing
 
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils import _availability
 from saltext.mssql.utils import _endpoint
 from saltext.mssql.utils import _ha
@@ -18,6 +18,31 @@ _PLANNERS = {
     "database": _availability.database,
     "listener": _availability.listener,
 }
+
+
+_REPLICA = {"endpoint_url", "availability_mode", "failover_mode", "seeding_mode", "backup_priority"}
+_FIELDS = {
+    "group": _REPLICA | {"basic", "backup_preference", "failure_condition_level", "health_check_timeout"},
+    "replica": _REPLICA,
+    "listener": {"addresses", "dhcp", "port"},
+    "endpoint": {"endpoint_type", "state", "port", "ip_address", "forwarding", "forwarding_size"},
+    "database": set(),
+}
+
+
+def _confirmed(resource, plan, after):
+    # Multi-statement plans can stop after an intermediate listener binding or replica edit.
+    if not after.changes:
+        return plan.changes
+    if plan.action == "create" and resource == "listener":
+        return {"resource": dict(old=None, new=_availability.settings(resource, after, {}))}
+    result = {}
+    for key, change in plan.changes.items():
+        row = after.local if resource == "group" and key in _REPLICA else after.current
+        actual = row[key]
+        if actual != change["old"]:
+            result[key] = dict(old=change["old"], new=actual)
+    return result
 
 
 def __virtual__():
@@ -40,7 +65,7 @@ def _inputs(resource, name, group):
 
 def info(resource, name, group=None, instance_name="MSSQLSERVER"):
     """
-    Inspect local metadata. Pass settings as properties to manage; parent_exists is local.
+    Inspect local metadata. Pass item.settings to manage; parent_exists is local.
 
     CLI Example:
 
@@ -54,7 +79,7 @@ def info(resource, name, group=None, instance_name="MSSQLSERVER"):
             caps = _ha.capabilities(conn, resource)
             plan = _PLANNERS[resource](conn, caps, name, "info", **kwargs)
             current = plan.current
-            result = {"result": True, "exists": current is not None, resource: current}
+            result = {"result": True, "exists": current is not None, "item": None}
             if group is not None:
                 result["parent_exists"] = plan.parent is not None
                 if current and not plan.parent:
@@ -62,8 +87,9 @@ def info(resource, name, group=None, instance_name="MSSQLSERVER"):
             if current:
                 fields = (_endpoint.settings(current) if resource == "endpoint"
                           else _availability.settings(resource, plan, caps))
-                if fields:
-                    result["settings"] = fields
+                result["item"] = dict(id=dict(resource=resource, name=name, **kwargs),
+                                      scope=dict(instance_name=instance_name),
+                                      settings=fields, state=current)
             return result
     except Exception as exc:
         return {"result": False, "error": _ha.message(exc)}
@@ -73,10 +99,11 @@ def manage(
     resource,
     name,
     group=None,
-    properties=None,
+    settings={},
     ensure="present",
     instance_name="MSSQLSERVER",
     allow_drop=False,
+    allow_disruption=False,
     confirm=False,
     test=False,
 ):
@@ -88,8 +115,10 @@ def manage(
 
     .. code-block:: bash
 
-        salt-call --local win_mssql_ha.manage endpoint HADR properties='{"port":5022}' test=True
+        salt-call --local win_mssql_ha.manage endpoint HADR settings='{"port":5022}' test=True
     """
+    confirmed = {}
+    stage = "preflight"
     completed = 0
     progress = dict(planned=[], attempted=[], completed=[], verified=[])
     try:
@@ -104,14 +133,25 @@ def manage(
             raise _ha.Refusal("confirm and allow_drop must be booleans")
         if type(test) is not bool or (not test and confirm is not True):
             raise _ha.Refusal("Use test=True or confirm=True to manage HA configuration")
-        if properties is not None:
-            if not isinstance(properties, Mapping) or "group" in properties:
-                raise _ha.Refusal("Use a properties mapping and pass group separately")
-            if ensure != "present" and properties and not (
-                resource == "endpoint" and set(properties) == {"endpoint_type"}
-            ):
-                raise _ha.Refusal("Only present accepts resource configuration")
-            kwargs.update(properties)
+        if (not isinstance(settings, dict) or settings.keys() - _FIELDS[resource]
+                or any(value is None for value in settings.values())):
+            raise _ha.Refusal("Invalid HA settings")
+        if ensure != "present" and settings and not (
+            resource == "endpoint" and set(settings) == {"endpoint_type"}
+        ):
+            raise _ha.Refusal("Only present accepts resource configuration")
+        if type(allow_disruption) is not bool or (allow_disruption and resource != "endpoint"):
+            raise _ha.Refusal("allow_disruption is an endpoint-only boolean")
+        if resource == "endpoint":
+            _endpoint.options(**settings)
+            kwargs["allow_disruption"] = allow_disruption
+        elif resource == "listener":
+            _availability.listener_options(**settings)
+        elif resource in ("group", "replica"):
+            _availability.replica_options(**{k: settings[k] for k in settings.keys() & _REPLICA})
+            if resource == "group":
+                _availability.group_options(**{k: settings[k] for k in settings.keys() - _REPLICA})
+        kwargs.update(settings)
         with closing(connect(instance_name, __pillar__, 15, "master")) as conn:
             caps = _ha.capabilities(conn, resource)
             planner = _PLANNERS[resource]
@@ -120,16 +160,13 @@ def manage(
                                           instance_name=instance_name),
                             planned=list(range(1, len(plan.statements) + 1)), delta=plan.changes)
             if not plan.changes:
-                return {"result": True, "progress": progress, "changes": {}, "comment": f"No {resource} changes required"}
+                return _operation.outcome("noop", f"No {resource} changes required", progress=progress)
             _ha.authorize(conn, caps, resource, plan.action)
             if resource != "endpoint":
                 _availability.guard(resource, name, group, plan)
             if test:
-                return {
-                    "result": None, "progress": progress,
-                    "changes": plan.changes,
-                    "comment": f"Would {plan.action} {resource} on the local instance",
-                }
+                return _operation.outcome("planned", f"Would {plan.action} {resource} on the local instance",
+                                          plan.changes, progress=progress)
             # Include creation defaults in verification without managing them on
             # later runs where the caller left these properties unspecified.
             verify = dict(kwargs)
@@ -144,12 +181,14 @@ def manage(
                     verify["basic"] = created["basic"]
             before = plan
             for index, sql in enumerate(plan.statements):
+                stage = "guard"
                 if resource != "endpoint":
                     fresh = planner(conn, caps, name, ensure, **(verify if index else kwargs))
                     if fresh != before or fresh.statements != plan.statements[index:]:
                         raise _ha.Refusal("HA identity, role or remaining plan changed")
                     sql = _availability.guard(resource, name, group, fresh) + sql
                 with closing(conn.cursor()) as cursor:
+                    stage = "apply"
                     progress["attempted"].append(index + 1)
                     cursor.execute(sql)
                     while cursor.nextset():
@@ -157,6 +196,7 @@ def manage(
                     completed += 1
                     progress["completed"].append(completed)
                 # Retry only propagation of WSFC metadata, never a write or an ID mismatch.
+                stage = "readback"
                 for attempt in range(6):
                     try:
                         after = planner(conn, caps, name, ensure, **verify)
@@ -169,21 +209,20 @@ def manage(
                         if after.statements == plan.statements[index + 1:] and (
                                 after.statements or not after.changes):
                             progress["verified"].append(completed)
+                            confirmed = _confirmed(resource, plan, after)
                             before = after
                             break
                     if attempt < 5:
                         time.sleep(1)
                 else:
                     raise _ha.Refusal("Post-write verification did not converge")
-            return {"result": True, "changes": plan.changes, "progress": progress,
-                    "comment": f"Verified SQL Server {resource}"}
+            return _operation.outcome("applied", f"Verified SQL Server {resource}", confirmed,
+                                      progress=progress)
     except Exception as exc:
         message = _ha.message(exc)
         if completed:
             message += f". {completed} DDL statement(s) completed. Inspect state before retrying."
-        return {
-            "result": False,
-            "changes": {"completed_statements": completed} if completed else {},
-            "error": message, "progress": progress,
-            "error_code": "unknown_outcome" if progress["attempted"] else "preflight_failed",
-        }
+        status = "partial" if confirmed else "uncertain" if progress["attempted"] else "failed"
+        return _operation.outcome(status, message, confirmed, progress=progress,
+                                  code="unknown_outcome" if progress["attempted"] else "preflight_failed",
+                                  stage=stage)

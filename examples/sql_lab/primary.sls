@@ -5,17 +5,19 @@ lab_group:
   win_mssql_ag.present:
     - name: {{ lab.group | tojson }}
     - instance_name: {{ lab.instance | tojson }}
-    - endpoint_url: {{ lab.primary_url | tojson }}
-    - availability_mode: SYNCHRONOUS_COMMIT
-    - failover_mode: MANUAL
+    - settings:
+        endpoint_url: {{ lab.primary_url | tojson }}
+        availability_mode: SYNCHRONOUS_COMMIT
+        failover_mode: MANUAL
 lab_partner:
   win_mssql_ag_replica.present:
     - name: {{ lab.partner | tojson }}
     - group: {{ lab.group | tojson }}
     - instance_name: {{ lab.instance | tojson }}
-    - endpoint_url: {{ lab.secondary_url | tojson }}
-    - availability_mode: SYNCHRONOUS_COMMIT
-    - failover_mode: MANUAL
+    - settings:
+        endpoint_url: {{ lab.secondary_url | tojson }}
+        availability_mode: SYNCHRONOUS_COMMIT
+        failover_mode: MANUAL
     - require:
       - win_mssql_ag: lab_group
 {% else %}

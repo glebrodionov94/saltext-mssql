@@ -54,7 +54,9 @@ class ReportAndDistributionTests(unittest.TestCase):
     def test_distribution_preview(self):
         before = replication.info(_ENGINE)
         self.assertTrue(before["result"], before)
-        result = dist.present(_ENGINE, _FOLDER, database=before["database"] or "distribution")
+        result = dist.present("distribution", _FOLDER, instance_name=_ENGINE,
+                              database=(before["item"]["state"]["database"] if before["exists"] else None)
+                              or "distribution")
         self.assertIsNot(result["result"], False, result)
         self.assertEqual(replication.info(_ENGINE), before)
 

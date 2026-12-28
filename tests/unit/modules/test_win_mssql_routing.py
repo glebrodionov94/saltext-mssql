@@ -48,7 +48,7 @@ def test_standalone_stops_at_capabilities(api, caps):
     caps.update(engine=2, edition="Standard Edition", hadr=0)
     calls = record(api, [caps])
     result = api.info(group="SalesAG")
-    assert result == {"result": True, "exists": False, "status": "disabled"}
+    assert result == {"result": True, "exists": False, "item": None, "status": "disabled"}
     api.connect.assert_called_once_with("MSSQLSERVER", {}, 10, "master")
     api.connect.return_value.close.assert_called_once()
     assert len(calls) == 1 and "IsHadrEnabled" in calls[0][0]
@@ -73,8 +73,8 @@ def test_inventory_groups_tied_priorities_and_preserves_fallback(api, caps, cata
     calls = record(api, [caps], catalog)
     result = api.info("SalesAG")
     assert result["result"] is True and result["exists"] is True
-    assert result["local_role"] == "PRIMARY"
-    current = result["properties"]
+    assert result["item"]["state"]["local_role"] == "PRIMARY"
+    current = result["item"]["state"]["properties"]
     assert current["dtc_support"] == "NONE" and current["db_failover"] is True
     assert list(current["replicas"]) == ["SQL01", "SQL02", "SQL03"]
     assert current["replicas"]["SQL01"] == {
@@ -99,7 +99,7 @@ def test_local_absence_is_distinct_from_failed_read(api, caps, catalog):
     caps.update(major=16)
     calls = record(api, [caps], [{"performance_state": 1}], absent(catalog, 16))
     result = api.info("SalesAG")
-    assert result == {"result": True, "exists": False, "status": "absent"}
+    assert result == {"result": True, "exists": False, "item": None, "status": "absent"}
     assert "g.is_contained" in calls[-1][0]
     record(api, [caps], [{"performance_state": 1}], PermissionError("secret-42"))
     failed = api.info("SalesAG")
@@ -168,8 +168,8 @@ def test_read_only_plan_is_deterministic_and_does_not_change_arguments(api, caps
     calls = record(api, [caps], catalog, [caps], list(reversed(catalog)))
     result = api.plan("SalesAG", wanted)
     assert result == {
-        "result": True, "status": "drift",
-        "changes": {
+        "result": True, "status": "planned", "comment": "Routing policy differs", "changes": {},
+        "plan": {
             "dtc_support": {"old": "NONE", "new": "PER_DB"},
             "db_failover": {"old": True, "new": False},
             "replicas": {
@@ -198,7 +198,7 @@ def test_matching_policies_ignore_tie_order_and_unmanaged_fields(api, caps, cata
         "SQL01": {"read_only_routing_list": [["SQL03", "SQL02"], "SQL01"]},
         "SQL02": {"read_only_routing_url": "tcp://sql02.example.org:1433"},
     }}
-    assert api.plan("SalesAG", desired) == {"result": True, "status": "matched", "changes": {}}
+    assert api.plan("SalesAG", desired) == {"result": True, "status": "noop", "comment": "Routing policy matches", "changes": {}}
 
 
 @pytest.mark.parametrize("bad", [
@@ -238,11 +238,11 @@ def test_validate_routes_after_merging_all_requested_options(api, caps, catalog)
     calls = record(api, [caps], catalog, [caps], catalog, [caps], catalog)
     assert api.plan("SalesAG", {"dtc_support": "NONE"})["result"] is False
     fix = {"replicas": {"SQL03": {"read_only_routing_url": "TCP://sql03:1433"}}}
-    assert api.plan("SalesAG", fix)["status"] == "drift"
+    assert api.plan("SalesAG", fix)["status"] == "planned"
     clear = {"replicas": {"SQL01": {"read_only_routing_list": []},
                           "SQL02": {"secondary_role_allow_connections": "NO"}}}
     result = api.plan("SalesAG", clear)
-    assert result["changes"]["replicas"]["SQL01"]["read_only_routing_list"]["new"] == []
+    assert result["plan"]["replicas"]["SQL01"]["read_only_routing_list"]["new"] == []
     assert len(calls) == 6
 
 
@@ -251,7 +251,7 @@ def test_nonprimary_absent_disabled_and_failed_inventory_are_not_noops(api, caps
         row["local_role"] = "SECONDARY"
     record(api, [caps], catalog, [caps], catalog, [caps], absent(catalog), [{**caps, "hadr": 0}],
            RuntimeError("secret-42"))
-    assert api.info("SalesAG")["local_role"] == "SECONDARY"
+    assert api.info("SalesAG")["item"]["state"]["local_role"] == "SECONDARY"
     for _ in range(4):
         result = api.plan("SalesAG", {"db_failover": True})
         assert result["result"] is False and result["changes"] == {} and "secret-42" not in str(result)
@@ -277,7 +277,7 @@ def test_bound_group_named_instance_and_granted_access(api, caps, catalog, major
             row["replica_server_name"] = caps["server_name"]
     replies = [[{"performance_state": 1}]] if major >= 16 else []
     calls = record(api, [caps], *replies, catalog)
-    assert api.plan(group, {"dtc_support": "NONE"}, instance_name="ERP")["status"] == "matched"
+    assert api.plan(group, {"dtc_support": "NONE"}, instance_name="ERP")["status"] == "noop"
     api.connect.assert_called_once_with("ERP", {}, 10, "master")
     assert calls[-1][1] == (group,) and group not in calls[-1][0]
 
@@ -296,6 +296,6 @@ def test_routing_settings(api, caps, catalog):
     unique = list({row["replica_id"]: dict(row, catalog_rows=3) for row in catalog}.values())
     record(api, [caps], unique, [caps], unique)
     snapshot = api.info("SalesAG")
-    settings = snapshot["settings"]
+    settings = snapshot["item"]["settings"]
     assert "read_only_routing_url" not in settings["replicas"]["SQL03"]
-    assert api.plan("SalesAG", settings)["status"] == "matched"
+    assert api.plan("SalesAG", settings)["status"] == "noop"

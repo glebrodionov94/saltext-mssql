@@ -1,6 +1,6 @@
 """Manage a dedicated local replication Distributor and Publisher."""
 
-from saltext.mssql.utils._instance_state import apply as _instance_apply
+from saltext.mssql.utils._ha_state import run as _run
 
 __virtualname__ = "win_mssql_replication"
 _FUNCTION = "win_mssql_replication.manage"
@@ -12,23 +12,8 @@ def __virtual__():
     return __virtualname__
 
 
-def _apply(name, **kwargs):
-    """Keep procedure evidence outside changes without parsing the provider comment."""
-    evidence = {}
-
-    def manage(**request):
-        response = __salt__[_FUNCTION](**request)
-        for key in ("status", "error_code", "progress"):
-            if key in response:
-                evidence[key] = response[key]
-        return response
-
-    result = _instance_apply(name, manage, __opts__, instance_name=name, **kwargs)
-    result.update(evidence)
-    return result
-
-
-def present(name, working_directory, database="distribution", admin_link_profile=None):
+def present(name, working_directory, database="distribution", admin_link_profile=None,
+            instance_name="MSSQLSERVER"):
     """
     Configure the local Distributor. A profile is used only for initial setup.
     A match makes no changes. Preview reports the plan without writing. A failed
@@ -37,17 +22,18 @@ def present(name, working_directory, database="distribution", admin_link_profile
 
     .. code-block:: yaml
 
-        ERP:
+        local_distribution:
           win_mssql_replication.present:
+            - instance_name: ERP
             - working_directory: D:/Replication/Snapshots
     """
-    return _apply(
-        name, database=database,
+    return _run(
+        name, __salt__[_FUNCTION], __opts__, database=database, instance_name=instance_name,
         working_directory=working_directory, admin_link_profile=admin_link_profile,
     )
 
 
-def absent(name, database="distribution", allow_drop=False):
+def absent(name, database="distribution", allow_drop=False, instance_name="MSSQLSERVER"):
     """
     Drop a dedicated local distribution database and configuration after dependency checks.
     With explicit drop consent an absent configuration makes no changes. Preview never
@@ -55,11 +41,12 @@ def absent(name, database="distribution", allow_drop=False):
 
     .. code-block:: yaml
 
-        ERP:
+        local_distribution:
           win_mssql_replication.absent:
+            - instance_name: ERP
             - allow_drop: true
     """
-    return _apply(
-        name, database=database,
+    return _run(
+        name, __salt__[_FUNCTION], __opts__, database=database, instance_name=instance_name,
         ensure="absent", allow_drop=allow_drop,
     )

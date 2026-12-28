@@ -94,8 +94,8 @@ def _replica(conn, caps, group, name):
     return row
 
 
-def _replica_fields(caps, current, local, endpoint_url, availability_mode, failover_mode,
-                    seeding_mode, backup_priority):
+def replica_options(endpoint_url=None, availability_mode=None, failover_mode=None,
+                    seeding_mode=None, backup_priority=None):
     fields = {}
     if endpoint_url is not None:
         fields["endpoint_url"] = _url(endpoint_url)
@@ -104,11 +104,17 @@ def _replica_fields(caps, current, local, endpoint_url, availability_mode, failo
     if failover_mode is not None:
         fields["failover_mode"] = ha.choice(failover_mode, ("AUTOMATIC", "MANUAL"), "failover mode")
     if seeding_mode is not None:
-        if caps["major"] < 13:
-            raise ha.Refusal("Explicit seeding mode requires SQL Server 2016 or later")
         fields["seeding_mode"] = ha.choice(seeding_mode, ("AUTOMATIC", "MANUAL"), "seeding mode")
     if backup_priority is not None:
         fields["backup_priority"] = ha.number(backup_priority, "backup_priority", 0, 100)
+    return fields
+
+
+def _replica_fields(caps, current, local, endpoint_url, availability_mode, failover_mode,
+                    seeding_mode, backup_priority):
+    if seeding_mode is not None and caps["major"] < 13:
+        raise ha.Refusal("Explicit seeding mode requires SQL Server 2016 or later")
+    fields = replica_options(endpoint_url, availability_mode, failover_mode, seeding_mode, backup_priority)
     if not current:
         if not endpoint_url:
             raise ha.Refusal("Creating a group or replica requires endpoint_url")
@@ -138,7 +144,7 @@ def _spec(name, fields):
     return f"{ha.literal(name)} WITH ({options})"
 
 
-def _update_replica(plan, group, name, current, fields, prefix=""):
+def _update_replica(plan, group, name, current, fields):
     # SQL accepts a single MODIFY option at a time. Leave AUTOMATIC before
     # switching to asynchronous commit, and become synchronous before AUTOMATIC.
     order = list(fields)
@@ -147,7 +153,22 @@ def _update_replica(plan, group, name, current, fields, prefix=""):
         order.insert(0, "failover_mode")
     for key in order:
         sql = f"ALTER AVAILABILITY GROUP {ha.identifier(group)} MODIFY REPLICA ON "
-        plan.change(prefix + key, current[key], fields[key], sql + _spec(name, {key: fields[key]}))
+        plan.change(key, current[key], fields[key], sql + _spec(name, {key: fields[key]}))
+
+
+def group_options(basic=None, backup_preference=None, failure_condition_level=None, health_check_timeout=None):
+    if basic is not None and type(basic) is not bool:
+        raise ha.Refusal("basic must be a boolean")
+    options = {}
+    if backup_preference is not None:
+        options["backup_preference"] = ha.choice(backup_preference, _BACKUPS, "backup preference")
+        if basic and options["backup_preference"] != "PRIMARY":
+            raise ha.Refusal("Basic groups only support primary backups")
+    if failure_condition_level is not None:
+        options["failure_condition_level"] = ha.number(failure_condition_level, "failure_condition_level", 1, 5)
+    if health_check_timeout is not None:
+        options["health_check_timeout"] = ha.number(health_check_timeout, "health_check_timeout", 15000, 4294967295)
+    return options
 
 
 def group(
@@ -189,15 +210,7 @@ def group(
         basic = bool(current["basic_features"]) if current else caps["engine"] == 2
     if (basic and caps["major"] < 13) or (not basic and caps["engine"] == 2):
         raise ha.Refusal("This SQL Server version or edition does not support the requested AG type")
-    options = {}
-    if backup_preference is not None:
-        options["backup_preference"] = ha.choice(backup_preference, _BACKUPS, "backup preference")
-        if basic and options["backup_preference"] != "PRIMARY":
-            raise ha.Refusal("Basic groups only support primary backups")
-    if failure_condition_level is not None:
-        options["failure_condition_level"] = ha.number(failure_condition_level, "failure_condition_level", 1, 5)
-    if health_check_timeout is not None:
-        options["health_check_timeout"] = ha.number(health_check_timeout, "health_check_timeout", 15000, 4294967295)
+    options = group_options(basic, backup_preference, failure_condition_level, health_check_timeout)
     local = caps["server_name"]
     ha.identifier(local, "local replica")
     existing = _replica(conn, caps, name, local) if current else None
@@ -220,7 +233,7 @@ def group(
         for key, value in options.items():
             sql = f"ALTER AVAILABILITY GROUP {quoted} SET ({_assignment(key, value)})"
             plan.change(key, current[key], value, sql)
-        _update_replica(plan, name, local, existing, fields, "local.")
+        _update_replica(plan, name, local, existing, fields)
     return plan
 
 
@@ -366,6 +379,19 @@ def _listener(conn, group, name):
     return current
 
 
+def listener_options(port=None, addresses=None, dhcp=None):
+    if port is not None:
+        ha.number(port, "listener port")
+    if dhcp is not None and type(dhcp) is not bool:
+        raise ha.Refusal("dhcp must be a boolean")
+    if addresses is not None and (not isinstance(addresses, (list, tuple)) or not addresses or dhcp):
+        raise ha.Refusal("Specify a nonempty address list or DHCP, never both")
+    wanted = sorted({_ip(value) for value in (addresses or [])})
+    if len({ip.split("/")[0] for ip in wanted}) != len(wanted):
+        raise ha.Refusal("Conflicting subnet masks for one IP address")
+    return wanted
+
+
 def listener(conn, caps, name, ensure, group, port=None, addresses=None, dhcp=None):
     if not isinstance(name, str) or not _HOST.fullmatch(name):
         raise ha.Refusal("The listener must be a DNS host label of up to 63 characters")
@@ -382,15 +408,7 @@ def listener(conn, caps, name, ensure, group, port=None, addresses=None, dhcp=No
         if current:
             plan.remove(f"{prefix} REMOVE LISTENER {dns}")
         return plan
-    if port is not None:
-        ha.number(port, "listener port")
-    if dhcp is not None and type(dhcp) is not bool:
-        raise ha.Refusal("dhcp must be a boolean")
-    if addresses is not None and (not isinstance(addresses, (list, tuple)) or not addresses or dhcp):
-        raise ha.Refusal("Specify a nonempty address list or DHCP, never both")
-    wanted = sorted({_ip(value) for value in (addresses or [])})
-    if len({ip.split("/")[0] for ip in wanted}) != len(wanted):
-        raise ha.Refusal("Conflicting subnet masks for one IP address")
+    wanted = listener_options(port, addresses, dhcp)
     if not current:
         if dhcp:
             config = "WITH DHCP"

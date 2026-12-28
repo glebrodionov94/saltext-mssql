@@ -2,6 +2,7 @@
 
 from contextlib import closing
 
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils import _ha
 from saltext.mssql.utils import _routing
 from saltext.mssql.utils._connection import connect
@@ -19,7 +20,7 @@ def __virtual__():
 def info(group, instance_name="MSSQLSERVER"):
     """
     Return local AG policy inventory, or disabled/absent status. Never contact peers.
-    For comparison pass settings as properties; unset URLs are not a reset request.
+    For comparison pass item.settings to plan; unset URLs are not a reset request.
 
     CLI Example:
 
@@ -35,43 +36,53 @@ def info(group, instance_name="MSSQLSERVER"):
             if snapshot.get("exists"):
                 fields = snapshot["properties"]
                 replicas = fields["replicas"]
-                snapshot["settings"] = {**fields, "replicas": {
+                settings = {**fields, "replicas": {
                     name: {key: value for key, value in options.items() if value is not None}
                     for name, options in replicas.items()
                 }}
-                snapshot["unset_routing_urls"] = [
+                unset = [
                     name for name, options in replicas.items() if options["read_only_routing_url"] is None
                 ]
-            return snapshot
+                item = dict(id=dict(group=group), scope=dict(instance_name=instance_name),
+                            settings=settings, state=dict(local_role=snapshot["local_role"],
+                                                          properties=fields, unset_routing_urls=unset))
+                return dict(result=True, exists=True, item=item)
+            return dict(snapshot, item=None)
     except Exception:
         return {"result": False, "error": "Cannot read local AG policy metadata"}
 
 
-def plan(group, properties, instance_name="MSSQLSERVER"):
+def plan(group, settings, instance_name="MSSQLSERVER"):
     """
-    Compare requested policies on a local primary. Return matched or drift with
+    Compare requested policies on a local primary. Return noop or planned with
     old/new values, never SQL or an authorization to change the group.
 
     CLI Example:
 
     .. code-block:: bash
 
-        salt-call --local win_mssql_routing.plan group=SalesAG properties='{"db_failover":true}'
+        salt-call --local win_mssql_routing.plan group=SalesAG settings='{"db_failover":true}'
     """
     try:
-        wanted = _routing.normalize(properties)
+        wanted = _routing.normalize(settings)
     except (TypeError, ValueError, KeyError):
-        return {"result": False, "changes": {}, "error": "Invalid routing properties"}
+        return _operation.outcome("failed", "Invalid routing properties", code="comparison_failed", stage="plan")
     snapshot = info(group, instance_name)
     if (
         not isinstance(snapshot, dict)
         or snapshot.get("result") is not True
         or snapshot.get("exists") is not True
-        or snapshot.get("local_role") != "PRIMARY"
+        or not isinstance(snapshot.get("item"), dict)
+        or snapshot["item"].get("id") != {"group": group}
+        or snapshot["item"].get("scope") != {"instance_name": instance_name}
+        or not isinstance(snapshot["item"].get("state"), dict)
+        or snapshot["item"]["state"].get("local_role") != "PRIMARY"
     ):
-        return {"result": False, "changes": {}, "error": "Requires a readable local AG primary"}
+        return _operation.outcome("failed", "Requires a readable local AG primary", code="comparison_failed", stage="plan")
     try:
-        changes = _routing.compare(snapshot["properties"], wanted)
+        changes = _routing.compare(snapshot["item"]["state"]["properties"], wanted)
     except (TypeError, ValueError, KeyError):
-        return {"result": False, "changes": {}, "error": "Inconsistent AG routing policy"}
-    return {"result": True, "status": "drift" if changes else "matched", "changes": changes}
+        return _operation.outcome("failed", "Inconsistent AG routing policy", code="comparison_failed", stage="plan")
+    if changes:
+        return _operation.outcome("planned", "Routing policy differs", changes)
+    return _operation.outcome("noop", "Routing policy matches")

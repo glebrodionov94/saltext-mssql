@@ -1,6 +1,6 @@
 """Local SQL Server Audit states."""
 
-from saltext.mssql.utils._instance_state import apply as _apply
+from saltext.mssql.utils._ha_state import run as _apply
 
 __virtualname__ = "win_mssql_audit"
 _FUNCTION = "win_mssql_audit.manage"
@@ -12,8 +12,8 @@ def __virtual__():
     return __virtualname__
 
 
-def present(name, scope="audit", instance_name="MSSQLSERVER", database=None, target=None,
-            actions=None, enabled=True, allow_change=False):
+def present(name, scope="audit", instance_name="MSSQLSERVER", database=None, settings={},
+            allow_change=False):
     """
     Create if missing, preserving existing settings.
     No changes when satisfied; test mode previews without writes.
@@ -22,15 +22,15 @@ def present(name, scope="audit", instance_name="MSSQLSERVER", database=None, tar
 
         Trail:
           win_mssql_audit.present:
-            - target: C:/Logs
+            - settings: {target: C:/Logs}
     """
     return _apply(name, __salt__[_FUNCTION], __opts__, name=name, scope=scope,
-                  instance_name=instance_name, database=database, ensure="present", target=target, actions=actions,
-                  enabled=enabled, allow_change=allow_change)
+                  instance_name=instance_name, database=database, ensure="present", settings=settings,
+                  allow_change=allow_change)
 
 
-def managed(name, scope="audit", instance_name="MSSQLSERVER", database=None, target=None,
-            actions=None, enabled=True, allow_change=False,
+def managed(name, scope="audit", instance_name="MSSQLSERVER", database=None, settings={},
+            allow_change=False,
             add_groups=None, remove_groups=None, allow_remove=False):
     """
     Reconcile destination, groups and enabled state. Instead of actions, use
@@ -44,13 +44,12 @@ def managed(name, scope="audit", instance_name="MSSQLSERVER", database=None, tar
         LoginEvents:
           win_mssql_audit.managed:
             - scope: server
-            - target: Trail
-            - enabled: false
+            - settings: {target: Trail, enabled: false}
             - add_groups: [LOGOUT_GROUP]
     """
     return _apply(name, __salt__[_FUNCTION], __opts__, name=name, scope=scope,
-                  instance_name=instance_name, database=database, ensure="managed", target=target, actions=actions,
-                  enabled=enabled, allow_change=allow_change, add_groups=add_groups,
+                  instance_name=instance_name, database=database, ensure="managed", settings=settings,
+                  allow_change=allow_change, add_groups=add_groups,
                   remove_groups=remove_groups, allow_remove=allow_remove)
 
 

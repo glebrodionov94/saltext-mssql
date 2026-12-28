@@ -25,34 +25,52 @@ class AuditTests(unittest.TestCase):
                          is_admin=1)
         self.read.return_value = self.data
 
+    def test_projection(self):
+        self.data["items"] = [self.item]
+        item, = api.inventory()["items"]
+        self.assertEqual(item["scope"], {"instance_name": "MSSQLSERVER"})
+        result = api.manage(**item["id"], **item["scope"], settings=item["settings"], test=True)
+        self.assertEqual(result["status"], "noop")
+        self.assertEqual(result["changes"], {})
+        self.write.assert_not_called()
+
+    def test_omission_preserves_disabled_and_invalid_settings_never_read(self):
+        for bad in (None, {"enabled": None}, {"unknown": True}, {"actions": None}, {"target": None}):
+            self.assertEqual(api.manage("Trail", settings=bad, test=True)["status"], "failed")
+        self.read.assert_not_called()
+        self.data["items"] = [dict(self.item, enabled=False, runtime=None)]
+        result = api.manage("Trail", settings={"target": "C:/Logs"}, test=True)
+        self.assertEqual(result["status"], "noop")
+        self.write.assert_not_called()
+
     def test_present_shape(self):
         spec = dict(name="Spec", scope="server", database=None, actions=["FAILED_LOGIN_GROUP"],
                     enabled=True, target="Trail", guid="guid", individual=False)
         self.data["items"] = [self.item, spec]
         for args in (dict(actions=[]), dict(target=7), dict(actions=["INVALID"])):
-            self.assertFalse(state.present("Spec", scope="server", **args)["result"])
-        self.assertFalse(state.present("Trail", target="relative")["result"])
+            self.assertFalse(state.present("Spec", scope="server", settings=args)["result"])
+        self.assertFalse(state.present("Trail", settings=dict(target="relative"))["result"])
         self.assertTrue(state.present("Spec", scope="server")["result"])
         self.write.assert_not_called()
 
     def test_progress(self):
         self.data["items"] = [self.item]
-        result = api.manage("Trail", target="D:/New", allow_change=True, test=True)
+        result = api.manage("Trail", settings=dict(target="D:/New"), allow_change=True, test=True)
         self.assertEqual(result["progress"]["planned"], ["disable", "alter", "enable"])
         self.assertEqual(result["progress"]["attempted"], [])
         self.assertEqual(result["progress"]["delta"]["target"]["old"], self.item["target"])
 
     def test_preview_and_apply(self):
-        self.assertIsNone(state.present("Trail", target="C:/Logs")["result"])
+        self.assertIsNone(state.present("Trail", settings=dict(target="C:/Logs"))["result"])
         self.write.assert_not_called()
         self.opts["test"] = False
         final = dict(self.data, items=[self.item])
         disabled = dict(self.item, enabled=False, runtime=None)
         self.read.side_effect = [self.data, dict(self.data, items=[disabled]), final, final]
-        applied = state.managed("Trail", target="C:/Logs")
+        applied = state.managed("Trail", settings=dict(target="C:/Logs"))
         self.assertTrue(applied["result"], applied)
-        self.assertTrue(applied["changes"]["enabled"])
-        self.assertEqual(state.managed("Trail", target="c:/logs/")["changes"], {})
+        self.assertTrue(applied["changes"]["enabled"]["new"])
+        self.assertEqual(state.managed("Trail", settings=dict(target="c:/logs/"))["changes"], {})
         self.assertEqual(self.write.call_count, 2)
         self.assertIn("CREATE SERVER AUDIT [Trail]", self.write.call_args_list[0].args[1])
         self.assertIn("STATE = ON", self.write.call_args_list[1].args[1])
@@ -60,7 +78,7 @@ class AuditTests(unittest.TestCase):
     def test_scoped_specifications(self):
         for scope, db, action in [("server", None, "FAILED_LOGIN_GROUP"),
                                   ("database", "Sales", "DATABASE_OBJECT_CHANGE_GROUP")]:
-            args = dict(scope=scope, database=db, target="Trail", actions=[action.lower(), action])
+            args = dict(scope=scope, database=db, settings=dict(target="Trail", actions=[action.lower(), action]))
             self.read.side_effect = None
             self.data["items"] = []
             self.assertFalse(state.managed("Spec", **args)["result"])
@@ -88,11 +106,11 @@ class AuditTests(unittest.TestCase):
         spec = dict(name="Spec", scope="server", database=None, actions=["FAILED_LOGIN_GROUP"],
                     enabled=True, target="Trail", guid="guid", individual=False)
         self.data["items"] = [self.item, spec]
-        args = dict(scope="server", target="Trail", actions=["SUCCESSFUL_LOGIN_GROUP"])
+        args = dict(scope="server", settings=dict(target="Trail", actions=["SUCCESSFUL_LOGIN_GROUP"]))
         self.assertFalse(state.managed("Spec", **args)["result"])
         self.assertEqual(state.present("Spec", **args)["changes"], {})
         result = state.managed("Spec", allow_change=True, **args)
-        self.assertEqual(result["changes"]["planned"], ["disable", "actions", "enable"])
+        self.assertEqual(result["progress"]["planned"], ["disable", "actions", "enable"])
         self.write.assert_not_called()
         self.opts["test"] = False
         self.write.side_effect = [None, RuntimeError("private")]
@@ -100,7 +118,7 @@ class AuditTests(unittest.TestCase):
         self.read.side_effect = [self.data, self.data, disabled, disabled]
         result = state.managed("Spec", allow_change=True, **args)
         self.assertFalse(result["result"])
-        self.assertEqual(result["changes"], {"completed": ["disable"], "enabled": False})
+        self.assertEqual(result["changes"], {"enabled": {"old": True, "new": False}})
         self.assertNotIn("private", str(result))
         self.assertEqual(self.write.call_count, 2)
 
@@ -125,14 +143,13 @@ class AuditTests(unittest.TestCase):
         self.opts["test"] = False
         for change in (dict(major=13), dict(engine=4), dict(is_admin=0)):
             self.read.return_value = dict(self.data, **change)
-            self.assertFalse(state.managed("Trail", target="C:/Logs")["result"])
+            self.assertFalse(state.managed("Trail", settings=dict(target="C:/Logs"))["result"])
         self.read.return_value = self.data
         for path in ("APPLICATION_LOG", "//host/share", "C:/../etc", "C:/a'bad"):
-            self.assertFalse(state.managed("Trail", target=path)["result"])
+            self.assertFalse(state.managed("Trail", settings=dict(target=path))["result"])
         self.data["items"] = [self.item]
         for action in ("FAILED_LOGIN_GROUP); DROP", "UNKNOWN", "SELECT"):
-            self.assertFalse(state.managed("Spec", scope="server", target="Trail",
-                                           actions=[action])["result"])
+            self.assertFalse(state.managed("Spec", scope="server", settings=dict(target="Trail", actions=[action]))["result"])
         self.assertFalse(state.absent("Trail")["result"])
         self.write.assert_not_called()
 
@@ -141,10 +158,10 @@ class AuditTests(unittest.TestCase):
         failed = dict(self.item, runtime="TARGET_CREATION_FAILED")
         created = dict(self.data, items=[dict(self.item, enabled=False, runtime=None)])
         self.read.side_effect = [self.data, created, dict(self.data, items=[failed])]
-        result = state.managed("Trail", target="C:/Logs")
+        result = state.managed("Trail", settings=dict(target="C:/Logs"))
         self.assertFalse(result["result"])
-        self.assertEqual(result["changes"]["runtime"], "TARGET_CREATION_FAILED")
-        self.assertTrue(result["changes"]["enabled"])
+        self.assertEqual(result["runtime"], "TARGET_CREATION_FAILED")
+        self.assertTrue(result["enabled"])
 
     def test_incomplete_dependency_inventory(self):
         self.opts["test"] = False
@@ -156,15 +173,15 @@ class AuditTests(unittest.TestCase):
 
     def test_target_and_preservation(self):
         self.data["items"] = [self.item]
-        self.assertFalse(state.managed("Trail", target="D:/Logs")["result"])
-        result = state.managed("Trail", target="D:/Logs", allow_change=True)
-        self.assertEqual(result["changes"]["planned"], ["disable", "alter", "enable"])
-        self.assertEqual(state.absent("Trail", allow_drop=True)["changes"]["planned"],
+        self.assertFalse(state.managed("Trail", settings=dict(target="D:/Logs"))["result"])
+        result = state.managed("Trail", settings=dict(target="D:/Logs"), allow_change=True)
+        self.assertEqual(result["progress"]["planned"], ["disable", "alter", "enable"])
+        self.assertEqual(state.absent("Trail", allow_drop=True)["progress"]["planned"],
                          ["disable", "drop"])
-        self.assertFalse(state.managed("Trail", target="C:/Logs", enabled=False)["result"])
+        self.assertFalse(state.managed("Trail", settings=dict(target="C:/Logs", enabled=False))["result"])
         self.data["items"].append(dict(name="Another", scope="server", database=None,
                                        guid="guid", enabled=True))
-        result = state.managed("Spec", target="Trail", scope="server", actions=["LOGOUT_GROUP"])
+        result = state.managed("Spec", settings=dict(target="Trail", actions=["LOGOUT_GROUP"]), scope="server")
         self.assertFalse(result["result"])
         self.write.assert_not_called()
 
@@ -178,7 +195,7 @@ class AuditTests(unittest.TestCase):
         self.assertEqual([call.args[1] for call in self.write.call_args_list],
                          ["ALTER SERVER AUDIT [Trail] WITH (STATE = OFF)"])
         self.assertIs(result["result"], False)
-        self.assertEqual(result["changes"]["completed"], ["disable"])
+        self.assertEqual(result["progress"]["completed"], ["disable"])
 
     def test_intermediate_read_failure_or_ignored_disable_stops_before_alter(self):
         self.opts["test"] = False
@@ -186,10 +203,10 @@ class AuditTests(unittest.TestCase):
         for observation in (self.data, RuntimeError("private")):
             self.write.reset_mock()
             self.read.side_effect = [self.data, self.data, observation]
-            result = state.managed("Trail", target="D:/Logs", allow_change=True)
+            result = state.managed("Trail", settings=dict(target="D:/Logs"), allow_change=True)
             self.assertIs(result["result"], False)
             self.assertNotIn("private", str(result))
-            self.assertEqual(result["changes"]["completed"], ["disable"])
+            self.assertEqual(result["progress"]["completed"], ["disable"])
             self.write.assert_called_once()
 
     def test_activation_cannot_verify_a_replacement(self):
@@ -200,7 +217,7 @@ class AuditTests(unittest.TestCase):
             initial = dict(self.data, items=[dict(disabled, audit_id=17)])
             self.read.side_effect = [initial, initial,
                                      dict(self.data, items=[{**self.item, "audit_id": 17, **drift}])]
-            result = state.managed("Trail", target="C:/Logs")
+            result = state.managed("Trail", settings=dict(target="C:/Logs", enabled=True))
             self.assertIs(result["result"], False)
             self.write.assert_called_once()
 
@@ -218,11 +235,10 @@ class AuditTests(unittest.TestCase):
                         dict(edited, enabled=True)]
             self.read.side_effect = [dict(self.data, items=[old, self.item, spec])
                                      for spec in sequence]
-            result = state.managed("Spec", target="Trail", scope="server",
-                                   actions=edited["actions"], allow_change=True)
+            result = state.managed("Spec", settings=dict(target="Trail", actions=edited["actions"]), scope="server", allow_change=True)
             self.assertIs(result["result"], spec_id == 11, result)
             expected = ["disable", "retarget", "actions", "enable"]
-            self.assertEqual(result["changes"]["completed"],
+            self.assertEqual(result["progress"]["completed"],
                              expected if spec_id == 11 else expected[:2])
             self.assertEqual(self.write.call_count, 4 if spec_id == 11 else 2)
 
@@ -235,7 +251,8 @@ class AuditTests(unittest.TestCase):
         self.assertIs(result["result"], False)
         self.assertNotIn("private", str(result))
         self.write.assert_called_once()
-        self.assertEqual(result["changes"], {"completed": ["drop"], "enabled": None})
+        self.assertEqual(result["progress"]["completed"], ["drop"])
+        self.assertIsNone(result["changes"]["enabled"]["new"])
 
     def test_existing_audit_changed_before_first_write(self):
         self.opts["test"] = False
@@ -285,7 +302,7 @@ class CatalogTests(unittest.TestCase):
             inventory = api.inventory()
             self.assertIs(inventory["result"], True)
             self.assertNotIn("private", str(inventory))
-            result = api.manage("Trail", target="D:/Logs", enabled=False,
+            result = api.manage("Trail", settings=dict(target="D:/Logs", enabled=False),
                                 confirm=True, allow_change=True)
             self.write.assert_called_once()
             self.assertNotIn("private", str(result))
@@ -317,7 +334,7 @@ class CatalogTests(unittest.TestCase):
             result = api.manage("Spec", scope="database", database="Sales", ensure="absent",
                                 confirm=True, allow_drop=True)
             self.assertIs(result["result"], True, result)
-            self.assertEqual(result["changes"]["completed"], ["disable", "drop"])
+            self.assertEqual(result["progress"]["completed"], ["disable", "drop"])
             self.assertEqual(self.write.call_count, 2)
 
     def test_incomplete_identity_or_state_cannot_authorize_drop(self):

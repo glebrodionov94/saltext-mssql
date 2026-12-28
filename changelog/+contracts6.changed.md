@@ -1,0 +1,1 @@
+Migrate local HA, endpoint, routing, SQL Audit and distribution contracts to scoped inventory, reusable settings and separate execution plans and verified changes. Select the instance explicitly in Always On and distribution states.

@@ -39,9 +39,9 @@ def test_read_disabled_file(catalog):
     api, row, cursor = catalog
     result = api.info("Trail", instance_name="DEV")
     assert result["result"] is True, result
-    assert result["options"]["guid"] == GUID
-    assert result["options"]["max_size_mb"] == 0
-    assert result["options"]["queue_delay"] == 1000
+    assert result["item"]["state"]["guid"] == GUID
+    assert result["item"]["state"]["max_size_mb"] == 0
+    assert result["item"]["state"]["queue_delay"] == 1000
     api.connect.assert_called_once_with("DEV", {}, 15, "master")
     sql, params = cursor.execute.call_args.args
     assert "sys.server_file_audits" in sql and params == ("Trail",)
@@ -63,7 +63,7 @@ def test_unsupported_catalog(catalog, bad):
     assert result["result"] is False
     assert "sensitive" not in str(result) and "private" not in str(result)
     assert cursor.execute.call_count == 1
-    refused = api.manage("Trail", GUID, queue_delay=2000, allow_change=True, confirm=True)
+    refused = api.manage("Trail", GUID, settings=dict(queue_delay=2000), allow_change=True, confirm=True)
     assert refused["result"] is False and not writes(cursor)
     assert "sensitive" not in str(refused) and "private" not in str(refused)
 
@@ -75,9 +75,9 @@ def writes(cursor):
 
 def test_queue_lifecycle(catalog):
     api, row, cursor = catalog
-    request = dict(name="Trail", guid=GUID, queue_delay=2000, allow_change=True)
+    request = dict(name="Trail", guid=GUID, settings=dict(queue_delay=2000), allow_change=True)
     preview = api.manage(**request, test=True)
-    assert preview["result"] is None and preview["changes"] == {
+    assert preview["status"] == "planned" and preview["plan"] == {
         "queue_delay": {"old": 1000, "new": 2000}}
     assert not writes(cursor)
 
@@ -87,7 +87,7 @@ def test_queue_lifecycle(catalog):
 
     cursor.execute.side_effect = apply
     result = api.manage(**request, confirm=True)
-    assert result["result"] is True and result["changes"] == preview["changes"]
+    assert result["result"] is True and result["changes"] == preview["plan"]
     assert cursor.execute.call_count == 5  # preview, plan, pre-write guard, ALTER, readback
     for test in (False, True):
         repeat = api.manage(**request, test=test, confirm=not test)
@@ -97,10 +97,10 @@ def test_queue_lifecycle(catalog):
 
 def test_file_and_queue(catalog):
     api, row, cursor = catalog
-    request = dict(name="Trail", guid=GUID, max_size_mb=128, max_rollover_files=8,
-                   on_failure="CONTINUE", queue_delay=3000, allow_change=True)
+    request = dict(name="Trail", guid=GUID, settings=dict(max_size_mb=128, max_rollover_files=8,
+                   on_failure="CONTINUE", queue_delay=3000), allow_change=True)
     preview = api.manage(**request, test=True)
-    assert preview["result"] is None and not writes(cursor)
+    assert preview["status"] == "planned" and not writes(cursor)
 
     def apply(sql, *args):
         if sql.startswith("ALTER"):
@@ -108,7 +108,7 @@ def test_file_and_queue(catalog):
 
     cursor.execute.side_effect = apply
     result = api.manage(**request, confirm=True)
-    assert result["result"] is True and result["changes"] == preview["changes"]
+    assert result["result"] is True and result["changes"] == preview["plan"]
     assert api.manage(**request, confirm=True)["changes"] == {}
     assert writes(cursor) == ["ALTER SERVER AUDIT [Trail] TO FILE (MAXSIZE = 128 MB, "
                               "MAX_ROLLOVER_FILES = 8) WITH (QUEUE_DELAY = 3000)"]
@@ -116,8 +116,8 @@ def test_file_and_queue(catalog):
 
 def test_numeric_filter_lifecycle(catalog):
     api, row, cursor = catalog
-    request = dict(name="Trail", guid=GUID, filter_event_id=27, allow_change=True)
-    assert api.manage(**request, test=True)["result"] is None
+    request = dict(name="Trail", guid=GUID, settings=dict(filter_event_id=27), allow_change=True)
+    assert api.manage(**request, test=True)["status"] == "planned"
     assert not writes(cursor)
 
     def apply(sql, *args):
@@ -127,7 +127,7 @@ def test_numeric_filter_lifecycle(catalog):
     cursor.execute.side_effect = apply
     assert api.manage(**request, confirm=True)["result"] is True
     assert api.manage(**request, confirm=True)["changes"] == {}
-    request.pop("filter_event_id")
+    request["settings"].pop("filter_event_id")
     assert api.manage(**request, remove_filter=True, confirm=True)["result"] is True
     assert api.manage(**request, remove_filter=True, confirm=True)["changes"] == {}
     assert writes(cursor) == ["ALTER SERVER AUDIT [Trail] WHERE user_defined_event_id = 27",
@@ -145,7 +145,7 @@ def test_state(catalog):
         assert state.__virtual__()[0] is False
         salt["win_mssql_audit_options.manage"] = api.manage
         assert state.__virtual__() == "win_mssql_audit_options"
-        args = dict(name="Trail", guid=GUID, queue_delay=2100, allow_change=True)
+        args = dict(name="Trail", guid=GUID, settings=dict(queue_delay=2100), allow_change=True)
         preview = state.managed(**args)
         assert preview["result"] is None and not writes(cursor)
         opts["test"] = False
@@ -171,7 +171,10 @@ def test_state(catalog):
 ])
 def test_unsafe_inputs(catalog, override):
     api, row, cursor = catalog
-    request = dict(name="Trail", guid=GUID, queue_delay=2000, allow_change=True, confirm=True)
+    request = dict(name="Trail", guid=GUID, settings=dict(queue_delay=2000), allow_change=True, confirm=True)
+    for key in ("queue_delay", "max_size_mb", "max_rollover_files", "filter_event_id", "on_failure"):
+        if key in override:
+            request["settings"][key] = override.pop(key)
     result = api.manage(**{**request, **override})
     assert result["result"] is False
     api.connect.assert_not_called()
@@ -181,7 +184,7 @@ def test_unsafe_inputs(catalog, override):
                                       dict(allow_change=False), dict(guid="0" + GUID[1:])])
 def test_missing_consent_or_wrong_identity(catalog, override):
     api, row, cursor = catalog
-    request = dict(name="Trail", guid=GUID, queue_delay=2000, allow_change=True, confirm=True)
+    request = dict(name="Trail", guid=GUID, settings=dict(queue_delay=2000), allow_change=True, confirm=True)
     assert api.manage(**{**request, **override})["result"] is False
     assert not writes(cursor)
 
@@ -201,9 +204,10 @@ def test_uncertain_write(catalog, drift):
             row.update(drift)
 
     cursor.execute.side_effect = apply
-    result = api.manage("Trail", GUID, queue_delay=2000, allow_change=True, confirm=True)
+    result = api.manage("Trail", GUID, settings=dict(queue_delay=2000), allow_change=True, confirm=True)
     assert result["result"] is False and "sensitive" not in str(result)
-    assert result["changes"] == {"attempted": ["queue_delay"]}
+    assert result["changes"] == {} and result["status"] == "uncertain"
+    assert result["progress"]["attempted"] == ["alter"]
     assert len(writes(cursor)) == 1
 
 
@@ -213,7 +217,7 @@ def test_uncertain_write(catalog, drift):
 def test_invalid_identity(catalog, bad):
     api, row, cursor = catalog
     row.update(bad)
-    assert api.manage("Trail", GUID, queue_delay=2000, allow_change=True, confirm=True)[
+    assert api.manage("Trail", GUID, settings=dict(queue_delay=2000), allow_change=True, confirm=True)[
         "result"] is False
     assert not writes(cursor)
 
@@ -221,7 +225,7 @@ def test_invalid_identity(catalog, bad):
 def test_catalog_read_failure(catalog):
     api, row, cursor = catalog
     cursor.execute.side_effect = RuntimeError("sensitive")
-    result = api.manage("Trail", GUID, queue_delay=2000, allow_change=True, confirm=True)
+    result = api.manage("Trail", GUID, settings=dict(queue_delay=2000), allow_change=True, confirm=True)
     assert result["result"] is False and "sensitive" not in str(result)
     assert not writes(cursor)
 
@@ -230,7 +234,7 @@ def test_missing_or_ambiguous_audit(catalog):
     api, row, cursor = catalog
     for records in ([], [tuple(row.values())] * 2):
         cursor.__iter__.side_effect = lambda: iter(records)
-        result = api.manage("Trail", GUID, queue_delay=2000, allow_change=True, confirm=True)
+        result = api.manage("Trail", GUID, settings=dict(queue_delay=2000), allow_change=True, confirm=True)
         assert result["result"] is False and not writes(cursor)
 
 
@@ -272,7 +276,7 @@ def test_revalidate_before_named_alter(catalog, drift):
         return iter([tuple(row.values())])
 
     cursor.__iter__.side_effect = records
-    result = api.manage("Trail", GUID, queue_delay=2000, allow_change=True, confirm=True)
+    result = api.manage("Trail", GUID, settings=dict(queue_delay=2000), allow_change=True, confirm=True)
     assert result["result"] is False and "sensitive" not in str(result)
     assert not writes(cursor)
 
@@ -280,17 +284,18 @@ def test_revalidate_before_named_alter(catalog, drift):
 def test_close_failure_preserves_uncertain_write(catalog):
     api, row, cursor = catalog
     api.connect.return_value.close.side_effect = RuntimeError("private")
-    result = api.manage("Trail", GUID, queue_delay=2000, allow_change=True, confirm=True)
+    result = api.manage("Trail", GUID, settings=dict(queue_delay=2000), allow_change=True, confirm=True)
     assert result["result"] is False and "private" not in str(result)
     assert len(writes(cursor)) == 1
-    assert result.get("changes") == {"attempted": ["queue_delay"]}
+    assert result["changes"] == {} and result["status"] == "uncertain"
+    assert result["progress"]["attempted"] == ["alter"]
 
 
 def test_options_settings(catalog):
     api, row, cursor = catalog
-    settings = api.info("Trail")["settings"]
+    settings = api.info("Trail")["item"]["settings"]
     assert settings == {"queue_delay": 1000}
-    assert api.manage("Trail", GUID, test=True, **settings)["changes"] == {}
-    result = api.manage("Trail", GUID, queue_delay=2000, allow_change=True, confirm=True)
+    assert api.manage("Trail", GUID, test=True, settings=settings)["status"] == "noop"
+    result = api.manage("Trail", GUID, settings=dict(queue_delay=2000), allow_change=True, confirm=True)
     assert result["progress"]["attempted"] == ["alter"]
     assert result["progress"]["verified"] == []

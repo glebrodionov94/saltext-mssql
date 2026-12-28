@@ -642,6 +642,9 @@ def always_on(instance_name="MSSQLSERVER", enabled=None, allow_disable=False, co
 
         salt-call --local win_mssql.always_on enabled=True test=True
     """
+    from saltext.mssql.utils import _operation
+
+    attempted = False
     try:
         if type(allow_disable) is not bool or type(confirm) is not bool:
             raise _ha.Refusal("allow_disable and confirm must be booleans")
@@ -669,6 +672,7 @@ def always_on(instance_name="MSSQLSERVER", enabled=None, allow_disable=False, co
                         raise _ha.Refusal("Refusing to disable Always On while groups are hosted here")
                 changes["configured"] = {"old": before, "new": enabled}
                 if not test:
+                    attempted = True
                     status = _ha_service.setting(local, enabled)
                     if status["configured"] != enabled:
                         raise _ha.Refusal("The WMI setting did not converge")
@@ -676,17 +680,19 @@ def always_on(instance_name="MSSQLSERVER", enabled=None, allow_disable=False, co
             comment = "SQL Server restart required" if pending else "Always On configuration verified"
             if test and changes:
                 comment = "Would change the local Always On configuration without a restart"
-            return {
-                "result": None if test and changes else True,
-                "configured": status["configured"],
-                "active": active,
-                "restart_required": pending,
-                "restart_required_after": pending if enabled is None else enabled != active,
-                "changes": changes,
-                "comment": comment,
-            }
+            facts = dict(configured=status["configured"], active=active, restart_required=pending,
+                         restart_required_after=pending if enabled is None else enabled != active)
+            if enabled is None:
+                return dict(result=True, exists=True, item=dict(id={}, scope=dict(instance_name=local),
+                            settings=dict(enabled=status["configured"]), state=facts))
+            mode = "noop" if not changes else "planned" if test else "applied"
+            return _operation.outcome(mode, comment, changes, **facts)
     except Exception as exc:
-        return {"result": False, "changes": {}, "error": _ha.message(exc)}
+        if enabled is None:
+            return dict(result=False, error=_ha.message(exc))
+        return _operation.outcome("uncertain" if attempted else "failed", _ha.message(exc),
+                                  code="unknown_outcome" if attempted else "preflight_failed",
+                                  stage="apply" if attempted else "preflight")
 
 
 def wait_for_ag(name, instance_name="MSSQLSERVER", role=None, retry_count=30, retry_interval=5):

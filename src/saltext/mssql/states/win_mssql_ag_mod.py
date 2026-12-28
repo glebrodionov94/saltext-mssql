@@ -12,37 +12,10 @@ def __virtual__():
     return __virtualname__
 
 
-def present(
-    name,
-    instance_name="MSSQLSERVER",
-    endpoint_url=None,
-    availability_mode=None,
-    failover_mode=None,
-    seeding_mode=None,
-    backup_priority=None,
-    basic=None,
-    backup_preference=None,
-    failure_condition_level=None,
-    health_check_timeout=None,
-):
-    """Manage a WSFC group and its local primary replica."""
-    return _apply(
-        name,
-        __salt__,
-        __opts__,
-        "group",
-        instance_name,
-        "present",
-        endpoint_url=endpoint_url,
-        availability_mode=availability_mode,
-        failover_mode=failover_mode,
-        seeding_mode=seeding_mode,
-        backup_priority=backup_priority,
-        basic=basic,
-        backup_preference=backup_preference,
-        failure_condition_level=failure_condition_level,
-        health_check_timeout=health_check_timeout,
-    )
+def present(name, instance_name="MSSQLSERVER", settings={}):
+    """Manage the group using item.settings. Preview reports drift; a match does not write."""
+    return _apply(name, __salt__, __opts__, "group", instance_name, "present",
+                  settings=settings)
 
 
 def absent(name, instance_name="MSSQLSERVER", allow_drop=False):
@@ -85,10 +58,11 @@ def ready(name, instance_name="MSSQLSERVER", role=None, retry_count=30, retry_in
             retry_count=1 if preview else retry_count,
             retry_interval=retry_interval,
         )
-        if status["result"]:
+        if status["result"] is True:
             ret.update(result=True, comment="Availability group is ready")
-        elif preview and status.get("attempts"):
-            ret.update(result=None, comment="Would wait for availability group")
+        elif preview and status["result"] is False and status.get("attempts") == 1:
+            ret.update(result=None, changes={"wait": {"old": False, "new": True}},
+                       comment="Would wait for availability group")
         else:
             ret["comment"] = status["error"]
     except Exception:

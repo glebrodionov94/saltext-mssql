@@ -117,8 +117,8 @@ def test_component_failure_stops_management(code, status, monkeypatch, caplog):
     for result in results:
         assert result["result"] is False
         assert not result.get("changes")
-        assert status in (result.get("error") or result.get("comment"))
-    assert results[0]["status"] == results[1]["status"] == status
+        assert status in (result.get("comment") or result["error"])
+    assert results[0]["status"] == results[1]["diagnostic_status"] == status
     assert "private-marker" not in repr(results) + caplog.text
     assert cursor.execute.call_count == len(results)
     snapshot.assert_not_called()

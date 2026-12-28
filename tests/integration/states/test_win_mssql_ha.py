@@ -37,35 +37,36 @@ class HAIntegrationTests(unittest.TestCase):
         self.assertIs(info["result"], True, info)
         self.assertIs(info["exists"], False)
         self.opts["test"] = True
-        preview = state.present(self.name, instance_name=_INSTANCE, **options)
+        preview = state.present(self.name, instance_name=_INSTANCE, settings=options)
         self.assertIsNone(preview["result"], preview)
         self.assertFalse(api.info(resource, self.name, instance_name=_INSTANCE)["exists"])
         self.opts["test"] = False
         self.addCleanup(self._remove, state)
-        result = state.present(self.name, instance_name=_INSTANCE, **options)
+        result = state.present(self.name, instance_name=_INSTANCE, settings=options)
         self.assertIs(result["result"], True, result)
         self.assertTrue(result["changes"])
-        repeat = state.present(self.name, instance_name=_INSTANCE, **options)
+        repeat = state.present(self.name, instance_name=_INSTANCE, settings=options)
         self.assertIs(repeat["result"], True, repeat)
         self.assertEqual(repeat["changes"], {})
 
     def test_always_on_inspection(self):
         status = core.always_on(_INSTANCE)
         self.assertIs(status["result"], True, status)
+        status = status["item"]["state"]
         self.assertEqual(status["restart_required"], status["configured"] != status["active"])
 
     @unittest.skipUnless(_PORT, "Requires an unused port and no existing mirroring endpoint")
     def test_stopped_endpoint(self):
-        self._cycle("endpoint", endpoint, port=int(_PORT), endpoint_state="STOPPED")
+        self._cycle("endpoint", endpoint, port=int(_PORT), state="STOPPED")
         info = api.info("endpoint", self.name, instance_name=_INSTANCE)
-        self.assertEqual(info["endpoint"]["state"], "STOPPED")
+        self.assertEqual(info["item"]["state"]["state"], "STOPPED")
 
     @unittest.skipUnless(_URL, "Requires a dedicated WSFC host and existing running endpoint")
     def test_empty_group(self):
         self._cycle("group", ag, endpoint_url=_URL, failure_condition_level=3)
         ready = ag.ready(self.name, instance_name=_INSTANCE, role="PRIMARY", retry_count=10)
         self.assertIs(ready["result"], True, ready)
-        updated = ag.present(self.name, instance_name=_INSTANCE, failure_condition_level=4)
+        updated = ag.present(self.name, instance_name=_INSTANCE, settings=dict(failure_condition_level=4))
         self.assertIs(updated["result"], True, updated)
         self.assertEqual(updated["changes"]["failure_condition_level"]["new"], 4)
 

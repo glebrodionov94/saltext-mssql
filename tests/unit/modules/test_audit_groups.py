@@ -22,7 +22,7 @@ class AuditGroupTests(unittest.TestCase):
                            destination="FILE", enabled=False, runtime=None)
         self.spec = dict(scope="server", database=None, name="Spec", guid="id", target="Trail",
                          enabled=False, individual=False, actions=["FAILED_LOGIN_GROUP"])
-        self.args = dict(scope="server", target="Trail", enabled=False, add_groups=["LOGOUT_GROUP"])
+        self.args = dict(scope="server", settings=dict(target="Trail", enabled=False), add_groups=["LOGOUT_GROUP"])
         self.read.return_value = self.catalog()
 
     def catalog(self, **kw):
@@ -34,7 +34,8 @@ class AuditGroupTests(unittest.TestCase):
         self.args["add_groups"] += ["logout_group", "FAILED_LOGIN_GROUP"]
         result = state.managed("Spec", **self.args)
         self.assertIsNone(result["result"], result)
-        self.assertEqual(result["changes"], {"planned": ["actions"], "add_groups": ["LOGOUT_GROUP"],
+        self.assertEqual(result["progress"]["planned"], ["actions"])
+        self.assertEqual(result["group_edits"], {"add_groups": ["LOGOUT_GROUP"],
                                               "remove_groups": []})
         self.write.assert_not_called()
         self.opts["test"] = False
@@ -42,8 +43,8 @@ class AuditGroupTests(unittest.TestCase):
         self.read.side_effect = [self.catalog(), self.catalog(), final, final]
         applied = state.managed("Spec", **self.args)
         self.assertTrue(applied["result"], applied)
-        self.assertEqual(applied["changes"]["add_groups"], ["LOGOUT_GROUP"])
-        self.assertIs(applied["changes"]["enabled"], False)
+        self.assertEqual(applied["group_edits"]["add_groups"], ["LOGOUT_GROUP"])
+        self.assertIs(applied["enabled"], False)
         repeat = state.managed("Spec", **self.args)
         self.assertTrue(repeat["result"], repeat)
         self.assertEqual(repeat["changes"], {})
@@ -67,7 +68,7 @@ class AuditGroupTests(unittest.TestCase):
         self.read.side_effect = [self.catalog(), self.catalog(), final, final]
         applied = state.managed("Spec", allow_remove=True, **args)
         self.assertTrue(applied["result"], applied)
-        self.assertEqual(applied["changes"]["remove_groups"], [old])
+        self.assertEqual(applied["group_edits"]["remove_groups"], [old])
         repeat = state.managed("Spec", allow_remove=True, **args)
         self.assertTrue(repeat["result"], repeat)
         self.assertEqual(repeat["changes"], {})
@@ -83,8 +84,11 @@ class AuditGroupTests(unittest.TestCase):
                       dict(remove_groups=["logout_group"], allow_remove=True),
                       dict(remove_groups=["FAILED_LOGIN_GROUP"], add_groups=None, allow_remove=True),
                       dict(remove_groups=["FAILED_LOGIN_GROUP"]), dict(allow_remove=True)):
+            args = dict(self.args, settings=self.args["settings"].copy())
+            for key, value in extra.items():
+                (args["settings"] if key in ("target", "actions", "enabled") else args)[key] = value
             with self.subTest(extra=extra):
-                result = state.managed("Spec", allow_change=True, **dict(self.args, **extra))
+                result = state.managed("Spec", allow_change=True, **args)
                 self.assertIs(result["result"], False, result)
         for overrides in (dict(enabled=True), dict(enabled=None), dict(guid="else"),
                           dict(individual=True), dict(name="Other")):
@@ -122,8 +126,10 @@ class AuditGroupTests(unittest.TestCase):
                       dict(confirm=True, allow_remove=True, ensure="absent", allow_drop=True)):
             self.assertIs(api.manage("Spec", **args, **extra)["result"], False)
         preview = api.manage("Spec", test=True, allow_remove=True, **args)
-        self.assertIsNone(preview["result"], preview)
-        self.assertEqual(preview["changes"]["remove_groups"], ["LOGOUT_GROUP"])
+        self.assertTrue(preview["result"], preview)
+        self.assertEqual(preview["status"], "planned")
+        self.assertEqual(preview["plan"]["actions"]["new"], ["FAILED_LOGIN_GROUP"])
+        self.assertEqual(preview["group_edits"]["remove_groups"], ["LOGOUT_GROUP"])
         self.write.assert_not_called()
         final = self.catalog(actions=["FAILED_LOGIN_GROUP"])
         self.read.side_effect = [self.catalog(), self.catalog(), final, final]

@@ -91,6 +91,28 @@ def read(conn, name, dropped_id=None, endpoint_type=None):
     return current
 
 
+def options(endpoint_type="DatabaseMirroring", port=None, ip_address=None, state=None,
+            forwarding=None, forwarding_size=None):
+    if endpoint_type not in _TYPES:
+        raise ha.Refusal("endpoint_type must be DatabaseMirroring or ServiceBroker")
+    broker = endpoint_type == "ServiceBroker"
+    desired = {}
+    if port is not None:
+        desired["port"] = ha.number(port, "port")
+    if ip_address is not None:
+        desired["ip_address"] = _address(ip_address)
+    if state is not None:
+        desired["state"] = ha.choice(state, ("STARTED", "STOPPED", "DISABLED"), "state")
+    if forwarding is not None or forwarding_size is not None:
+        if not broker or (forwarding is not None and type(forwarding) is not bool):
+            raise ha.Refusal("Only ServiceBroker supports boolean forwarding and forwarding_size")
+        if forwarding is not None:
+            desired["forwarding"] = forwarding
+        if forwarding_size is not None:
+            desired["forwarding_size"] = ha.number(forwarding_size, "forwarding_size", 1, 2147483647)
+    return desired
+
+
 def plan(
     conn,
     caps,
@@ -146,20 +168,7 @@ def plan(
             result.remove(_guard(current, True, raw_address) + f"DROP ENDPOINT {quoted}")
         return result
     broker = kind == "SERVICE_BROKER"
-    desired = {}
-    if port is not None:
-        desired["port"] = ha.number(port, "port")
-    if ip_address is not None:
-        desired["ip_address"] = _address(ip_address)
-    if state is not None:
-        desired["state"] = ha.choice(state, ("STARTED", "STOPPED", "DISABLED"), "state")
-    if forwarding is not None or forwarding_size is not None:
-        if not broker or (forwarding is not None and type(forwarding) is not bool):
-            raise ha.Refusal("Only ServiceBroker supports boolean forwarding and forwarding_size")
-        if forwarding is not None:
-            desired["forwarding"] = forwarding
-        if forwarding_size is not None:
-            desired["forwarding_size"] = ha.number(forwarding_size, "forwarding_size", 1, 2147483647)
+    desired = options(endpoint_type, port, ip_address, state, forwarding, forwarding_size)
     if not current:
         other = ha.one(conn, "SELECT name FROM sys.endpoints WHERE type_desc = ?", kind, required=("name",))
         if other:

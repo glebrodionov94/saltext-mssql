@@ -37,18 +37,18 @@ salt-call --local win_mssql_routing.info group=SalesAG instance_name=MSSQLSERVER
 Следующие примеры сравнения предназначены для подтверждённой `PRIMARY`:
 
 ```powershell
-salt-call --local win_mssql_routing.plan group=SalesAG instance_name=MSSQLSERVER 'properties={dtc_support: PER_DB, db_failover: true}'
-salt-call --local win_mssql_routing.plan group=SalesAG instance_name=MSSQLSERVER 'properties={replicas: {SQL01: {read_only_routing_list: [SQL02]}, SQL02: {secondary_role_allow_connections: READ_ONLY, read_only_routing_url: TCP://sql02.example.org:1433}}}'
+salt-call --local win_mssql_routing.plan group=SalesAG instance_name=MSSQLSERVER 'settings={dtc_support: PER_DB, db_failover: true}'
+salt-call --local win_mssql_routing.plan group=SalesAG instance_name=MSSQLSERVER 'settings={replicas: {SQL01: {read_only_routing_list: [SQL02]}, SQL02: {secondary_role_allow_connections: READ_ONLY, read_only_routing_url: TCP://sql02.example.org:1433}}}'
 ```
 
-При `exists: true` смотрите `local_role` и `properties`. Для `plan` нужен
-непустой словарь `properties`. Пропущенные поля не меняют сравнение,
+При `exists: true` смотрите `item.state.local_role` и `item.state.properties`. Для `plan` нужен
+непустой словарь `settings`. Пропущенные поля не меняют сравнение,
 но все маршруты проверяются с учётом сразу всех предложенных параметров.
 Неизвестные поля, `null` и пустые словари не принимаются.
-Для повторного сравнения на PRIMARY передайте `settings` из `info` в
-`properties` функции `plan`. Проекция сохраняет уровни и пустые списки,
+Для повторного сравнения на PRIMARY передайте `item.settings` из `info` в
+`settings` функции `plan`. Проекция сохраняет уровни и пустые списки,
 но пропускает ненастроенные URL. Их владельцы перечислены в
-`unset_routing_urls`. Это не сброс и не обход проверки целей маршрута.
+`item.state.unset_routing_urls`. Это не сброс и не обход проверки целей маршрута.
 
 | Поле | Допустимые значения |
 | --- | --- |
@@ -63,7 +63,7 @@ salt-call --local win_mssql_routing.plan group=SalesAG instance_name=MSSQLSERVER
 У каждой цели должен быть URL. Другая реплика должна разрешать чтение во
 вторичной роли; для маршрута на саму себя первичная должна принимать `ALL`.
 План не проверяет работоспособность DNS, слушателя или порта. Результат
-`matched` означает пустой `changes`; `drift` содержит только различия
+`noop` означает пустой `changes`; `planned` содержит в `plan` только различия
 `old`/`new`. Оба имеют `result: true`, **ничего не применено**. Если группа
 недоступна, локальная роль не `PRIMARY` либо итоговая политика противоречива,
 план возвращает `result: false`, `changes: {}`. После смены роли перечитайте
@@ -113,12 +113,12 @@ ORDER BY list_owner, l.routing_priority, route_target;
 ### 2. Проверить сравнение, не применяя план
 
 На первичной с согласованными маршрутами выполните обе команды. Для текущего
-`db_failover` ожидайте `matched` и `changes: {}`, для противоположного —
-`drift` и только `changes.db_failover` с правильными `old` и `new`.
+`db_failover` ожидайте `noop` и `changes: {}`, для противоположного —
+`planned` и только `plan.db_failover` с правильными `old` и `new`.
 
 ```powershell
-salt-call --local win_mssql_routing.plan group=SalesAG instance_name=MSSQLSERVER 'properties={db_failover: true}'
-salt-call --local win_mssql_routing.plan group=SalesAG instance_name=MSSQLSERVER 'properties={db_failover: false}'
+salt-call --local win_mssql_routing.plan group=SalesAG instance_name=MSSQLSERVER 'settings={db_failover: true}'
+salt-call --local win_mssql_routing.plan group=SalesAG instance_name=MSSQLSERVER 'settings={db_failover: false}'
 ```
 
 Для проверки списка, режимов подключений и DTC подставьте в примеры выше
@@ -127,7 +127,7 @@ SQL02 и SQL03 внутри уровня не должна давать разл
 на две последовательные цели меняет приоритеты. Повторите планы и запрос:
 при стабильной роли результаты должны повториться, каталог — остаться прежним.
 На вторичной и под заранее подготовленной учётной записью без нужных прав
-ожидайте отказ `plan`, а не `matched`. Пустой `changes` без `result: true`
+ожидайте отказ `plan`, а не `noop`. Пустой `changes` без `status: noop`
 не означает совпадения. При отказе проверьте `info`, права и все списки целей.
 
 ### 3. Проверить фактический маршрут отдельно от Salt

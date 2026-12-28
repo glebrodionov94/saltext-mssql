@@ -32,6 +32,9 @@ def test_failed_or_partial_primary_never_matches(api, caps, catalog, monkeypatch
     record(api, [caps], catalog)
     observed = api.info("SalesAG")
     assert observed["result"] is True
+    if "properties" in patch:
+        observed["item"]["state"].update(patch)
+        patch = {}
     monkeypatch.setattr(api, "info", lambda *_: {**observed, **patch})
     plan = api.plan("SalesAG", {"db_failover": True})
     assert plan["result"] is False and plan["changes"] == {}
@@ -113,9 +116,9 @@ def test_unmanaged_owner_and_fresh_readback(api, caps, catalog):
     assert rejected["result"] is False and rejected["changes"] == {}
     request["replicas"]["SQL02"] = {"read_only_routing_list": []}
     drift = api.plan("SalesAG", request)
-    assert drift["status"] == "drift"
-    assert drift["changes"]["replicas"]["SQL02"]["read_only_routing_list"] == {
+    assert drift["status"] == "planned"
+    assert drift["plan"]["replicas"]["SQL02"]["read_only_routing_list"] == {
         "old": [["SQL03"]], "new": [],
     }
-    assert api.plan("SalesAG", request) == {"result": True, "status": "matched", "changes": {}}
+    assert api.plan("SalesAG", request) == {"result": True, "status": "noop", "comment": "Routing policy matches", "changes": {}}
     assert len(calls) == 6 and all(sql.startswith("SELECT ") for sql, _ in calls)

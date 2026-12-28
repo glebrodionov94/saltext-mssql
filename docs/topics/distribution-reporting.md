@@ -8,13 +8,18 @@ or a service automatically.
 ## Local replication distribution
 
 For a dedicated trusted Publisher with a validated local path, pass the
-`settings` returned by `info` as named arguments to `manage` on the same
+`item.settings` returned by `info` as named arguments to `manage` on the same
 instance. No profile or password is exported. A missing SQL result set does
 not prove an empty catalog. In `report`, malformed agent timestamps or status
 fields invalidate that section: inspect `status: partial` and `issues` even
 when `result` is true. Other sections remain available.
 
-For changes, execution `progress.delta` records planned old/new values.
+The instance has at most one local Distributor. Inspect `item.state` on success;
+`exists: false` means no Distributor (`item: null`, local checks in `metadata`).
+The database and working directory stay flat because they are the only reusable
+settings. The state ID is a label, not an instance selector. Execution preview
+returns `status: planned`, `result: true`, `changes: {}` and an old/new `plan`;
+a match is `noop`. Only verified changes appear under `changes` on apply.
 Compare `progress.planned`, `attempted`, `completed` and `verified` by
 procedure name. Only `verified` includes the metadata check; do not replay
 an attempted procedure automatically after a failure.
@@ -34,7 +39,7 @@ checks path components again before registering or changing the Publisher.
 Keep the directory and its parents under trusted administrative control.
 
 If the component check fails, `info` and `manage` return `result: false`
-with a `status` and a sanitized `error`. Both `present` and `absent` put the
+with `status` on read, `diagnostic_status` on management, and a sanitized `error`. Both `present` and `absent` put the
 same category at the start of the state comment, even in preview. No change
 is planned or attempted after a failed check.
 
@@ -47,7 +52,7 @@ is planned or attempted after a failed check.
 A missing feature is not an unconfigured Distributor. Use `report` for partial
 observations. Only the component probe can establish `missing_components`;
 a failed catalog read or procedure cannot. On a procedure error, inspect the
-named procedure and any `changes.completed` before retrying. Provider messages
+named procedure and any `progress.completed` before retrying. Provider messages
 and SQL arguments are not part of these diagnostics.
 
 Use literal booleans for `test`, `confirm` and `allow_drop`. Omit both
@@ -57,7 +62,7 @@ must be a nonblank name without surrounding whitespace or control characters.
 ```yaml
 erp_distribution:
   win_mssql_replication.present:
-    - name: ERP
+    - instance_name: ERP
     - database: distribution
     - working_directory: 'D:\Replication\Snapshots'
 ```
@@ -84,7 +89,7 @@ remote or shared distribution and SQL-authenticated Publisher registrations.
 The native procedures commit independently. When a later step fails, the
 result lists completed procedures. Inspect the topology before retrying.
 A fresh plan starts from the actual metadata. The module never uses a forced
-dependency bypass. `info` includes `database_id` and `database_created`;
+dependency bypass. `item.state` includes `database_id` and `database_created`;
 a change to either before a write or across a Publisher change stops the plan.
 Use exclusive administration: the checks cannot prevent concurrent changes
 inside a procedure. A failed operation may have committed; the completed list
@@ -254,7 +259,7 @@ Catalog `script_inputs.DatabaseName` and `ServerVersion` retain native WMI
 spelling. A binding comparison marks HTTP.sys ownership unknown and warns
 about another application's HTTPS reservation on that port. It cannot prove TLS.
 
-On setup, web or binding failure, `changes.completed` contains only verified
+On setup, web or binding failure, `progress.completed` contains only verified
 steps. `acknowledged` records method responses or batch counts, not proof of
 registration, binding or permissions. `readback: unknown` means inspect first;
 never automatically retry. Unattended removal also passes its readback through
