@@ -1,6 +1,7 @@
 """Local SQL client aliases, default directories and persistent service trace flags."""
 
 import ntpath
+import re
 from contextlib import closing
 
 from saltext.mssql.utils import _instance_registry as _registry
@@ -76,7 +77,31 @@ def _failure(exc):
     return {"result": False, "changes": {}, "error": message}
 
 
-def alias_info(name):
+def _alias_settings(values):
+    if not values or not all(values.values()) or len({v.casefold() for v in values.values()}) != 1:
+        return None
+    value = next(iter(values.values()))
+    tcp = re.fullmatch(r"DBMSSOCN,([^,]+)(?:,([1-9][0-9]{0,4}))?", value, re.I)
+    pipe = re.fullmatch(r"DBNMPNTW,\\\\([^\\]+)\\PIPE\\(?:MSSQL\$([^\\]+)\\)?sql\\query", value, re.I)
+    if tcp:
+        server, port = tcp.groups()
+        settings = dict(server_name=server, protocol="TCP", tcp_port=int(port) if port else None,
+                        use_dynamic_tcp_port=port is None)
+    elif pipe:
+        host, instance = pipe.groups()
+        server = host + "\\" + instance if instance else host
+        settings = dict(server_name=server, protocol="NP", tcp_port=None, use_dynamic_tcp_port=False)
+    else:
+        return None
+    try:
+        if _registry.alias_target(**settings).casefold() == value.casefold():
+            return {k: v for k, v in settings.items() if v is not None}
+    except ValueError:
+        pass
+    return None
+
+
+def alias_info(name, include_settings=False):
     """
     Return raw views and conflict, with settings only for one recognized target.
 
@@ -87,10 +112,15 @@ def alias_info(name):
         salt-call --local win_mssql_instance.alias_info ERP
     """
     try:
+        if type(include_settings) is not bool:
+            return {"result": False, "error": "include_settings must be boolean"}
         values = {view: _registry.read(key) for view, key in _registry.alias_keys(name).items()}
-        return {"result": True, "views": values, **_registry.alias_settings(values)}
-    except Exception as exc:
-        return _failure(exc)
+        result = {"result": True, "views": values, **_registry.alias_settings(values)}
+        if include_settings and "settings" not in result:
+            result.update(settings=None, reason="Missing, divergent or unsupported alias views")
+        return result
+    except Exception:
+        return {"result": False, "error": "Cannot read local alias views"}
 
 
 def manage_alias(

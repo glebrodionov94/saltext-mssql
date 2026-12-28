@@ -18,11 +18,12 @@ def apply(state_name, function, opts, **kwargs):
         result["result"] = None if test and status is True and changes else status
         result["changes"] = {} if test and status is False else changes
         result["comment"] = response.get("error") or response.get("comment", "")
-        if "restart_pending" in response:
-            pending = response["restart_pending"]
-            if pending is None or type(pending) is bool:
-                result["restart_pending"] = pending
-        if response.get("restart_required") is True:
+        for field in ("uncertain", "restart_pending"):
+            if field in response and (response[field] is None or type(response[field]) is bool):
+                result[field] = response[field]
+        if response.get("uncertain") is True and response.get("restart_required") is None:
+            result["restart_required"] = None
+        elif response.get("restart_required") is True:
             result["restart_required"] = True
     except Exception:
         # Provider exceptions may include credentials or connection strings.

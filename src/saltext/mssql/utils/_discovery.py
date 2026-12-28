@@ -10,6 +10,14 @@ from saltext.mssql.utils._platform import require_windows
 _REGISTRY_PATH = r"SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL"
 
 
+def windows_instance(name):
+    """Use the intersection of discovery and Windows registry selectors."""
+    _local_server(name)
+    if "#" in name:
+        raise ValueError("Unsupported Windows SQL instance name")
+    return name.upper()
+
+
 def validate_instance_id(ident):
     """Validate the registry component, not a presumed copy of the instance name."""
     if not isinstance(ident, str) or not re.fullmatch(
@@ -96,6 +104,12 @@ def _value(path, key):
 
 
 def _service(name):
+    code = service_code(name) if name else None
+    return {1: "stopped", 2: "starting", 3: "stopping", 4: "running", 7: "paused"}.get(code, "unknown")
+
+
+def service_code(name):
+    """Read the numeric SCM state without parsing localized output."""
     if not name:
         return None
     import win32service as scm
@@ -104,8 +118,7 @@ def _service(name):
     try:
         service = scm.OpenService(manager, name, scm.SERVICE_QUERY_STATUS)
         try:
-            code = scm.QueryServiceStatus(service)[1]
-            return {1: "stopped", 2: "starting", 3: "stopping", 4: "running", 7: "paused"}.get(code, "unknown")
+            return scm.QueryServiceStatus(service)[1]
         finally:
             scm.CloseServiceHandle(service)
     finally:
@@ -148,8 +161,11 @@ def _details(item):
         ports = _probe(_value, net + r"\Tcp\IPAll", key)
         endpoints[key] = ports if isinstance(ports, str) and re.fullmatch(r"[0-9, ]*", ports) else None
     server = {"product_version": version, "edition": edition}
+    status = _probe(_service, item.get("service_name")) or "unavailable"
     return {**item, **server, "build": version, "components": components, "endpoints": endpoints,
-            "service_state": _probe(_service, item.get("service_name")) or "unavailable",
+            "ip_all": {"tcp_port": endpoints["TcpPort"], "dynamic_ports": endpoints["TcpDynamicPorts"]},
+            "state": {"starting": "start_pending", "stopping": "stop_pending"}.get(status, status),
+            "service_state": status,
             **s3_capability(server)}
 
 

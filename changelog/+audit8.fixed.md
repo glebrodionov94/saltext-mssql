@@ -1,0 +1,1 @@
+Validate and verify standalone SQL protocol changes and service transitions, preserve uncertain network results, and provide reusable network and alias settings. Align backup freshness by GUID, remove device paths from history and support typed query values.

@@ -91,9 +91,10 @@ def _bindings(path, tcp, *, strict=False):
 
 def inventory(instance_name, *, standalone=False):
     _platform.require_windows()
-    pattern = r"[A-Za-z0-9_$-]{1,16}"
-    if not isinstance(instance_name, str) or not re.fullmatch(pattern, instance_name):
-        raise Refusal("Specify one local SQL Server instance name")
+    try:
+        _discovery.windows_instance(instance_name)
+    except ValueError:
+        raise Refusal("Specify one local SQL Server instance name") from None
     instances = _discovery.discover_instances()
     matches = [item for item in instances
                if item["name"].casefold() == instance_name.casefold()]
@@ -373,3 +374,46 @@ def apply_protocol_settings(current, plan, result):
         if protocol_inventory(current["instance_name"]) != current:
             raise Refusal("Local instance or protocol configuration changed during readback")
     result.update(applied=True, restart_required=True)
+
+
+def projection(current):
+    """Only expose settings whose setter planner proves an empty diff."""
+    protocols = current["protocols"]
+    tcp = protocols["tcp"]
+    settings, omitted = {}, {}
+    try:
+        settings["protocol_settings"] = {"keep_alive_ms": _keep_alive(tcp["keep_alive_ms"]),
+                                         "pipe_name": _pipe(protocols["named_pipes"]["pipe_name"])}
+    except Refusal as exc:
+        omitted["protocol_settings"] = str(exc)
+    bindings = {}
+    for key, row in tcp["bindings"].items():
+        if key == "IPAll":
+            continue
+        if not row["active"] or bool(row["tcp_port"]) == bool(row["dynamic_ports"]):
+            omitted[key] = "Inactive address or no unique port mode"
+            continue
+        options = {"ip_address": row["ip_address"], "enabled": row["enabled"]}
+        if row["tcp_port"]:
+            options["tcp_port"] = row["tcp_port"]
+        else:
+            options["use_dynamic_port"] = True
+        bindings[key] = options
+    try:
+        if not binding_plan(current, bindings, current["instance_id"])["changes"]:
+            settings["bindings"] = bindings
+    except Refusal as exc:
+        omitted["bindings"] = str(exc)
+    return {"settings": settings, "omitted": omitted}
+
+
+def applicable(current, settings):
+    """Whether one setter supports this shape, not proof of write access."""
+    try:
+        if settings.keys() == {"bindings"}:
+            binding_plan(current, settings["bindings"], current["instance_id"])
+        else:
+            protocol_plan(current, settings, current["instance_id"])
+        return True
+    except Refusal:
+        return False

@@ -108,7 +108,8 @@ def ping(instance_name="MSSQLSERVER", timeout=5):
                 "latency_ms": round((time.perf_counter() - started) * 1000, 2),
                 "checked_at": row.get("checked_at")}
     except Exception as exc:
-        result = _error(exc)
+        result = {"result": False, "error": "SQL connectivity probe failed",
+                  "error_type": type(exc).__name__}
         if isinstance(exc, _odbc.ODBCError) and len(exc.args) == 2:
             if exc.args[0] in ("HYT00", "HYT01", "S1T00", "HY008", "08001"):
                 result["sqlstate"] = exc.args[0]
@@ -410,7 +411,8 @@ def database_info(name, instance_name="MSSQLSERVER", include_files=True,
 def backup_freshness(database_name=None, instance_name="MSSQLSERVER"):
     """Return one row per visible user database, including those without backups.
 
-    Use local SQL time and exclude copy-only and damaged backups. Requires
+    Use local SQL time, match by GUID across renames and exclude snapshot,
+    copy-only and damaged backups. Requires
     visibility into database recovery metadata and msdb backup history.
 
     CLI Example:
@@ -435,7 +437,7 @@ def backup_freshness(database_name=None, instance_name="MSSQLSERVER"):
             SELECT MAX(CASE WHEN b.type = 'D' THEN b.backup_finish_date END) AS full_finish,
                    MAX(CASE WHEN b.type = 'L' THEN b.backup_finish_date END) AS log_finish
             FROM msdb.dbo.backupset AS b
-            WHERE b.database_guid = r.database_guid AND b.database_name = d.name
+            WHERE b.database_guid = r.database_guid AND b.is_snapshot = 0
               AND b.type IN ('D', 'L') AND b.backup_finish_date IS NOT NULL
               AND b.is_copy_only = 0 AND b.is_damaged = 0
         ) AS h
@@ -451,7 +453,8 @@ def backup_freshness(database_name=None, instance_name="MSSQLSERVER"):
 
 def backup_history(database_name=None, instance_name="MSSQLSERVER", limit=100):
     """
-    Read recent backup history from msdb.
+    Read 1..5000 joined media rows from msdb, not distinct backup sets.
+    Device paths and URLs are withheld.
 
     CLI Example:
 
@@ -459,24 +462,31 @@ def backup_history(database_name=None, instance_name="MSSQLSERVER", limit=100):
 
         salt-call --local win_mssql.backup_history limit=10
     """
-    limit = max(1, min(int(limit), 5000))
+    if type(limit) is not int or not 1 <= limit <= 5000:
+        return {"result": False, "error": "limit must be an integer from 1 to 5000"}
+    if database_name is not None and (not isinstance(database_name, str) or not database_name.strip()):
+        return {"result": False, "error": "Expected a non-empty database name"}
     sql = f"""
         SELECT TOP ({limit}) bs.database_name,
                CASE bs.type WHEN 'D' THEN 'Full' WHEN 'I' THEN 'Differential'
                             WHEN 'L' THEN 'Log' ELSE bs.type END AS backup_type,
                bs.backup_start_date, bs.backup_finish_date, bs.backup_size,
                bs.compressed_backup_size, bs.is_copy_only, bs.has_backup_checksums,
-               bmf.physical_device_name
+               bmf.family_sequence_number, bmf.device_type
         FROM msdb.dbo.backupset AS bs
         LEFT JOIN msdb.dbo.backupmediafamily AS bmf ON bs.media_set_id = bmf.media_set_id
         WHERE (? IS NULL OR bs.database_name = ?)
-        ORDER BY bs.backup_finish_date DESC
+        ORDER BY bs.backup_finish_date DESC, bs.backup_set_id DESC, bmf.mirror, bmf.family_sequence_number
     """
     try:
         rows = _query(sql, (database_name, database_name), instance_name=instance_name, database="msdb")["rows"]
-        return {"result": True, "instance_name": instance_name, "backups": rows}
-    except Exception as exc:
-        return _error(exc)
+        fields = ("database_name", "backup_type", "backup_start_date", "backup_finish_date",
+                  "backup_size", "compressed_backup_size", "is_copy_only", "has_backup_checksums",
+                  "family_sequence_number", "device_type")
+        backups = [{key: row[key] for key in fields if key in row} for row in rows]
+        return {"result": True, "instance_name": instance_name, "backups": backups}
+    except Exception:
+        return {"result": False, "error": "Backup history unavailable"}
 
 def ag_status(instance_name="MSSQLSERVER"):
     """
@@ -514,10 +524,11 @@ def _reader_connect(instance, timeout, database):
 
 
 def query(statement, parameters=None, instance_name="MSSQLSERVER", database="master", timeout=5,
-          statement_timeout=30):
+          statement_timeout=30, typed=False):
     """Run a restricted SELECT as the database user saltext_mssql_reader.
 
     Return result, columns, rows and rowcount, or a sanitized error and error_type.
+    typed=True wraps cells as type/value, preserving decimal strings and binary hex.
     No fallback to the login. Use ? markers and a list of scalar parameters.
     timeout bounds login, statement_timeout bounds each ODBC statement in seconds.
 
@@ -528,7 +539,7 @@ def query(statement, parameters=None, instance_name="MSSQLSERVER", database="mas
         salt-call --local win_mssql.query statement="SELECT DB_NAME() AS db" database=Reports
     """
     return _guard.run(_reader_connect, statement, parameters, instance_name, database,
-                      timeout, statement_timeout, read=True)
+                      timeout, statement_timeout, read=True, typed=typed)
 
 
 def execute(statement, parameters=None, instance_name="MSSQLSERVER", database="master",

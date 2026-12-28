@@ -1,5 +1,7 @@
 """Exercise the two public SQL entry points with an isolated ODBC double."""
 
+from decimal import Decimal
+
 import pytest
 
 from saltext.mssql.modules import win_mssql_mod as api
@@ -370,3 +372,17 @@ def test_cleanup_failure_alone_does_not_return_success(db, monkeypatch):
     assert result["result"] is False and result["error_type"] == "SQLError"
     assert SECRET not in repr(result) and len(db.calls) == 1
     db.check_closed()
+
+@pytest.mark.parametrize("value,kind,text", [
+    (Decimal("9007199254740993.1000"), "decimal", "9007199254740993.1000"),
+    (b"abc", "binary", "616263"), ("616263", "str", "616263"),
+])
+def test_typed_query_preserves_values(db, monkeypatch, value, kind, text):
+    import json
+    monkeypatch.setattr(Cursor, "__iter__", lambda self: iter([(value,)]))
+    result = api.query(READ, [SECRET], "TEST", "Lab", typed=True)
+    assert json.loads(json.dumps(result))["rows"] == [{"id": {"type": kind, "value": text}}]
+
+
+def test_invalid_typed_never_connects(connections):
+    assert api.query("SELECT 1", typed=1)["result"] is False and not connections

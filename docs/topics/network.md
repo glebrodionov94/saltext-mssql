@@ -247,3 +247,66 @@ salt-call --local win_mssql_network.firewall_scope product=SSIS service_name=MsD
 Проверено на фикстурах. Для натурной проверки нужны отдельные стенды,
 сверка фактических привязок и эффективных правил с учётом GPO, профилей
 и адресов клиентов. Изменения правил требуют отдельного разрешения.
+
+## Как перенести результат чтения в план
+
+`win_mssql_network.info instance_name=ERP include_settings=True` требует
+автономный экземпляр. Передайте `settings.bindings` как `bindings` в
+`set_tcp_bindings`, `settings.protocol_settings` как `settings` в
+`set_protocol_settings`. Закрепите `instance_id` и `instance_name` из того же
+ответа, сначала задайте `test=True`. `omitted` объясняет пропуски: не заменяйте
+отсутствующие настройки пустыми словарями. Назначенный динамический порт
+проецируется как `use_dynamic_port: true`, а не как статический номер.
+У `plan` поле `applicable` показывает, поддерживает ли один сетевой setter
+всю запрошенную форму. Это не проверка доступа, совпадения регистрации
+перед записью или работоспособности сервера. При неопределённом исходе State
+оставляет `planned_changes`, `applied: null`, `restart_required: null`,
+`rollback` и `service_name` вне `changes`. Не повторяйте запись автоматически.
+
+## Флаги протоколов и IPAll
+
+Для Windows-настроек используйте локальное имя из 1–16 латинских букв, цифр,
+`_` и `$`. Discovery через ODBC также допускает `#`; Windows-планировщики
+реестра его не поддерживают. Дефис в имени экземпляра не проходит discovery.
+
+```yaml
+erp-public-port:
+  win_mssql_protocol_tcpip.managed:
+    - instance_name: ERP
+    - enabled: true
+    - port: 51433
+```
+
+`erp-public-port` — метка Salt, не имя экземпляра. Равнозначный предпросмотр:
+`salt-call --local win_mssql_windows.set_tcp_port instance_name=ERP enabled=True port=51433 test=True`.
+Вместо `port` (целое 1–65535) можно указать `dynamic_ports` (строка из цифр
+0–65535 без ведущих нулей; `'0'` сохраняет назначенный номер). Одновременно
+оба параметра или пустая строка запрещены. Для IPAll требуется включённый
+`ListenOnAllIPs`. Смена режима включает очистку противоположного поля.
+Для изменения только флага предусмотрен `win_mssql_protocol.managed` с
+`protocol: tcp`, `named_pipes` или `shared_memory` и логическим `enabled`.
+
+Прямые вызовы `set_tcp_port` и `set_protocol` без `test=True` требуют
+`confirm=True`. State подтверждает запись вне тестового режима. Каждый шаг
+сверяется с реестром; при сбое `changes` содержит только проверенные изменения,
+`uncertain: true` требует перечитать конфигурацию. Отката и автоматического
+перезапуска нет. Повтор без расхождений не пишет, `changes: {}` не доказывает
+активацию. Для TLS проверяйте отдельно `restart_pending`, включая `null`.
+
+| Источник | Порты IPAll | Состояние службы |
+|---|---|---|
+| `win_mssql.discover` и `inventory`, элемент `instances` | `endpoints.TcpPort` / `endpoints.TcpDynamicPorts` → `ip_all.tcp_port` / `ip_all.dynamic_ports` | `service_state` → `state` (`starting` → `start_pending`, `stopping` → `stop_pending`) |
+| `win_mssql_windows.protocol_info` | `protocols.tcp.ip_all.tcp_port` / `dynamic_ports` | не читается |
+| `win_mssql_network.info` | `protocols.tcp.bindings.IPAll.tcp_port` / `dynamic_ports` | не читается |
+| `win_mssql_windows.service_status` | не читаются | `state_code` и `state`: 1 `stopped`, 4 `running` |
+
+`service_control` безусловно требует `confirm=True`. Неизвестный, переходный
+или приостановленный начальный статус запрещает действие. После команды
+ожидание учитывает общий `timeout` в секундах. `output: []` означает, что
+команды не понадобились. После сбоя `confirmed` перечисляет проверенные
+этапы, если команды уже отправлялись. `restart` — разовое действие, не проверка SQL.
+
+Для клиентских псевдонимов `win_mssql_instance.alias_info name=ERP include_settings=True`
+возвращает `settings` для `manage_alias(name="ERP", test=True, **settings)`.
+Если представления отсутствуют, различаются или не воспроизводятся, вместо
+аргументов возвращаются `settings: null` и `reason`. Не передавайте сырые `views`.

@@ -61,6 +61,9 @@ def _manage(name, function, subject, **kwargs):
     try:
         test = __opts__.get("test", False)
         result = __salt__[function](test=test, **kwargs)
+        for field in ("applied", "restart_required", "service_name", "planned_changes"):
+            if field in result:
+                ret[field] = result[field]
         if result.get("rollback"):
             ret["rollback"] = result["rollback"]
         if not result["result"]:

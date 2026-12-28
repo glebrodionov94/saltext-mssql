@@ -113,8 +113,20 @@ def _closing(handle):
         handle.close()
 
 
-def run(connect, statement, parameters, instance, database, timeout, statement_timeout, *, read):
+def _cell(value, typed):
+    if not typed:
+        return json_safe(value)
+    if isinstance(value, decimal.Decimal):
+        return {"type": "decimal", "value": str(value)}
+    if isinstance(value, bytes):
+        return {"type": "binary", "value": value.hex()}
+    return {"type": type(value).__name__, "value": json_safe(value)}
+
+
+def run(connect, statement, parameters, instance, database, timeout, statement_timeout, *, read, typed=False):
     """Use a single short-lived session. Never replay a possibly committed write."""
+    if type(typed) is not bool:
+        return failure("InvalidInput", "typed must be boolean")
     reason = _invalid(statement, parameters, instance, database, timeout, statement_timeout)
     if reason:
         return failure("InvalidInput", reason)
@@ -156,7 +168,7 @@ def run(connect, statement, parameters, instance, database, timeout, statement_t
                             or len({name.casefold() for name in columns}) != len(columns)):
                         return failure("SQLError", "Use unique column aliases for query results.")
                     rows = [
-                        {name: json_safe(value) for name, value in zip(columns, row, strict=True)}
+                        {name: _cell(value, typed) for name, value in zip(columns, row, strict=True)}
                         for row in cursor
                     ]
                     result.update(columns=columns, rows=rows)

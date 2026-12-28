@@ -18,10 +18,11 @@ def __virtual__():
     return __virtualname__
 
 
-def info(instance_name="MSSQLSERVER"):
+def info(instance_name="MSSQLSERVER", include_settings=False):
     """Return result, local setup metadata and configured protocols or a sanitized error.
 
     IP groups are registry values, not proof of listeners or connectivity.
+    include_settings adds per-setter arguments and reasons for omissions.
 
     CLI Example:
 
@@ -30,7 +31,13 @@ def info(instance_name="MSSQLSERVER"):
         salt-call --local win_mssql_network.info instance_name=MSSQLSERVER
     """
     try:
-        return {"result": True, **_network.inventory(instance_name)}
+        if type(include_settings) is not bool:
+            raise _network.Refusal("include_settings must be boolean")
+        current = _network.inventory(instance_name, standalone=include_settings)
+        result = {"result": True, **current}
+        if include_settings:
+            result.update(_network.projection(current))
+        return result
     except _network.Refusal as exc:
         return {"result": False, "error": str(exc)}
     except Exception:
@@ -56,6 +63,7 @@ def plan(settings, instance_name="MSSQLSERVER"):
         current = _network.inventory(instance_name, standalone=True)
         changes = _network.diff(current["protocols"], settings)
         result.update(result=True, instance_name=current["instance_name"], changes=changes,
+                      applicable=_network.applicable(current, settings),
                       restart_required_if_applied=bool(changes))
     except _network.Refusal as exc:
         result["error"] = str(exc)

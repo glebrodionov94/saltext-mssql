@@ -3,7 +3,7 @@
 import ipaddress
 import re
 
-from saltext.mssql.utils._discovery import discover_instances
+from saltext.mssql.utils._discovery import discover_instances, windows_instance
 
 _SERVICES = {
     "databaseengine": ("MSSQLSERVER", "MSSQL"),
@@ -20,9 +20,10 @@ class Refusal(ValueError):
 
 
 def instance(name):
-    if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_$-]{1,16}", name):
-        raise Refusal("Invalid local SQL instance name")
-    return name.upper()
+    try:
+        return windows_instance(name)
+    except ValueError:
+        raise Refusal("Invalid local SQL instance name") from None
 
 
 def service_name(instance_name, service_type):

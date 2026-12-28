@@ -110,7 +110,7 @@ def requirements(sql, windows, scoped):
         checks[feature] = {**rights, "missing": missing, "unknown": unknown,
                            "status": "missing" if missing else "unknown" if unknown else "met"}
 
-    add("inventory", "view_any_database", "VIEW ANY DATABASE (all database names)")
+    add("inventory", "view_any_database", "VIEW ANY DATABASE (offline databases may remain hidden)")
     add("configuration", "alter_settings", "ALTER SETTINGS")
     add("agent", "sysadmin", "sysadmin for fail-safe operator changes")
     add("backup", "backup_database", "BACKUP DATABASE on target", files="Engine: write backup destination")

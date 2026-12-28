@@ -270,3 +270,53 @@ def test_examples_use_the_public_names():
     for fn in (module.info, module.plan):
         assert "CLI Example:" in fn.__doc__ and ".. code-block:: bash" in fn.__doc__
         assert f"win_mssql_network.{fn.__name__} " in fn.__doc__
+
+
+def test_binding_projection(registry):
+    info = module.info("ERP", include_settings=True)
+    bindings = info["settings"]["bindings"]
+    assert bindings["IP2"] == {"ip_address": "::1", "enabled": False, "use_dynamic_port": True}
+    result = module.set_tcp_bindings(bindings, info["instance_id"], "ERP", test=True)
+    assert result["result"] and not result["changes"]
+    assert module.plan({"bindings": bindings}, "ERP")["applicable"] is True
+    assert module.plan({"listen_on_all_ips": True}, "ERP")["applicable"] is False
+    registry[TCP]["ListenOnAllIPs"] = 1
+    assert module.info("ERP", include_settings=True)["omitted"]["bindings"]
+
+
+@pytest.mark.parametrize("ignored", [False, True])
+def test_ipall_registry_readback(registry, monkeypatch, ignored):
+    from saltext.mssql.modules import win_mssql_windows_mod as windows
+
+    registry[TCP]["ListenOnAllIPs"] = 1
+    writes = []
+    provider = sys.modules["winreg"]
+    provider.KEY_SET_VALUE = 2
+    read = provider.OpenKey
+
+    def open_key(hive, path, reserved, access):
+        if access == 259:
+            assert path == TCP + r"\IPAll"
+            return nullcontext(path)
+        return read(hive, path, reserved, access)
+
+    def set_value(path, key, reserved, kind, value):
+        assert kind == 1 and reserved == 0
+        writes.append((key, value))
+        if not ignored:
+            registry[path][key] = value
+
+    provider.OpenKey, provider.SetValueEx = open_key, set_value
+    kwargs = dict(instance_name="ERP", dynamic_ports="0")
+    plan = windows.set_tcp_port(test=True, **kwargs)
+    assert plan["result"] is True and not writes
+    result = windows.set_tcp_port(confirm=True, **kwargs)
+    if ignored:
+        assert result["result"] is False and result["uncertain"] is True
+        assert result["restart_required"] is None and not result["changes"]
+        assert writes == [("TcpDynamicPorts", "0")]
+    else:
+        assert result["result"] is True and result["changes"] == plan["changes"]
+        registry[TCP + r"\IPAll"]["TcpDynamicPorts"] = "51000"
+        assert windows.set_tcp_port(confirm=True, **kwargs)["changes"] == {}
+        assert writes == [("TcpDynamicPorts", "0"), ("TcpPort", "")]
