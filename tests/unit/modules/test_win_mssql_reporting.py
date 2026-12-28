@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -336,6 +337,36 @@ class ReportingTests(unittest.TestCase):
 
 
 class ProviderTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell required")
+    def test_staging_rejects_writable_grandparent(self):
+        # Exercise the provider function with real FileInfo/DirectoryInfo and synthetic ACLs.
+        start = provider._SCRIPT.index("function Assert-Staging")
+        end = provider._SCRIPT.index("Assert-Staging $p.path", start)
+        script = provider._SCRIPT[start:end] + r"""
+$ErrorActionPreference = 'Stop'
+$path = (Get-Item -LiteralPath $env:STAGING_FIXTURE).FullName
+$grandparent = [IO.FileInfo]::new($path).Directory.Parent.FullName
+function Fail($reason) { throw $reason }
+function Get-Acl($LiteralPath) {
+    $acl = [Security.AccessControl.FileSecurity]::new()
+    $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+    $acl.SetOwner($system)
+    $rights = if ($LiteralPath -eq $writable) { 'Write' } else { 'Read' }
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($users,$rights,'Allow'))
+    return $acl
+}
+$writable = $null
+Assert-Staging $path
+$writable = $grandparent
+try { Assert-Staging $path } catch { if ($_.Exception.Message -eq 'media') { exit 0 }; throw }
+throw 'Writable grandparent accepted'
+"""
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            env=dict(os.environ, STAGING_FIXTURE=os.path.abspath(__file__)), check=True, timeout=30,
+        )
+
     @patch.object(provider, "require_windows")
     @patch.dict(os.environ, {"SystemRoot": r"C:\Windows"})
     @patch.object(provider.subprocess, "run")

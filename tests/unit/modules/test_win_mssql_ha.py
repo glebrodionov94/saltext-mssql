@@ -326,6 +326,18 @@ class HATests(unittest.TestCase):
         self.assertTrue(reply["restart_required_after"])
         self.assertEqual(self.wmi.call_count, 2)
 
+    def test_pending_replica_drift_stops_after_confirmed_step(self):
+        drift = _replica(seeding_mode="AUTOMATIC", backup_priority=60)
+        self.answers = [_group(), _replica()] * 2 + [_group(), drift] * 2
+        reply = api.manage("replica", "SQL02", "AG", confirm=True,
+                           settings=dict(seeding_mode="AUTOMATIC", backup_priority=80))
+        self.cursor.execute.assert_called_once()
+        self.assertIn("SEEDING_MODE", self.sql()[0])
+        self.assertEqual(reply["status"], "partial")
+        self.assertEqual(reply["progress"]["verified"], [1])
+        self.assertEqual(reply["changes"], {"seeding_mode": {"old": "MANUAL", "new": "AUTOMATIC"}})
+        self.sleep.assert_not_called()
+
     def test_partial_is_verified_prefix(self):
         self.answers = [_group(), _replica(failover_mode="AUTOMATIC")] * 2 + [_group(), _replica()] * 2
         self.cursor.execute.side_effect = [None, RuntimeError("private")]

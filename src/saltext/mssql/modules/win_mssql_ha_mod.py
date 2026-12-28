@@ -31,15 +31,14 @@ _FIELDS = {
 
 
 def _confirmed(resource, plan, after):
-    # Multi-statement plans can stop after an intermediate listener binding or replica edit.
+    # Only listener edits can partially apply a single field (multiple IPs).
     if not after.changes:
         return plan.changes
     if plan.action == "create" and resource == "listener":
         return {"resource": dict(old=None, new=_availability.settings(resource, after, {}))}
     result = {}
     for key, change in plan.changes.items():
-        row = after.local if resource == "group" and key in _REPLICA else after.current
-        actual = row[key]
+        actual = after.current[key]
         if actual != change["old"]:
             result[key] = dict(old=change["old"], new=actual)
     return result
@@ -206,8 +205,22 @@ def manage(
                     else:
                         if resource != "endpoint" and (after.current or before.action == "drop"):
                             _availability.verify_step(resource, before, after)
-                        if after.statements == plan.statements[index + 1:] and (
-                                after.statements or not after.changes):
+                        expected = plan.statements[index + 1:]
+                        if resource in ("group", "replica") and plan.action == "alter":
+                            # Each ALTER changes one field in insertion order. Identical
+                            # remaining SQL does not prove its input values are unchanged.
+                            if after.current and after.changes != before.changes:
+                                pending = dict(before.changes)
+                                key = next(iter(pending))
+                                change = pending.pop(key)
+                                if key not in after.changes:
+                                    confirmed[key] = change
+                                    progress["verified"].append(completed)
+                                if after.changes != pending or after.statements != expected:
+                                    raise _ha.Refusal("Unexpected HA settings after write")
+                                before = after
+                                break
+                        elif after.statements == expected and (after.statements or not after.changes):
                             progress["verified"].append(completed)
                             confirmed = _confirmed(resource, plan, after)
                             before = after

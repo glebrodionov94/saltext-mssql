@@ -41,7 +41,7 @@ if ($p.operation -in @('media','install')) {
     if (!$admin -or $id) { Fail 'changed' }
     function Assert-Staging($path) {
         $node = Get-Item -LiteralPath $path -Force
-        if ($node.PSIsContainer -or $node.FullName -cne $path) { Fail 'media' }
+        if ($node -isnot [IO.FileInfo] -or $node.FullName -cne $path) { Fail 'media' }
         $trusted = @('S-1-5-18','S-1-5-32-544',
             'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
         $sid = [Security.Principal.SecurityIdentifier]
@@ -54,11 +54,11 @@ if ($p.operation -in @('media','install')) {
             foreach ($ace in $rules) {
                 if ($ace.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
                 # Refuse write, delete, delete-child, ownership and DACL rights.
-                $mask = if ($node.FullName -eq $node.PSDrive.Root) { 0xD0140 } else { 0xD0156 }
+                $mask = if ($node.FullName -eq [IO.Path]::GetPathRoot($path)) { 0xD0140 } else { 0xD0156 }
                 if ($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference.Value -notin $trusted -and
                     ($ace.FileSystemRights -band $mask)) { Fail 'media' }
             }
-            $node = if ($node.PSIsContainer) { $node.Parent } else { $node.Directory }
+            $node = if ($node -is [IO.DirectoryInfo]) { $node.Parent } else { $node.Directory }
         }
     }
     Assert-Staging $p.path
