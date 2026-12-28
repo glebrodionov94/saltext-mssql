@@ -144,13 +144,15 @@ def test_service_interop_repeat_is_read_only(sc, monkeypatch):
     from saltext.mssql.states import win_mssql_service_mod as state
 
     monkeypatch.setattr(state, "__opts__", {"test": False}, raising=False)
-    monkeypatch.setattr(state, "__salt__", {
+    from saltext.mssql.modules import win_mssql_instance_mod as instance
+    monkeypatch.setattr(state, "__salt__", {"win_mssql_instance.manage_service": instance.manage_service}, raising=False)
+    monkeypatch.setattr(instance, "__salt__", {
         "win_mssql_windows.service_status": module.service_status,
         "win_mssql_windows.service_control": module.service_control,
     }, raising=False)
-    sc.side_effect = [_response(code) for code in (1, 1, None, 4, 4, 4)]
+    sc.side_effect = [_response(code) for code in (1, 1, None, 4, 4, 4, 4)]
     applied = state.running("label", instance_name="TEST")
-    assert applied["result"] is True and applied["changes"]["state"]["new"] == "running"
+    assert applied["result"] is True and applied["changes"]["runtime_state"]["new"] == "running"
     repeat = state.running("label", instance_name="TEST")
     assert repeat["result"] is True and repeat["changes"] == {}
     assert module.service_control("TEST", action="start", confirm=True)["status"] == "noop"

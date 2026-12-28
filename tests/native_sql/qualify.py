@@ -106,10 +106,10 @@ def lifecycle(fixture, report):
         require(result["changes"] == changes)
 
     report["cleanup"] = "not-needed"
-    step("preview", "present", True, {"created": name})
+    step("preview", "present", True, {"database": {"old": None, "new": name}})
     require(fixture.identity(name) is None)
     report["cleanup"] = "manual-review"
-    step("create", "present", False, {"created": name})
+    step("create", "present", False, {"database": {"old": None, "new": name}})
     owned = fixture.identity(name)
     require(owned is not None)
     try:
@@ -118,8 +118,8 @@ def lifecycle(fixture, report):
         require(fixture.identity(name) == owned)
     finally:
         previous = report["stage"]
-        step("cleanup-preview", "absent", True, {"removed": name})
-        step("cleanup", "absent", False, {"removed": name})
+        step("cleanup-preview", "absent", True, {"database": {"old": name, "new": None}})
+        step("cleanup", "absent", False, {"database": {"old": name, "new": None}})
         require(fixture.identity(name) is None)
         report.update(cleanup="verified", stage=previous)
 
@@ -128,7 +128,7 @@ def executor(target, args, name, operation, preview, expected):
     """Single-use execution hook for the installed state; never accept arbitrary SQL."""
     used = False
 
-    def execute(statement, *, instance_name, confirm):
+    def execute(statement, *, instance_name, confirm, parameters=None):
         nonlocal used
         require(not used and preview is False and confirm is True)
         require(args.lane == "database" and instance_name == args.instance)
@@ -136,10 +136,32 @@ def executor(target, args, name, operation, preview, expected):
         require(re.fullmatch(r"SaltLab_[a-f0-9]{32}", name))
         verb = "CREATE" if operation == "present" and expected is None else "DROP"
         require(verb == "CREATE" or (operation == "absent" and expected is not None))
-        require(statement == f"{verb} DATABASE [{name}]")
+        if verb == "CREATE":
+            require(statement == f"CREATE DATABASE [{name}]" and parameters is None)
+        else:
+            require(statement == f"""
+DECLARE @rc int;
+EXEC @rc = sys.sp_getapplock @Resource=N'saltext.mssql.lifecycle',
+    @LockMode='Exclusive', @LockOwner='Session', @LockTimeout=0;
+IF @rc IS NULL OR @rc < 0 THROW 51000, 'Database lifecycle busy', 1;
+IF NOT EXISTS (
+    SELECT 1 FROM sys.databases d
+    JOIN sys.database_recovery_status r ON r.database_id = d.database_id
+    WHERE d.name COLLATE Latin1_General_100_BIN2 = ? AND d.database_id = ?
+      AND d.create_date = CONVERT(datetime, CONVERT(datetime2(6), ?, 126))
+      AND r.database_guid = CONVERT(uniqueidentifier, ?)
+) THROW 51000, 'Database identity changed', 1;
+-- verified target
+DROP DATABASE [{name}];
+EXEC sys.sp_releaseapplock @Resource=N'saltext.mssql.lifecycle', @LockOwner='Session';""")
+            number, stamp, guid = expected
+            require(isinstance(parameters, list) and len(parameters) == 4)
+            require(parameters[:2] == [name, number])
+            require(parameters[2] == stamp.isoformat())
+            require(str(guid).lower() == parameters[3].lower())
         require(target.identity(name) == expected)
         used = True
-        target.execute(statement)
+        target.execute(statement, *parameters) if parameters else target.execute(statement)
         return {"result": True}
 
     return execute
@@ -169,9 +191,9 @@ class Database:
         require(row[0] > 4 and row[1] and row[2] and row[3] == "ONLINE" and row[4] == 1)
         return tuple(row[:3])
 
-    def execute(self, statement):
+    def execute(self, statement, *params):
         with closing(self.connection.cursor()) as cursor:
-            cursor.execute(statement)
+            cursor.execute(statement, *params)
             while cursor.nextset():
                 pass
 

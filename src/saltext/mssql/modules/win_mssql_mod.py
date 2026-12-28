@@ -117,6 +117,9 @@ def ping(instance_name="MSSQLSERVER", timeout=5):
                 if type(exc.args[-1]) is str and exc.args[-1] == message:
                     result["error"] = message
                     break
+        missing = "Required Microsoft ODBC Driver 18 or 17 not found"
+        if type(exc) is RuntimeError and exc.args == (missing,):
+            result["error"] = missing
         log.warning("win_mssql ping: %s", result["error"])
         if isinstance(exc, _odbc.ODBCError) and len(exc.args) == 2:
             if exc.args[0] in ("HYT00", "HYT01", "S1T00", "HY008", "08001"):
