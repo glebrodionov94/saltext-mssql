@@ -103,17 +103,31 @@ def test_local_sdb_ping_beacon_and_returner(local, monkeypatch, caplog):
         success = modules["win_mssql.ping"]()
         assert success["result"] is True and success["connected"] is True
         assert f"UID={{fixture}};PWD={{{MARKER}}};" in driver.connect.call_args.args[0]
+        from concurrent.futures import Future
+        from saltext.mssql.utils import _monitoring
+
+        def submit(fn, *args):
+            future = Future()
+            try:
+                future.set_result(fn(*args))
+            except Exception as exc:
+                future.set_exception(exc)
+            return future
+
+        monkeypatch.setattr(_monitoring._POOL, "submit", submit)
         beacon = salt.beacons.Beacon(opts, modules)
         config = {"win_mssql_connection": []}
         assert beacon.process(config, {}) == []
         driver.connect.side_effect = RuntimeError(driver.connect.call_args.args[0])
         failure = modules["win_mssql.ping"]()
         assert failure["result"] is False and failure["error_type"] == "ODBCError"
+        assert beacon.process(config, {}) == []  # consume success, submit failing probe
         (event,) = beacon.process(config, {})
         packet = SaltEvent.pack(event["tag"], event["data"])
         tag, data = SaltEvent.unpack(packet)
         assert tag.endswith("/win_mssql_connection/MSSQLSERVER/down")
-        assert data["error"] == failure["error"] == "ODBC connection failed"
+        assert data["error"] == "SQL Server connectivity probe failed"
+        assert failure["error"] == "ODBC connection failed"
         returns = salt.loader.returners(opts, modules)
         for result in (success, failure):
             job = {"id": opts["id"], "fun": "win_mssql.ping", "return": result, "extra": MARKER}

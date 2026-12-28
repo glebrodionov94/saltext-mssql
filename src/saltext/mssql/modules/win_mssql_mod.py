@@ -110,6 +110,14 @@ def ping(instance_name="MSSQLSERVER", timeout=5):
     except Exception as exc:
         result = {"result": False, "error": "SQL connectivity probe failed",
                   "error_type": type(exc).__name__}
+        if isinstance(exc, (_odbc.ODBCError, _connection.InvalidProfile)) and exc.args:
+            for message in ("ODBC statement failed", "ODBC connection failed",
+                            "Pillar compilation failed",
+                            "SQL Authentication requires resolved credentials in protected Pillar."):
+                if type(exc.args[-1]) is str and exc.args[-1] == message:
+                    result["error"] = message
+                    break
+        log.warning("win_mssql ping: %s", result["error"])
         if isinstance(exc, _odbc.ODBCError) and len(exc.args) == 2:
             if exc.args[0] in ("HYT00", "HYT01", "S1T00", "HY008", "08001"):
                 result["sqlstate"] = exc.args[0]

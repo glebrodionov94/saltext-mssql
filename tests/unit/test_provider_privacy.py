@@ -98,6 +98,7 @@ def test_reject_ambiguous_success(run, caplog, operation, payload):
 
 def test_installer_rejects_text_in_exit_code(run, caplog, monkeypatch):
     monkeypatch.setattr(reporting._rs.os.path, "isfile", lambda path: True)
+    monkeypatch.setattr(reporting._rs._rs_ops_provider, "fixed_path", lambda *args: None)
     run.side_effect = [_reply(dict(_INVENTORY, installed=False, version=None)), _reply({"exit_code": _DETAIL})]
     result = reports.installed("SSRS", r"D:\Setup\SQLServerReportingServices.exe", "a" * 64, "Developer", True)
     assert run.call_count == 2 and result["result"] is False
@@ -154,7 +155,7 @@ def test_configuration_schema(run, caplog, field):
         report_server_ports=[], reports_ports=[443], logon_type=2, installation_id="fixture",
         database="ReportServer", database_server="localhost", initialized=True, identity="LocalSystem",
         version="16.0.1", report_server_directory="ReportServer", reports_directory="Reports",
-        report_server_urls=[], reports_urls=["https://reports.example.org:443"], use_ssl=False,
+        report_server_urls=[], reports_urls=["https://reports.example.org:443"], use_ssl=False, secure_connection_level=0,
     )
     if field is not None:
         configuration[field] = [_DETAIL] if field.endswith("s") else _DETAIL
