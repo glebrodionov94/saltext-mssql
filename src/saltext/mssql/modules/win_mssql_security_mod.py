@@ -1,6 +1,7 @@
 """Local SQL Server logins, database users, roles, and memberships."""
 from __future__ import annotations
 
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils import _security
 from saltext.mssql.utils._connection import connect
 from saltext.mssql.utils import _connection
@@ -125,7 +126,7 @@ def _inventory(kind, scope, instance_name, expand, database="master", name=_ALL,
         if named:
             _security.ident(name)
         sql = _principal_sql(kind, scope, named, expand, include_settings)
-        rows = _query(sql, (name,) if named else (), instance_name, database)["rows"]
+        rows = [dict(row) for row in _query(sql, (name,) if named else (), instance_name, database)["rows"]]
         if named:
             if not rows or any(row.pop("catalog_visible") != 1 for row in rows):
                 return {"result": False, "error": "Insufficient principal catalog visibility"}
@@ -149,15 +150,20 @@ def _inventory(kind, scope, instance_name, expand, database="master", name=_ALL,
             rows = list(grouped.values())
         if len({row["name"] for row in rows}) != len(rows):
             raise _security.Refusal("Ambiguous principal")
-        if include_settings:
-            for row in rows:
-                row["settings"] = _security.settings(kind, row)
-        if named:
-            return {"result": True, "exists": bool(rows), kind: rows[0] if rows else None}
-        result = {"result": True, kind + "s": rows}
+        location = {"instance_name": instance_name}
         if scope == "database":
-            result["database"] = database
-        return result
+            location["database"] = database
+        items = []
+        for row in rows:
+            projection = _security.settings(kind, row) if include_settings else None
+            item = {"id": {"name": row.pop("name")}, "scope": location.copy(),
+                    "settings": projection, "state": row}
+            if expand:
+                item["relationships"] = {detail: row.pop(detail)}
+            items.append(item)
+        if named:
+            return {"result": True, "exists": bool(items), "item": items[0] if items else None}
+        return {"result": True, "items": items, "visibility": "visible_only"}
     except Exception as exc:
         # Preserve only the two public denial diagnostics, never driver text.
         for denial in ("catalog denied", "access denied"):
@@ -167,7 +173,7 @@ def _inventory(kind, scope, instance_name, expand, database="master", name=_ALL,
 
 
 def login_list(instance_name="MSSQLSERVER", include_roles=False, include_settings=False):
-    """List visible server logins in ``logins``.
+    """List visible server logins in ``items``.
 
     ``include_roles`` adds only visible direct roles by name.
     ``include_settings=True`` adds present options or None for incomplete metadata.
@@ -183,7 +189,7 @@ def login_list(instance_name="MSSQLSERVER", include_roles=False, include_setting
 
 
 def login_info(name, instance_name="MSSQLSERVER", include_roles=False, include_settings=False):
-    """Return ``exists`` and ``login`` (None if absent with visibility).
+    """Return ``exists`` and ``item`` (None if absent with visibility).
 
     ``include_roles`` adds only visible direct roles by name.
     ``include_settings=True`` adds present options or None for incomplete metadata.
@@ -227,8 +233,8 @@ def _direct_plan(instance_name, name, kind, expected, database=None, **options):
 
 
 def _rejected(error):
-    return {"result": False, "status": "failed", "attempted": False, "verified": False,
-            "error": error}
+    return _operation.outcome("failed", error, stage="plan", code="preflight_failed",
+                              attempted=False, verified=False)
 
 
 def _attempt(sql, instance_name, database=None):
@@ -236,17 +242,19 @@ def _attempt(sql, instance_name, database=None):
     try:
         result = _run(sql, instance_name, confirm=True, database=database or "master")
     except Exception:
-        return {"result": False, "attempted": True, "verified": False, "status": "uncertain",
-                "error": "Principal operation not verified; inspect before retrying"}
+        return _operation.outcome("uncertain", "Principal operation not verified; inspect before retrying",
+                                  attempted=True, verified=False)
     if database is not None:
         result.pop("rowcount", None)
-    return {**result, "status": "accepted", "attempted": True, "verified": False}
+    metadata = {"rowcount": result["rowcount"]} if "rowcount" in result else {}
+    return _operation.outcome("accepted", "Principal operation submitted without readback",
+                              attempted=True, verified=False, **metadata)
 
 
 def _direct_change(instance_name, name, kind, expected, database=None, **options):
     sql = _direct_plan(instance_name, name, kind, expected, database, **options)
     if sql is None:
-        return {"result": True, "status": "noop", "attempted": False, "verified": True}
+        return _operation.outcome("noop", "Principal already matches", attempted=False, verified=True)
     return _attempt(sql, instance_name, database)
 
 
@@ -261,15 +269,29 @@ def _membership(instance_name, role, kind, member, add, database=None):
     return {"name": role, "role": role, "member": member, "added": add, **result}
 
 
-def create_login(name, login_type="windows", password_profile=None, instance_name="MSSQLSERVER",
-                 default_database="master", check_policy=True, check_expiration=False, confirm=False):
-    """Create a Windows or SQL login. SQL passwords are read only from Pillar."""
+def create_login(name, settings={}, password_profile=None, instance_name="MSSQLSERVER", confirm=False):
+    """Submit CREATE immediately with confirm=True. Accepted is not verified.
+
+    Use login_type, default_database, check_policy and check_expiration in
+    settings. SQL passwords are read only from Pillar. No preview; this
+    example deliberately omits confirmation and will refuse to write.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_security.create_login name=app settings='{"login_type":"sql"}' confirm=False
+    """
     if confirm is not True:
         return _rejected("Creating a login requires confirm=True")
     try:
+        options = _security.requested("login", settings, "present", password_profile, False, False, False, False)
+        login_type = options.get("login_type", "windows").lower()
+        default_database = options.get("default_database", "master")
+        check_policy = options.get("check_policy", True)
+        check_expiration = options.get("check_expiration", False)
         login_id = _security.ident(name)
         _security.ident(default_database)
-        login_type = str(login_type).lower()
         if login_type == "windows":
             sql = f"CREATE LOGIN {login_id} FROM WINDOWS WITH DEFAULT_DATABASE = {quote_identifier(default_database)}"
         elif login_type == "sql":
@@ -326,7 +348,7 @@ def drop_login(name, instance_name="MSSQLSERVER", confirm=False):
 
 
 def database_users(database, instance_name="MSSQLSERVER", include_roles=False, include_settings=False):
-    """List visible database users in ``users``.
+    """List visible database users in ``items``.
 
     ``include_roles`` adds only visible direct roles by name.
     ``include_settings=True`` adds present options or None for incomplete metadata.
@@ -342,7 +364,7 @@ def database_users(database, instance_name="MSSQLSERVER", include_roles=False, i
 
 
 def database_user_info(name, database, instance_name="MSSQLSERVER", include_roles=False, include_settings=False):
-    """Return ``exists`` and ``user`` (None if absent with visibility).
+    """Return ``exists`` and ``item`` (None if absent with visibility).
 
     ``include_roles`` adds only visible direct roles by name.
     ``include_settings=True`` adds present options or None for incomplete metadata.
@@ -435,7 +457,7 @@ def set_database_role_member(role, member, database, add=True, instance_name="MS
 
 
 def server_role_list(instance_name="MSSQLSERVER", include_members=False, include_settings=False):
-    """List visible server roles in ``roles``.
+    """List visible server roles in ``items``.
 
     ``include_members`` adds only visible direct members by name.
     ``include_settings=True`` adds present options or None for incomplete metadata.
@@ -451,7 +473,7 @@ def server_role_list(instance_name="MSSQLSERVER", include_members=False, include
 
 
 def server_role_info(name, instance_name="MSSQLSERVER", include_members=False, include_settings=False):
-    """Return ``exists`` and ``role`` (None if absent with visibility).
+    """Return ``exists`` and ``item`` (None if absent with visibility).
 
     ``include_members`` adds only visible direct members by name.
     ``include_settings=True`` adds present options or None for incomplete metadata.
@@ -484,7 +506,7 @@ def set_server_role_member(role, member, add=True, instance_name="MSSQLSERVER", 
 
 
 def database_role_list(database, instance_name="MSSQLSERVER", include_members=False, include_settings=False):
-    """List visible database roles in ``roles``.
+    """List visible database roles in ``items``.
 
     ``include_members`` adds only visible direct members by name.
     ``include_settings=True`` adds present options or None for incomplete metadata.
@@ -500,7 +522,7 @@ def database_role_list(database, instance_name="MSSQLSERVER", include_members=Fa
 
 
 def database_role_info(name, database, instance_name="MSSQLSERVER", include_members=False, include_settings=False):
-    """Return ``exists`` and ``role`` (None if absent with visibility).
+    """Return ``exists`` and ``item`` (None if absent with visibility).
 
     ``include_members`` adds only visible direct members by name.
     ``include_settings=True`` adds present options or None for incomplete metadata.
@@ -586,14 +608,15 @@ def drop_server_role(name, instance_name="MSSQLSERVER", confirm=False):
         return _rejected("Unable to validate principal operation")
 
 
-def manage_principal(name, kind, database=None, options=None, instance_name="MSSQLSERVER",
-                     test=True, confirm=False):
-    """Return result and verified changes or a read-only plan (default).
+def manage_principal(name, kind, database=None, settings={}, instance_name="MSSQLSERVER",
+                     action="present", password_profile=None, allow_drop=False, allow_remap=False,
+                     allow_remove=False, exact=False, test=True, confirm=False):
+    """Preview or reconcile a principal. Return plan only on drift in preview.
 
-    Phase and status separate plan from confirmed changes. Present options must omit
-    absent and allow_drop, even if false. Removal accepts only absent=True
-    and allow_drop. Use a principal state for normal operation. Writes require test=False and
-    confirm=True. Only a protected Pillar profile can supply a CREATE password.
+    Use action present, absent, enabled, disabled or membership. Keep consent
+    flags separate from settings. Only a protected Pillar profile can supply
+    a CREATE password. Apply requires test=False and confirm=True. Changes
+    report verified steps only, including on an uncertain subsequent write.
 
     CLI Example:
 
@@ -602,14 +625,7 @@ def manage_principal(name, kind, database=None, options=None, instance_name="MSS
         salt '*' win_mssql_security.manage_principal name=app kind=login test=True
     """
     changes = {}
-    plan = {}
-    status = "failed"
-    phase = "plan"
-
-    def reply(ok, **fields):
-        return {"result": ok, "status": status, "phase": phase,
-                "plan": plan, "confirmed": changes,
-                "changes": plan if status == "planned" else changes, **fields}
+    phase = "validate"
 
     def query(sql, params=(), db="master"):
         return _query(sql, params, instance_name, db)["rows"]
@@ -617,25 +633,36 @@ def manage_principal(name, kind, database=None, options=None, instance_name="MSS
     try:
         if type(test) is not bool or type(confirm) is not bool or (not test and not confirm):
             raise _security.Refusal("Writes require test=False and confirm=True")
-        options = {} if options is None else options
+        _security.ident(name)
+        options = _security.requested(kind, settings, action, password_profile, allow_drop,
+                                      allow_remap, allow_remove, exact)
+        phase = "plan"
         identities = {}
         todo = _security.plan(query, name, kind, database, options, identities)
         if todo and todo[0][2] is None and todo[0][1]["login_type"] == "sql":
             _login_password(name, options.get("password_profile"))
-        plan = {key: diff for key, diff, _ in todo}
-        if not todo or test:
-            status = "planned" if todo else "noop"
-            return reply(True)
+        target = dict(name=name, kind=kind, database=database, instance_name=instance_name)
+        if not todo:
+            return _operation.outcome("noop", "Principal already in desired state", target=target)
+        if test:
+            plan = {}
+            for key, diff, _ in todo:
+                _security.record(plan, key, diff)
+            return _operation.outcome("planned", "Principal would change", plan, target=target)
         # Check again after planning (including password preflight). Each
         # subsequent write follows the previous step's full readback.
         if todo and _security.plan(query, name, kind, database, options, identities) != todo:
             raise _security.Refusal("Principal plan changed before execution")
         for index, (key, diff, sql) in enumerate(todo):
             phase = "write"
-            status = "uncertain"
             if sql is None:
-                result = create_login(**diff, password_profile=options.get("password_profile"),
+                result = create_login(name, settings={k: v for k, v in diff.items() if k != "name"},
+                                      password_profile=password_profile,
                                       instance_name=instance_name, confirm=True)
+                if result["status"] == "failed":
+                    # The final create-only guard refused before submission.
+                    return _operation.outcome("failed", result["comment"], stage="plan",
+                                              code="preflight_failed", target=target)
             else:
                 result = _run(sql, instance_name, confirm=True, database=database or "master")
             if result.get("result") is not True:
@@ -650,21 +677,22 @@ def manage_principal(name, kind, database=None, options=None, instance_name="MSS
                     verify.update(check_policy=diff["check_policy"], check_expiration=diff["check_expiration"])
             if key == "removed":
                 identities.pop((database, name))
-            elif kind == "user" and key == "updated" and "login" in diff:
+            elif kind == "user" and key == "updated" and "login_name" in diff:
                 # ALTER USER WITH LOGIN changes only the SID of the pinned identity.
-                target = identities[None, diff["login"]["new"]]
+                target = identities[None, diff["login_name"]["new"]]
                 identities[database, name] = identities[database, name]._replace(sid=target.sid)
             remaining = _security.plan(query, name, kind, database, verify, identities,
                                        created=key == "created")
             if remaining != todo[index + 1:]:
                 raise _security.Refusal(f"Readback mismatch after {key}; inspect principal before retry")
-            changes[key] = diff
-        status = "applied"
-        return reply(True)
+            _security.record(changes, key, diff)
+        return _operation.outcome("applied", "Principal changes verified", changes, target=target)
     except Exception as exc:
         error = str(exc) if isinstance(exc, _security.Refusal) else (
             "Principal query or change failed; inspect SQL metadata and authority"
         )
-        if status == "uncertain":
-            error += "; outcome uncertain, inspect before retrying"
-        return reply(False, error=error)
+        if phase in ("write", "readback"):
+            return _operation.outcome("uncertain", error + "; outcome uncertain, inspect before retrying",
+                                      changes, stage=phase, target=target)
+        code = "invalid_argument" if phase == "validate" else "planning_failed"
+        return _operation.outcome("failed", error, code=code, stage=phase)

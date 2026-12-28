@@ -70,25 +70,25 @@ def test_direct_inventory(connect, listing, info, key, args, detail, count):
         return result
 
     try:
-        plain = read(listing, *args, "LAB")[key + "s"]
+        plain = read(listing, *args, "LAB")["items"]
         assert "role_members" not in statements[0]
-        assert all(detail not in row for row in plain)
-        expanded = read(listing, *args, "LAB", True)[key + "s"]
+        assert all("relationships" not in row for row in plain)
+        expanded = read(listing, *args, "LAB", True)["items"]
         assert len(expanded) == (3 if key == "role" else count)
-        assert [{k: v for k, v in row.items() if k != detail} for row in expanded] == plain
-        by_name = {row["name"]: row for row in expanded}
+        assert [{k: v for k, v in row.items() if k != "relationships"} for row in expanded] == plain
+        by_name = {row["id"]["name"]: row for row in expanded}
         if key == "role":
             name = "team'1"
-            assert by_name["empty"][detail] == []
-            assert by_name[name][detail] == sorted(f"app'{i}" for i in range(1, count))
+            assert by_name["empty"]["relationships"][detail] == []
+            assert by_name[name]["relationships"][detail] == sorted(f"app'{i}" for i in range(1, count))
         else:
             name = "app'1"
-            assert by_name[f"app'{count}"][detail] == []
-            assert by_name[name][detail] == ["team'1", "team'2"]
+            assert by_name[f"app'{count}"]["relationships"][detail] == []
+            assert by_name[name]["relationships"][detail] == ["team'1", "team'2"]
         found = read(info, name, *args, "LAB", True)
-        assert found["exists"] is True and found[key] == by_name[name]
+        assert found["exists"] is True and found["item"] == by_name[name]
         missing = read(info, "unknown", *args, "LAB")
-        assert missing["exists"] is False and missing[key] is None
+        assert missing["exists"] is False and missing["item"] is None
         other = getattr(security, info)("app'1" if key == "role" else "team'1", *args, "LAB")
         assert not other["result"] and "type" in other["error"]
         db.execute(f"UPDATE sys.{scope}_principals SET owning_principal_id=1 WHERE type='R'")
@@ -96,17 +96,17 @@ def test_direct_inventory(connect, listing, info, key, args, detail, count):
                    ("SQL_USER" if args else "SQL_LOGIN",))
         if not args:
             db.execute("UPDATE sys.server_principals SET default_database_name='master', is_disabled=0")
-        projected = getattr(security, info)(name, *args, include_settings=True)[key]
+        projected = getattr(security, info)(name, *args, include_settings=True)["item"]
         if key == "role":
             assert projected["settings"] == {"owner": "app'1"}
         elif key == "user":
-            assert projected["authentication_type"] == 1 and projected["settings"] is None
+            assert projected["state"]["authentication_type"] == 1 and projected["settings"] is None
         else:
             assert projected["settings"] == {"login_type": "sql", "default_database": "master",
                                              "check_policy": True, "check_expiration": False}
-            assert projected["enabled"] is True
+            assert projected["state"]["enabled"] is True
         statements.clear()
-        bulk = getattr(security, listing)(*args, include_settings=True)[key + "s"]
+        bulk = getattr(security, listing)(*args, include_settings=True)["items"]
         assert len(statements) == 1 and projected in bulk
     finally:
         db.close()

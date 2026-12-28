@@ -9,9 +9,9 @@ def test_virtual_rejects_non_windows(monkeypatch):
 def test_create_login_requires_confirmation():
     result = module.create_login("DOMAIN\\user", confirm=False)
     assert result["result"] is False
-    assert "confirm=True" in result["error"]
+    assert "confirm=True" in result["error"]["message"]
 
 def test_drop_login_requires_confirmation():
     result = module.drop_login("app_login", confirm=False)
     assert result["result"] is False
-    assert "confirm=True" in result["error"]
+    assert "confirm=True" in result["error"]["message"]

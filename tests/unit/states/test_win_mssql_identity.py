@@ -5,6 +5,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from saltext.mssql.utils import _operation
+
 
 SID = "0x00112233445566778899AABBCCDDEEFF"
 CHANGE = {"default_language": {"old": "us_english", "new": "Deutsch"}}
@@ -15,7 +17,8 @@ CHANGE = {"default_language": {"old": "us_english", "new": "Deutsch"}}
 ])
 def test_language_state(monkeypatch, preview, changes, expected):
     state = import_module("saltext.mssql.states.win_mssql_identity_mod")
-    manage = Mock(return_value={"result": True, "changes": changes, "test": preview})
+    status = ("planned" if preview else "applied") if changes else "noop"
+    manage = Mock(return_value=_operation.outcome(status, "language", changes))
     monkeypatch.setattr(state, "__salt__", {"win_mssql_identity.manage_language": manage},
                         raising=False)
     monkeypatch.setattr(state, "__opts__", {"test": preview}, raising=False)
@@ -40,7 +43,7 @@ def test_state_requires_explicit_consent(monkeypatch, flag):
 
 def test_state_propagates_refusal(monkeypatch):
     state = import_module("saltext.mssql.states.win_mssql_identity_mod")
-    manage = Mock(return_value={"result": False, "error": "SID mismatch"})
+    manage = Mock(return_value=_operation.outcome("failed", "SID mismatch"))
     monkeypatch.setattr(state, "__salt__", {"win_mssql_identity.manage_language": manage},
                         raising=False)
     monkeypatch.setattr(state, "__opts__", {"test": True}, raising=False)

@@ -12,7 +12,7 @@ def __virtual__():
 
 
 def list(instance_name="MSSQLSERVER", include_members=False, include_settings=False):
-    """Return ``result`` and, on success, visible ``roles``.
+    """Return ``result`` and, on success, visible ``items``.
 
     Set ``include_members=True`` to include visible direct members only.
     ``include_settings=True`` adds present options or None for incomplete metadata.
@@ -31,7 +31,7 @@ def list(instance_name="MSSQLSERVER", include_members=False, include_settings=Fa
 
 
 def info(name, instance_name="MSSQLSERVER", include_members=False, include_settings=False):
-    """Return ``result`` and, on success, ``exists`` and ``role``.
+    """Return ``result`` and, on success, ``exists`` and ``item``.
 
     Set ``include_members=True`` to include visible direct members only.
     ``include_settings=True`` adds present options or None for incomplete metadata.

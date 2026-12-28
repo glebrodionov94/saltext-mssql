@@ -12,7 +12,7 @@ def __virtual__():
 
 
 def list(instance_name="MSSQLSERVER", include_roles=False, include_settings=False):
-    """Return ``result`` and, on success, visible ``logins``.
+    """Return ``result`` and, on success, visible ``items``.
 
     Set ``include_roles=True`` to include visible direct roles only.
     ``include_settings=True`` adds present options or None for incomplete metadata.
@@ -31,7 +31,7 @@ def list(instance_name="MSSQLSERVER", include_roles=False, include_settings=Fals
 
 
 def info(name, instance_name="MSSQLSERVER", include_roles=False, include_settings=False):
-    """Return ``result`` and, on success, ``exists`` and ``login``.
+    """Return ``result`` and, on success, ``exists`` and ``item``.
 
     Set ``include_roles=True`` to include visible direct roles only.
     ``include_settings=True`` adds present options or None for incomplete metadata.
@@ -47,6 +47,6 @@ def info(name, instance_name="MSSQLSERVER", include_roles=False, include_setting
         name, instance_name=instance_name, include_roles=include_roles,
         include_settings=include_settings,
     )
-    if reply.get("result") is True and (reply.get("login") or {}).get("login_type") == "SERVER_ROLE":
+    if reply.get("result") is True and (reply.get("item") or {}).get("state", {}).get("login_type") == "SERVER_ROLE":
         return {"result": False, "error": "Principal type mismatch"}
     return reply

@@ -19,13 +19,14 @@ def test_exact_preview_apply_repeat(catalog, database):
     for member in ("keep", "zed", "alice", "new"):
         principal(catalog, member, db=db)
     catalog["members"].update(["zed", "keep", "alice"])
-    desired = dict(members=["new", "keep"], **kwargs)
-    assert list(state.present("team", **desired)["changes"]) == ["add:new"]
+    desired = dict(settings={"members": ["new", "keep"]}, **kwargs)
+    assert state.present("team", **desired)["changes"] == {"members": {"new": {"old": False, "new": True}}}
     assert state.present("team", exact=True, **desired)["result"] is False
     desired.update(exact=True, allow_remove=True)
     preview = state.present("team", **desired)
     assert preview["result"] is None and not catalog["writes"]
-    assert list(preview["changes"]) == ["add:new", "drop:alice", "drop:zed"]
+    assert list(preview["changes"]["members"]) == ["new", "alice", "zed"]
+    assert [v["new"] for v in preview["changes"]["members"].values()] == [True, False, False]
 
     def apply(sql):
         member = sql.split(" MEMBER [")[1][:-1]
@@ -60,6 +61,7 @@ def test_invalid_exact_never_writes(catalog, options):
     catalog["members"].add("app")
     catalog["opts"]["test"] = False
     desired = {"exact": True, "allow_remove": True, **options}
+    desired["settings"] = {k: desired.pop(k) for k in ("members", "remove_members") if k in desired}
     assert role.present("team", **desired)["result"] is False
     assert not catalog["writes"]
 
@@ -67,7 +69,7 @@ def test_invalid_exact_never_writes(catalog, options):
 @pytest.mark.parametrize("name", ["public", "fixed", "##internal"])
 def test_reject_protected_role_even_without_drift(catalog, name):
     principal(catalog, name, "R")["is_fixed_role"] = name == "fixed"
-    assert role.present(name, exact=True, members=[], allow_remove=True)["result"] is False
+    assert role.present(name, exact=True, settings={"members": []}, allow_remove=True)["result"] is False
     assert not catalog["writes"]
 
 
@@ -78,7 +80,7 @@ def test_protected_edge_stops_whole_plan(catalog, member):
     principal(catalog)
     catalog["members"].add(member)
     catalog["opts"]["test"] = False
-    result = role.present("team", exact=True, members=["app"], allow_remove=True)
+    result = role.present("team", exact=True, settings={"members": ["app"]}, allow_remove=True)
     assert result["result"] is False and not catalog["writes"]
 
 
@@ -91,7 +93,7 @@ def test_incomplete_edges(catalog, rows):
     principal(catalog, "team", "R")
     principal(catalog)
     catalog["member_rows"] = rows
-    result = role.present("team", exact=True, members=[], allow_remove=True)
+    result = role.present("team", exact=True, settings={"members": []}, allow_remove=True)
     assert result["result"] is False and not catalog["writes"]
 
 
@@ -108,15 +110,16 @@ def test_preview_rejects_membership_change_during_lookup(catalog, monkeypatch):
         return rows
 
     monkeypatch.setattr(security, "_query", read)
-    result = role.present("team", exact=True, members=[], allow_remove=True)
+    result = role.present("team", exact=True, settings={"members": []}, allow_remove=True)
     assert result["result"] is False and not result["changes"] and not catalog["writes"]
 
 
 def test_exact_create_then_deliberately_empty(catalog):
     principal(catalog, db="Lab")
-    desired = dict(database="Lab", exact=True, members=["app"])
+    desired = dict(database="Lab", exact=True, settings={"members": ["app"]})
     preview = dbrole.present("team", **desired)
-    assert list(preview["changes"]) == ["created", "add:app"]
+    assert preview["changes"] == {
+        "exists": {"old": False, "new": True}, "members": {"app": {"old": False, "new": True}}}
     assert not catalog["writes"]
 
     def apply(sql):
@@ -131,8 +134,8 @@ def test_exact_create_then_deliberately_empty(catalog):
     catalog["opts"]["test"] = False
     assert dbrole.present("team", **desired)["changes"] == preview["changes"]
     assert dbrole.present("team", **desired)["result"] is True
-    desired.update(members=[], allow_remove=True)
-    assert list(dbrole.present("team", **desired)["changes"]) == ["drop:app"]
+    desired.update(settings={"members": []}, allow_remove=True)
+    assert dbrole.present("team", **desired)["changes"] == {"members": {"app": {"old": True, "new": False}}}
     assert not catalog["members"]
     assert dbrole.present("team", **desired)["changes"] == {}
     assert len(catalog["writes"]) == 3
@@ -145,7 +148,7 @@ def test_no_removal_after_unexpected_addition(catalog):
     catalog["members"].add("old")
     catalog["opts"]["test"] = False
     catalog["apply"] = lambda sql: catalog["members"].update(["new", "unexpected"])
-    result = role.present("team", members=["new"], exact=True, allow_remove=True)
+    result = role.present("team", settings={"members": ["new"]}, exact=True, allow_remove=True)
     assert result["result"] is False
     assert catalog["writes"] == [("master", "ALTER SERVER ROLE [team] ADD MEMBER [new]")]
 
@@ -174,7 +177,7 @@ def test_recheck_refuses_before_write(catalog, monkeypatch, drift):
         return query(sql, params, instance_name, database)
 
     monkeypatch.setattr(security, "_query", read)
-    result = role.present("team", members=[], exact=True, allow_remove=True)
+    result = role.present("team", settings={"members": []}, exact=True, allow_remove=True)
     assert reads == 2 and result["result"] is False and not catalog["writes"]
 
 
@@ -191,7 +194,7 @@ def test_ambiguous_names_cannot_authorize_removal(catalog, collision):
         other["principal_id"] = app["principal_id"]
         desired = ["new"]
     catalog["opts"]["test"] = False
-    result = role.present("team", members=desired, exact=True, allow_remove=True)
+    result = role.present("team", settings={"members": desired}, exact=True, allow_remove=True)
     assert result["result"] is False and not catalog["writes"]
 
 
@@ -203,6 +206,6 @@ def test_partial_rejects_case_collision_before_first_write(catalog, database):
     for preview in (True, False):
         catalog["opts"]["test"] = preview
         kwargs = {"database": database} if database else {}
-        result = (dbrole if database else role).present("team", members=["App", "app"], **kwargs)
+        result = (dbrole if database else role).present("team", settings={"members": ["App", "app"]}, **kwargs)
         assert result["result"] is False and "Ambiguous" in result["comment"]
         assert not catalog["writes"]

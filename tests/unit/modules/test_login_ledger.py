@@ -49,7 +49,7 @@ def test_login_list_filters_principals_and_reports_disabled_types(catalog, conne
     result = security.login_list(instance_name="LAB")
     connect.assert_called_once_with("LAB", {}, 5, "master")
     assert result["result"] is True
-    assert [(r["name"], r["login_type"], r["is_disabled"]) for r in result["logins"]] == [
+    assert [(r["id"]["name"], r["state"]["login_type"], r["state"]["is_disabled"]) for r in result["items"]] == [
         (r"LAB\team", "WINDOWS_GROUP", 0),
         (r"LAB\user", "WINDOWS_LOGIN", 0),
         ("app's", "SQL_LOGIN", 1),
@@ -62,8 +62,8 @@ def test_login_info_reports_disabled_sql_login_without_password(catalog, connect
     assert result == {
         "result": True,
         "exists": True,
-        "login": {
-            "name": "app's",
+        "item": {"id": {"name": "app's"}, "scope": {"instance_name": "LAB"}, "settings": None,
+                 "state": {
             "login_type": "SQL_LOGIN",
             "is_disabled": 1,
             "default_database_name": "master",
@@ -71,16 +71,16 @@ def test_login_info_reports_disabled_sql_login_without_password(catalog, connect
             "modify_date": None,
             "is_policy_checked": 1,
             "is_expiration_checked": 0,
-        },
+        }},
     }
 
 
 def test_login_info_reports_enabled_windows_login(catalog):
     result = security.login_info(r"LAB\user")
     assert result["result"] is True and result["exists"] is True
-    assert result["login"]["login_type"] == "WINDOWS_LOGIN"
-    assert result["login"]["is_disabled"] == 0
-    assert result["login"]["is_policy_checked"] is None
+    assert result["item"]["state"]["login_type"] == "WINDOWS_LOGIN"
+    assert result["item"]["state"]["is_disabled"] == 0
+    assert result["item"]["state"]["is_policy_checked"] is None
 
 
 @pytest.mark.parametrize("name", ["operators", "##internal##"])
@@ -98,7 +98,7 @@ def test_login_hidden_is_not_absent(catalog):
 
 
 def test_login_info_no_visible_match(catalog):
-    assert security.login_info("unseen") == {"result": True, "exists": False, "login": None}
+    assert security.login_info("unseen") == {"result": True, "exists": False, "item": None}
 
 
 @pytest.mark.parametrize("lookup", [security.login_info, security.login_list])
@@ -113,14 +113,14 @@ def test_login_catalog_denial_is_not_absence(connect, lookup):
 @pytest.mark.parametrize("options", [{}, {"confirm": False}, {"confirm": 1}, {"confirm": "True"}])
 def test_set_login_enabled_requires_literal_confirmation(connect, enabled, options):
     result = security.set_login_enabled("app", enabled=enabled, **options)
-    assert result["result"] is False and "confirm=True" in result["error"]
+    assert result["result"] is False and "confirm=True" in result["error"]["message"]
     connect.assert_not_called()
 
 
 @pytest.mark.parametrize("enabled", [None, 0, 1, "False", "True"])
 def test_set_login_enabled_rejects_non_boolean(connect, enabled):
     result = security.set_login_enabled("app", enabled=enabled, confirm=True)
-    assert result["result"] is False and "enabled must be a boolean" in result["error"]
+    assert result["result"] is False and "enabled must be a boolean" in result["error"]["message"]
     connect.assert_not_called()
 
 

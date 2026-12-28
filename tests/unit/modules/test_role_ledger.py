@@ -35,6 +35,15 @@ def _statement(connect, database, timeout=5):
     return " ".join(cursor.execute.call_args.args[0].split())
 
 
+def _items(*rows, database=None):
+    scope = {"instance_name": "REPORTS"}
+    if database:
+        scope["database"] = database
+    return {"result": True, "visibility": "visible_only", "items": [
+        {"id": {"name": row["name"]}, "scope": scope, "settings": None,
+         "state": {k: v for k, v in row.items() if k != "name"}} for row in rows]}
+
+
 def test_server_role_list_visible_roles(connect):
     fixed = {"name": "sysadmin", "is_fixed_role": True}
     custom = {"name": "team", "is_fixed_role": False}
@@ -42,7 +51,7 @@ def test_server_role_list_visible_roles(connect):
 
     result = security.server_role_list(instance_name="REPORTS")
 
-    assert result == {"result": True, "roles": [fixed, custom]}
+    assert result == _items(fixed, custom)
     sql = _statement(connect, "master")
     assert "FROM sys.server_principals WHERE type = 'R' ORDER BY name" in sql
     assert "is_fixed_role" in sql
@@ -55,7 +64,7 @@ def test_database_users_visible_principals(connect):
 
     result = security.database_users("Sales", instance_name="REPORTS")
 
-    assert result == {"result": True, "database": "Sales", "users": [contained, mapped]}
+    assert result == _items(contained, mapped, database="Sales")
     sql = _statement(connect, "Sales")
     assert "FROM sys.database_principals AS dp" in sql
     assert "LEFT JOIN sys.server_principals AS sp ON dp.sid = sp.sid" in sql
@@ -70,7 +79,7 @@ def test_database_role_list_visible_roles(connect):
 
     result = security.database_role_list("Sales", instance_name="REPORTS")
 
-    assert result == {"result": True, "database": "Sales", "roles": [fixed, custom]}
+    assert result == _items(fixed, custom, database="Sales")
     sql = _statement(connect, "Sales")
     assert "FROM sys.database_principals WHERE type = 'R' ORDER BY name" in sql
     assert "is_fixed_role" in sql
@@ -122,7 +131,8 @@ def test_create_server_role_confirmed(connect, owner, suffix, monkeypatch):
     )
 
     assert result == {"result": True, "role": "team]1", "name": "team]1", "rowcount": -1,
-                      "attempted": True, "verified": False, "status": "accepted"}
+                      "attempted": True, "verified": False, "status": "accepted",
+                      "comment": "Principal operation submitted without readback", "changes": {}}
     assert _statement(connect, "master", 15) == "CREATE SERVER ROLE [team]]1]" + suffix
 
 
@@ -131,7 +141,8 @@ def test_drop_server_role_confirmed(connect, monkeypatch):
     result = security.drop_server_role("team]1", instance_name="REPORTS", confirm=True)
 
     assert result == {"result": True, "role": "team]1", "name": "team]1", "rowcount": -1,
-                      "attempted": True, "verified": False, "status": "accepted"}
+                      "attempted": True, "verified": False, "status": "accepted",
+                      "comment": "Principal operation submitted without readback", "changes": {}}
     assert _statement(connect, "master", 15) == "DROP SERVER ROLE [team]]1]"
 
 
@@ -145,7 +156,7 @@ def test_server_role_requires_literal_consent(connect, operation, options):
     result = operation("team", instance_name="REPORTS", **options)
 
     assert result["result"] is False
-    assert "confirm=True" in result["error"]
+    assert "confirm=True" in result["error"]["message"]
     connect.assert_not_called()
 
 

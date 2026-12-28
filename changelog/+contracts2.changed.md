@@ -1,0 +1,1 @@
+Migrate login, database user, role and permission policies to strict settings mappings. Return scoped inventory items and separate execution plans from confirmed changes for principals, identity and permissions. Keep unverified security commands distinct from managed writes.

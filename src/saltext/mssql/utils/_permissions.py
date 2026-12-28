@@ -11,7 +11,6 @@ from saltext.mssql.utils._sql import quote_identifier
 _CLASSES = {"server": 100, "database": 0, "schema": 3, "object": 1, "endpoint": 105}
 _STATES = {"G": "grant", "W": "grant_with_grant", "D": "deny"}
 _OBJECT_TYPES = {"U": "Table", "V": "View", "P": "StoredProcedure", "PC": "StoredProcedure"}
-_GROUPS = {"grant": "grant", "deny": "deny", "grantwithgrant": "grant_with_grant"}
 _TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9]*(?: [A-Za-z0-9]+)*")
 
 
@@ -305,9 +304,9 @@ def _groups(mapping, names, allow_revoke=False):
     grouped = {}
     seen = set()
     for group, values in mapping.items():
-        key = str(group).replace("_", "").lower()
-        state = "revoke" if allow_revoke and key == "revoke" else _GROUPS.get(key)
-        if not state or state in grouped or not isinstance(values, (list, tuple)):
+        state = group
+        valid = state in _STATES.values() or (allow_revoke and state == "revoke")
+        if not valid or state in grouped or not isinstance(values, (list, tuple)):
             raise Refusal("Unknown, duplicated or non-list permission group")
         grouped[state] = set()
         for value in values:

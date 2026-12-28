@@ -24,11 +24,11 @@ def test_inventory(monkeypatch, resource, listing, reader, key, flag, details):
     monkeypatch.setattr(api, "is_windows", lambda: True)
     assert api.__virtual__() == module
 
-    row = {"name": "007"}
+    row = {"id": {"name": "007"}, "state": {}, "scope": {}, "settings": None}
     if details:
-        row[flag.removeprefix("include_")] = ["Reporting"]
-    inventory = Mock(return_value={"result": True, key + "s": [row]})
-    lookup = Mock(return_value={"result": True, "exists": details, key: row if details else None})
+        row["relationships"] = {flag.removeprefix("include_"): ["Reporting"]}
+    inventory = Mock(return_value={"result": True, "items": [row]})
+    lookup = Mock(return_value={"result": True, "exists": details, "item": row if details else None})
     functions = {f"win_mssql_security.{listing}": inventory, f"win_mssql_security.{reader}": lookup}
     monkeypatch.setattr(api, "__salt__", functions, raising=False)
 
@@ -47,5 +47,5 @@ def test_inventory(monkeypatch, resource, listing, reader, key, flag, details):
 
     if key in ("login", "user"):
         kind = "SERVER_ROLE" if key == "login" else "DATABASE_ROLE"
-        lookup.return_value = {"result": True, "exists": True, key: {key + "_type": kind}}
+        lookup.return_value = {"result": True, "exists": True, "item": {"state": {key + "_type": kind}}}
         assert api.info("007", *args)["result"] is False

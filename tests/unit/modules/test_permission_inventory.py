@@ -33,7 +33,7 @@ def test_server_inventory(catalog):
         "scope": "server",
         "database": None,
         "visibility": "visible_only",
-        "permissions": [],
+        "items": [],
     }
     connect.assert_called_once_with("MSSQLSERVER", {}, 10, "master")
     connect.return_value.close.assert_called_once_with()
@@ -75,7 +75,9 @@ def test_bulk_grantee_filter(catalog, database):
     reply = module.list_(database, "DEV", principal)
     scope = "database" if database else "server"
     assert reply["scope"] == scope and reply["database"] == database
-    assert reply["permissions"] == rows
+    assert [{**item["id"], **item["state"]} for item in reply["items"]] == rows
+    assert all(item["scope"] == {"instance_name": "DEV", "database": database}
+               and item["settings"] is None for item in reply["items"])
     connect.assert_called_once_with("DEV", {}, 10, database or "master")
     assert query.call_count == 3
     if database:
@@ -94,7 +96,7 @@ def test_hidden_catalog_is_not_empty(catalog, database):
     connect, query = catalog
     query.side_effect = [{"rows": [{"major": 16, "engine": 3}]}, {"rows": [{"visible": 0}]}]
     reply = module.list_(database)
-    assert reply["result"] is False and "permissions" not in reply
+    assert reply["result"] is False and "items" not in reply
     assert "visibility" in reply["error"]
     assert query.call_count == 2
     connect.return_value.close.assert_called_once_with()

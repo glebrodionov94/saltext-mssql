@@ -2,6 +2,7 @@
 
 from contextlib import closing
 
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils import _permissions as perms
 from saltext.mssql.utils._connection import connect
 from saltext.mssql.utils._platform import is_windows
@@ -18,7 +19,7 @@ def __virtual__():
 
 def list_(database=None, instance_name="MSSQLSERVER", principal=None):
     """
-    Return ``result`` and visible direct ``permissions``, not effective rights.
+    Return ``result`` and visible direct catalog ``items``, not effective rights.
 
     Omit ``database`` for server permissions or name one database. The optional
     ``principal`` filters the grantee. An empty list does not prove absence.
@@ -59,10 +60,20 @@ def list_(database=None, instance_name="MSSQLSERVER", principal=None):
                 "scope": target.scope,
                 "database": database,
                 "visibility": "visible_only",
-                "permissions": rows,
+                "items": [_catalog_item(row, database, instance_name) for row in rows],
             }
     except Exception:
         return {"result": False, "error": "Could not inspect direct permissions"}
+
+
+def _catalog_item(row, database, instance_name):
+    # Catalog entries include columns, grantors and classes outside manage's scope.
+    identity = ("class", "major_id", "minor_id", "permission_name",
+                "grantee_principal_id", "grantor_principal_id")
+    observed = ("class_desc", "grantee_name", "grantor_name", "state", "state_desc")
+    return {"id": {key: row[key] for key in identity},
+            "scope": {"instance_name": instance_name, "database": database},
+            "state": {key: row[key] for key in observed}, "settings": None}
 
 
 def info(
@@ -78,7 +89,7 @@ def info(
 ):
     """
     Return direct permissions only, excluding inherited rights and column exceptions.
-    With include_settings, return selectors, reusable non-exact settings (None
+    Return exists and item. With include_settings, project non-exact settings (None
     for no manageable grants or denies) and unsupported entries in unmanaged.
 
     CLI Example:
@@ -97,12 +108,16 @@ def info(
             perms.check_visibility(conn, target)
             ids = perms.resolve(conn, target)
             current, columns = perms.snapshot(conn, target, ids)
-            result = {
-                "result": True,
-                "principal": principal,
-                "scope": scope,
-                "permissions": current,
-                "column_exceptions": sorted({row[0] for row in columns}),
+            identity = dict(vars(target), object_type=ids.kind)
+            location = {"instance_name": instance_name}
+            if identity.pop("database") is not None:
+                location["database"] = database
+            item = {
+                "id": {key: value for key, value in identity.items() if value is not None},
+                "scope": location,
+                "settings": None,
+                "state": {"permissions": current,
+                          "column_exceptions": sorted({row[0] for row in columns})},
             }
             if include_settings:
                 supported = set(perms.available(conn, target, ids.kind).values())
@@ -112,11 +127,9 @@ def info(
                         groups.setdefault(state, []).append(name)
                     else:
                         unmanaged[name] = state
-                selectors = dict(vars(target), instance_name=instance_name, object_type=ids.kind)
-                result.update(selectors={k: v for k, v in selectors.items() if v is not None},
-                              settings={"permissions": groups} if groups else None,
-                              unmanaged=unmanaged)
-            return result
+                item["settings"] = groups or None
+                item["state"]["unmanaged"] = unmanaged
+            return {"result": True, "exists": True, "item": item}
     except perms.Refusal as exc:
         return {"result": False, "error": str(exc)}
     except Exception:
@@ -147,7 +160,7 @@ def _apply(conn, target, ids, current, changes):
 def manage(
     principal,
     scope,
-    permissions=None,
+    settings={},
     instance_name="MSSQLSERVER",
     database=None,
     schema_name=None,
@@ -164,37 +177,34 @@ def manage(
     """
     Apply or preview permission groups for one principal and one securable.
 
-    Return phase, status, plan and confirmed alongside changes.
+    Return status, preview-only plan and confirmed changes.
     Supply lists keyed by grant, grant_with_grant, deny or revoke. The default
     leaves unlisted permissions untouched. Exact mode requires all three
     permission states and explicit permission to revoke unlisted entries.
     At every scope, omit unused groups outside exact mode. An empty list
-    in permissions or exclude rejects the entire non-exact policy.
+    in settings or exclude rejects the entire non-exact policy.
 
     CLI Example:
 
     .. code-block:: bash
 
         salt-call --local win_mssql_permission.manage Reports database database=ERP \
-            permissions='{"grant": ["SELECT"]}' test=True
+            settings='{"grant": ["SELECT"]}' test=True
     """
     status = "failed"
     changes = {}
     confirmed = {}
-    phase = "plan"
-
-    def reply(result, **fields):
-        return {"result": result, "status": status, "phase": phase,
-                "plan": changes, "confirmed": confirmed,
-                "changes": changes if result is None else confirmed, **fields}
-
+    phase = "validate"
     try:
         if type(test) is not bool or type(confirm) is not bool or (not test and not confirm):
             raise perms.Refusal("Use test=True to preview or confirm=True to apply")
         target = perms.Target(
             scope, principal, database, schema_name, object_name, endpoint, object_type
         )
-        perms.validate_policy(target, None, permissions, exclude, exact, allow_revoke, allow_cascade)
+        if not isinstance(settings, dict):
+            raise perms.Refusal("Expected permission settings mapping")
+        perms.validate_policy(target, None, settings, exclude, exact, allow_revoke, allow_cascade)
+        phase = "read"
         with closing(connect(instance_name, __pillar__, 15, database or "master")) as conn:
             if not test:
                 conn.autocommit = False
@@ -203,24 +213,23 @@ def manage(
                 ids = perms.resolve(conn, target)
                 current, columns = perms.snapshot(conn, target, ids)
                 names = perms.available(conn, target, ids.kind)
+                phase = "plan"
                 changes = perms.changes_for(
                     target,
                     current,
                     columns,
                     names,
-                    permissions,
+                    settings,
                     exclude,
                     exact,
                     allow_revoke,
                     allow_cascade,
                 )
                 if not changes:
-                    status = "noop"
-                    return reply(True, comment="Direct permissions match")
+                    return _operation.outcome("noop", "Direct permissions match")
                 perms.check_authority(conn, target, ids, changes)
                 if test:
-                    status = "planned"
-                    return reply(None, comment="Would update direct permissions")
+                    return _operation.outcome("planned", "Would update direct permissions", changes)
                 status = "uncertain"
                 phase = "write"
                 expected = _apply(conn, target, ids, current, changes)
@@ -237,12 +246,17 @@ def manage(
             phase = "commit"
             conn.commit()
             confirmed = changes
-            status = "applied"
-            return reply(True, comment="Updated direct permissions")
+            phase = "cleanup"
+            return _operation.outcome("applied", "Updated direct permissions", confirmed)
     except Exception as exc:
         if confirmed:
             status = "partial"
         error = str(exc) if isinstance(exc, perms.Refusal) else "Permission operation failed"
         if status == "uncertain":
             error += "; outcome uncertain, inspect before retrying"
-        return reply(False, error=error)
+        code = {"validate": "invalid_argument", "read": "read_failed", "plan": "planning_failed",
+                "readback": "verification_failed", "cleanup": "cleanup_failed"}.get(phase)
+        if isinstance(exc, perms.VisibilityError):
+            code = "permission_denied"
+        return _operation.outcome(status, error, confirmed, stage=phase,
+                                  code=None if status == "uncertain" else code)

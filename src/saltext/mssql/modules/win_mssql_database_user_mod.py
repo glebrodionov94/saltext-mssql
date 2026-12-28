@@ -15,7 +15,7 @@ def __virtual__():
 
 
 def list(database, instance_name="MSSQLSERVER", include_roles=False, include_settings=False):
-    """Return ``result`` and, on success, visible ``users``.
+    """Return ``result`` and, on success, visible ``items``.
 
     Set ``include_roles=True`` to include visible direct roles only.
     ``include_settings=True`` adds present options or None for incomplete metadata.
@@ -34,7 +34,7 @@ def list(database, instance_name="MSSQLSERVER", include_roles=False, include_set
 
 
 def info(name, database, instance_name="MSSQLSERVER", include_roles=False, include_settings=False):
-    """Return ``result`` and, on success, ``exists`` and ``user``.
+    """Return ``result`` and, on success, ``exists`` and ``item``.
 
     Set ``include_roles=True`` to include visible direct roles only.
     ``include_settings=True`` adds present options or None for incomplete metadata.
@@ -50,13 +50,13 @@ def info(name, database, instance_name="MSSQLSERVER", include_roles=False, inclu
         name, database=database, instance_name=instance_name, include_roles=include_roles,
         include_settings=include_settings,
     )
-    if reply.get("result") is True and (reply.get("user") or {}).get("user_type") == "DATABASE_ROLE":
+    if reply.get("result") is True and (reply.get("item") or {}).get("state", {}).get("user_type") == "DATABASE_ROLE":
         return {"result": False, "error": "Principal type mismatch"}
     return reply
 
 
 def orphaned(database, instance_name="MSSQLSERVER"):
-    """Return ``database`` and ``users`` (name only) for missing SQL login SIDs.
+    """Return ``database`` and ``items`` (name only) for missing SQL login SIDs.
 
     Requires VIEW ANY DEFINITION and database VIEW DEFINITION without
     individual metadata denials. Failure returns ``result=False`` and ``error``.
@@ -87,8 +87,10 @@ def orphaned(database, instance_name="MSSQLSERVER"):
             """, ())
             if result["columns"] != ["name"]:
                 raise _security.Refusal("Invalid principal catalog projection")
-            names = [{"name": row["name"]} for row in result["rows"]]
-            return {"result": True, "database": database, "users": names}
+            items = [{"id": {"name": row["name"]},
+                      "scope": {"instance_name": instance_name, "database": database},
+                      "settings": None, "state": {"orphaned": True}} for row in result["rows"]]
+            return {"result": True, "database": database, "items": items}
         finally:
             conn.close()
     except _security.Refusal:

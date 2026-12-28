@@ -40,7 +40,8 @@ def test_only_instance_sql_users_missing_login_sid(catalog):
     assert users.orphaned("Sales", "ERP") == {
         "result": True,
         "database": "Sales",
-        "users": [{"name": "another"}, {"name": "lost"}],
+        "items": [{"id": {"name": name}, "scope": {"database": "Sales", "instance_name": "ERP"},
+                   "settings": None, "state": {"orphaned": True}} for name in ("another", "lost")],
     }
     connect.assert_called_once_with("ERP", {}, 5, "Sales")
     assert len(calls) == 3
@@ -55,7 +56,7 @@ def test_visibility_required_even_when_empty(catalog, scope, visible):
     db.create_function("HAS_PERMS_BY_NAME", 3, lambda _, kind, perm: visible if kind == scope else 1)
     reply = users.orphaned("Sales")
     assert reply["result"] is False and "visibility" in reply["error"]
-    assert "users" not in reply
+    assert "items" not in reply
     assert not any("server_principals" in sql for sql in calls)
 
 
@@ -63,7 +64,7 @@ def test_empty(catalog):
     db, calls, _ = catalog
     db.execute("DELETE FROM sys.database_principals")
     calls.clear()
-    assert users.orphaned("Sales") == {"result": True, "database": "Sales", "users": []}
+    assert users.orphaned("Sales") == {"result": True, "database": "Sales", "items": []}
     assert len(calls) == 3
 
 

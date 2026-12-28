@@ -21,8 +21,11 @@ The module binds this value and reads the permission and principal catalogs
 in one query after two version and visibility checks. It reads no user data.
 
 A successful result includes `scope` (`server` or `database`), `database`
-(null for server scope), `visibility: visible_only` and a `permissions` list.
-Each row preserves `class`, `class_desc`, `major_id`, `minor_id`,
+(null for server scope), `visibility: visible_only` and an `items` list.
+Each item splits its native row between `id` (class, IDs and permission name)
+and `state` (descriptions, names and state code). `scope` has the instance
+and database. These per-grantor catalog rows are not policy targets; their
+`settings` is null. The two mappings together preserve `class`, `class_desc`, `major_id`, `minor_id`,
 `grantee_principal_id`, `grantee_name`, `grantor_principal_id`, `grantor_name`,
 `permission_name`, `state` and `state_desc`. States include grant (`G`), grant
 with grant option (`W`), deny (`D`) and recorded revoke exceptions (`R`),
@@ -45,14 +48,14 @@ The following SLS assumes the principals and targets already exist. Set
 monitor_sql:
   win_mssql_permission.managed:
     - name: MonitoringRole
-    - permissions:
+    - settings:
         grant: [ViewServerState]
 
 reporting_database:
   win_mssql_database_permission.managed:
     - name: Reports
     - database: ERP
-    - permissions:
+    - settings:
         grant: [CONNECT]
         deny: [CREATE TABLE]
 
@@ -62,7 +65,7 @@ reporting_schema:
     - database: ERP
     - schema_name: reporting
     - object_type: Schema
-    - permissions:
+    - settings:
         grant: [SELECT]
 
 reporting_procedure:
@@ -72,7 +75,7 @@ reporting_procedure:
     - schema_name: reporting
     - object_type: StoredProcedure
     - object_name: RefreshSummary
-    - permissions:
+    - settings:
         grant: [EXECUTE]
 
 mirror_connect:
@@ -98,9 +101,11 @@ Use separate unquoted names for each identifier, including names with dots.
 For the object state use `Schema` without `object_name`, or specify `Table`,
 `View` or `StoredProcedure` and an object name. The type must match the catalog.
 
-`info(include_settings=True)` retains the raw permission-to-state mapping and
-adds `selectors`, `settings` and `unmanaged`. When `settings` is not null,
-pass `**reply["selectors"], **reply["settings"], test=True` to `manage` to
+`info` returns `exists: true` for a resolved target even with no direct permissions.
+Read `item.state.permissions` and `item.state.column_exceptions`. Request
+`include_settings=True` for a reusable policy and `item.state.unmanaged`.
+When `item.settings` is not null, pass
+`**item["id"], **item["scope"], settings=item["settings"], test=True` to `manage` to
 preview the same direct policy. Groups contain only manageable permissions;
 for example, endpoint rights other than CONNECT stay in `unmanaged`. Column
 exceptions remain separate. No usable permissions means `settings: null`, not
@@ -110,19 +115,20 @@ an instruction to clear anything. No projection sets exact or removal flags.
 
 | SqlServerDsc concept | Salt behavior |
 |---|---|
-| PermissionToInclude | By default, only entries in `permissions` change. Use `grant`, `deny` and `grant_with_grant` lists. |
+| PermissionToInclude | By default, only entries in `settings` change. Use `grant`, `deny` and `grant_with_grant` lists. |
 | PermissionToExclude | `exclude` removes only a matching direct state. Excluding a grant leaves a deny in place. |
 | Permission | `exact: true` requires all three lists and `allow_revoke: true`. Any omitted direct permission at this scope is revoked. |
 | Force | `allow_cascade: true` permits changing an existing grant with delegation. SQL Server can revoke downstream grants and denies held by other principals. |
 
-Names can use SQL spelling (`VIEW SERVER STATE`) or the equivalent compact
+Group keys must use the exact lower-case spelling shown above. Permission
+names can use SQL spelling (`VIEW SERVER STATE`) or the equivalent compact
 spelling (`ViewServerState`). Permission keywords are resolved against
 `sys.fn_builtin_permissions` on the target engine. Unknown or conflicting
 entries fail before any change. An empty policy without exact mode is invalid.
 
 For every scope, omit groups you do not want to manage. In the default
-mode, each supplied list in `permissions` or `exclude` must contain at least
-one name. For example, `permissions: {grant: [SELECT], deny: []}` fails
+mode, each supplied list in `settings` or `exclude` must contain at least
+one name. For example, `settings: {grant: [SELECT], deny: []}` fails
 without granting SELECT. Omit `deny` to leave unrelated denies alone.
 In exact mode, `deny: []` instead requests removal of all direct database
 denies for that principal. The usual revocation and cascade guards still apply.
@@ -140,7 +146,7 @@ remove_reporting_update:
     - allow_revoke: true
 ```
 
-Use `permissions: {revoke: [UPDATE]}` with `allow_revoke: true` to remove any
+Use `settings: {revoke: [UPDATE]}` with `allow_revoke: true` to remove any
 direct state for UPDATE, including a deny. Removing a deny can restore access.
 Changing a delegated grant to an ordinary grant revokes the grant option only.
 Cascade is disabled by default. A preview shows direct changes only and does
@@ -182,9 +188,10 @@ leaves a direct deny intact.
 - Each changing state verifies the principal, target, direct permission set
   and column exceptions before committing its transaction. A pre-commit failure
   attempts rollback. Earlier successful states are separate transactions.
-- `manage` reports `phase` (plan, write, readback or commit), `status`, `plan`
-  and `confirmed`. `changes` shows the plan in preview and confirmed changes
-  otherwise. A lost commit acknowledgement or failed rollback after submission
+- `manage` returns `status: planned`, `result: true`, `plan` and empty `changes`
+  for a changing preview. Only verified, committed changes go into `changes`.
+  State reports a plan as `result: null` with the proposed changes. An unchanged
+  repeat returns success and empty changes. Inspect `error.stage` on failure. A lost commit acknowledgement or failed rollback after submission
   yields `uncertain`, not proof of rollback. Inspect before retrying. `partial`
   preserves an acknowledged commit if closing the connection failed. State
   requires a boolean test flag and never treats integer zero as approval.

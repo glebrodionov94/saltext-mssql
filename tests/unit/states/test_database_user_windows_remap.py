@@ -15,13 +15,13 @@ def test_windows_remap_preserves_database_name(catalog, kind):
     login = r"NEW\reports"
     row = principal(catalog, name, kind, db="Lab", login_name=name, authentication_type=3)
     target = principal(catalog, login, kind)
-    desired = dict(login_name=login, allow_remap=True)
+    desired = dict(settings={"login_name": login}, allow_remap=True)
     preview = user.present(name, "Lab", **desired)
     assert preview["result"] is None and preview["changes"]
     assert not catalog["writes"]
 
     catalog["opts"]["test"] = False
-    assert user.present(name, "Lab", login_name=login)["result"] is False
+    assert user.present(name, "Lab", settings={"login_name": login})["result"] is False
     assert not catalog["writes"]
     catalog["apply"] = lambda sql: row.update(login_name=login, sid=target["sid"])
     applied = user.present(name, "Lab", **desired)

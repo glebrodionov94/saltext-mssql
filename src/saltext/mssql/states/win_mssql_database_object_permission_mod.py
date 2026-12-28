@@ -16,7 +16,7 @@ def managed(
     database,
     schema_name,
     object_type,
-    permissions=None,
+    settings={},
     object_name=None,
     instance_name="MSSQLSERVER",
     exclude=None,
@@ -24,7 +24,19 @@ def managed(
     allow_revoke=False,
     allow_cascade=False,
 ):
-    """Apply selected permission groups to the named principal."""
+    """Preview direct permissions or verify changes. Matching groups are a no-op.
+
+    .. code-block:: yaml
+
+        reporting_rights:
+          win_mssql_database_object_permission.managed:
+            - name: Reports
+            - database: ERP
+            - schema_name: reporting
+            - object_type: Schema
+            - settings:
+                grant: [SELECT]
+    """
     if object_type == "Schema":
         scope, object_type = "schema", None
     elif object_type in ("Table", "View", "StoredProcedure"):
@@ -45,7 +57,7 @@ def managed(
         database=database,
         schema_name=schema_name,
         object_type=object_type,
-        permissions=permissions,
+        permissions=settings,
         object_name=object_name,
         instance_name=instance_name,
         exclude=exclude,

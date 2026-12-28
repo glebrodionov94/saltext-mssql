@@ -44,8 +44,9 @@ def test_signing_principal_by_sid(monkeypatch, catalog, kind, code, relation, da
     result = api(monkeypatch).principal_info(name, database=database, expected_type=kind,
                                              expected_sid=SID.lower(), expected_source="Signing")
     assert result["result"] is True
-    assert result["principal"] == dict(name=name, type=kind, sid=SID, source="Signing",
-                                       default_language=None, database=database)
+    assert result["exists"] is True
+    assert result["item"] == {"id": {"name": name}, "scope": {"instance_name": "MSSQLSERVER", **({"database": database} if database else {})},
+                              "settings": None, "state": dict(type=kind, sid=SID, source="Signing", default_language=None)}
     [(sql, params)] = catalog.reads
     assert name not in sql and params == (name,)
     assert "sys." + relation in sql and ".sid = p.sid" in sql
@@ -71,7 +72,7 @@ def login(**kwargs):
 def test_catalog_mismatch_fails_closed(monkeypatch, catalog, metadata, expected):
     catalog.rows = [login(**metadata)]
     result = api(monkeypatch).principal_info("app]login", **expected)
-    assert result["result"] is False and "principal" not in result
+    assert result["result"] is False and "item" not in result and "exists" not in result
     catalog.cursor.assert_not_called()
 
 
@@ -79,8 +80,8 @@ def test_login_language_and_sid(monkeypatch, catalog):
     catalog.rows = [login()]
     result = api(monkeypatch).principal_info("app]login", expected_type="sql",
                                              expected_sid=SID, expected_language="us_english")
-    assert result["principal"]["sid"] == SID
-    assert result["principal"]["default_language"] == "us_english"
+    assert result["item"]["state"]["sid"] == SID
+    assert result["item"]["state"]["default_language"] == "us_english"
     catalog.cursor.assert_not_called()
 
 
@@ -141,8 +142,8 @@ def editable(**overrides):
 def test_language_preview_apply_repeat(monkeypatch, catalog):
     catalog.rows = [editable()]
     change = {"default_language": {"old": "us_english", "new": "Deutsch"}}
-    assert language(monkeypatch) == {"result": True, "changes": change, "test": True,
-                                     "status": "planned", "phase": "plan", "plan": change, "confirmed": {}}
+    assert language(monkeypatch) == {"result": True, "changes": {}, "comment": "Login language would change",
+                                     "status": "planned", "plan": change}
     catalog.cursor.assert_not_called()
     writer = catalog.cursor.return_value
     writer.nextset.return_value = False
@@ -156,8 +157,8 @@ def test_language_preview_apply_repeat(monkeypatch, catalog):
 
     writer.execute.side_effect = apply
     result = language(monkeypatch, test=False, confirm=True)
-    assert result == {"result": True, "changes": change, "test": False,
-                      "status": "applied", "phase": "readback", "plan": change, "confirmed": change}
+    assert result == {"result": True, "changes": change, "comment": "Login language verified",
+                      "status": "applied"}
     assert len(catalog.reads) == 3
     assert language(monkeypatch, test=False, confirm=True)["changes"] == {}
     writer.execute.assert_called_once()
@@ -214,8 +215,8 @@ def test_language_creation_pin(monkeypatch, catalog, created):
     writer.execute.side_effect = lambda *_: catalog.rows[0].update(
         default_language="Deutsch", create_date=created)
     result = language(monkeypatch, test=False, confirm=True)
-    assert result["result"] is False and result["changes"] == result["confirmed"] == {}
-    assert result["status"] == "uncertain" and result["plan"]["default_language"]["new"] == "Deutsch"
+    assert result["result"] is False and result["changes"] == {} and "plan" not in result
+    assert result["status"] == "uncertain" and result["error"]["stage"] in ("write", "readback")
     writer.execute.assert_called_once()
     sql, params = writer.execute.call_args.args
     assert "p.create_date" in sql and editable()["create_date"] in params
@@ -255,9 +256,34 @@ def test_language_uncertain_write_requires_inspection(monkeypatch, catalog, fail
         reads = Mock(side_effect=[{"rows": catalog.rows}, error])
         monkeypatch.setattr(_sql, "execute_query", reads)
     result = language(monkeypatch, test=False, confirm=True)
-    assert result["result"] is False and result["changes"] == result["confirmed"] == {}
-    assert result["status"] == "uncertain" and result["plan"]["default_language"]["new"] == "Deutsch"
+    assert result["result"] is False and result["changes"] == {} and "plan" not in result
+    assert result["status"] == "uncertain" and result["error"]["stage"] in ("write", "readback")
     assert "credential-sentinel" not in str(result) + caplog.text
-    assert "inspect before retrying" in result["error"]
+    assert "inspect before retrying" in result["error"]["message"]
     writer.execute.assert_called_once()
     writer.close.assert_called_once()
+
+
+def test_managed_language_round_trip(monkeypatch, catalog):
+    catalog.rows = [editable()]
+    module = api(monkeypatch)
+    item = module.principal_info("app]login")["item"]
+    assert item["settings"] == {"language": "us_english"}
+    catalog.rows = [editable(requested="us_english")]
+    result = module.manage_language(**item["id"], **item["scope"], expected_sid=SID, **item["settings"])
+    assert result["status"] == "noop" and result["changes"] == {}
+    catalog.cursor.assert_not_called()
+
+
+
+def test_close_failure_after_language_verification(monkeypatch, catalog):
+    catalog.rows = [editable()]
+    catalog.close.side_effect = RuntimeError("credential-sentinel")
+    writer = catalog.cursor.return_value
+    writer.nextset.return_value = False
+    writer.execute.side_effect = lambda *_: catalog.rows[0].update(default_language="Deutsch")
+    result = language(monkeypatch, test=False, confirm=True)
+    assert result["status"] == "partial" and result["result"] is False
+    assert result["changes"] == {"default_language": {"old": "us_english", "new": "Deutsch"}}
+    assert result["error"]["stage"] == "cleanup" and "credential-sentinel" not in repr(result)
+    writer.execute.assert_called_once()

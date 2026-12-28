@@ -62,8 +62,8 @@ def test_login_drift_and_repeat(catalog):
     row = principal(catalog, default_database_name="old", is_policy_checked=0,
                     is_expiration_checked=0)
     assert login.present("app")["changes"] == {}
-    desired = dict(login_type="sql", default_database="Lab]1", check_policy=True,
-                   check_expiration=True, password_profile="not-needed")
+    desired = dict(settings=dict(login_type="sql", default_database="Lab]1", check_policy=True,
+                                 check_expiration=True), password_profile="not-needed")
     preview = login.present("app", **desired)
     assert preview["result"] is None
     assert "old" in str(preview["changes"]) and "not-needed" not in str(preview)
@@ -82,7 +82,7 @@ def test_secret_never_leaves_create(catalog, caplog):
     secret = "LeakThis123"
     security.__pillar__["win_mssql"] = {"security": {"sql_logins": {"app": {"password": secret}}}}
     catalog["apply"] = lambda sql: (_ for _ in ()).throw(ValueError(sql))
-    output = security.create_login("app", "sql", confirm=True)
+    output = security.create_login("app", {"login_type": "sql"}, confirm=True)
     assert output["result"] is False and secret in catalog["writes"][0][1]
     assert secret not in str(output) + caplog.text
 
@@ -91,7 +91,7 @@ def test_secret_never_leaves_create(catalog, caplog):
 def test_mapping_requires_explicit_consent(catalog, value):
     principal(catalog, db="Lab", login_name="old", default_schema_name="dbo", authentication_type=1)
     principal(catalog, "new")
-    result = user.present("app", "Lab", "new", "sales", allow_remap=value)
+    result = user.present("app", "Lab", {"login_name": "new", "default_schema": "sales"}, allow_remap=value)
     assert result["result"] is False and not catalog["writes"]
 
 
@@ -100,7 +100,7 @@ def test_user_remap_and_schema(catalog):
                     authentication_type=1)
     principal(catalog, "new")
     assert user.present("app", "Lab")["changes"] == {}
-    desired = dict(login_name="new", default_schema="sales", allow_remap=True)
+    desired = dict(settings=dict(login_name="new", default_schema="sales"), allow_remap=True)
     preview = user.present("app", "Lab", **desired)
     assert preview["result"] is None and not catalog["writes"]
     catalog["opts"]["test"] = False
@@ -119,7 +119,7 @@ def test_owner_and_direct_members_only(catalog, db):
     for member in ("alice", "bob", "other", "boss"):
         principal(catalog, member, db=db)
     catalog["members"].update(["other", "bob"])
-    desired = dict(owner="boss", members=["alice"], remove_members=["bob"], **kwargs)
+    desired = dict(settings=dict(owner="boss", members=["alice"], remove_members=["bob"]), **kwargs)
     assert mod.present("team", **desired)["result"] is False
     desired["allow_remove"] = True
     preview = mod.present("team", **desired)
@@ -182,10 +182,10 @@ def test_create_then_drop(catalog):
 
 def test_invalid_or_unverified(catalog):
     principal(catalog, default_database_name="old", is_policy_checked=1, is_expiration_checked=1)
-    assert login.present("app", check_policy=False)["result"] is False
-    assert login.present("app", login_type="windows")["result"] is False
+    assert login.present("app", settings={"check_policy": False})["result"] is False
+    assert login.present("app", settings={"login_type": "windows"})["result"] is False
     catalog["opts"]["test"] = False
-    failed = login.present("app", default_database="Lab")
+    failed = login.present("app", settings={"default_database": "Lab"})
     assert failed["result"] is False and failed["changes"] == {}
     assert len(catalog["writes"]) == 1
     assert not security.manage_principal("app", "unknown")["result"]
@@ -193,19 +193,19 @@ def test_invalid_or_unverified(catalog):
 
 
 def test_create_login_profile_preflight_and_no_rotation(catalog):
-    assert login.present("app", login_type="sql")["result"] is False
+    assert login.present("app", settings={"login_type": "sql"})["result"] is False
     secret = "Synthetic'password"
     profiles = {"app": {"password": secret}}
     security.__pillar__["win_mssql"] = {"security": {"sql_logins": profiles}}
-    preview = login.present("app", login_type="sql")
+    preview = login.present("app", settings={"login_type": "sql"})
     assert preview["result"] is None and not catalog["writes"] and secret not in str(preview)
     catalog["opts"]["test"] = False
     catalog["apply"] = lambda sql: principal(catalog, default_database_name="master",
                                             is_policy_checked=1, is_expiration_checked=0)
-    result = login.present("app", login_type="sql")
+    result = login.present("app", settings={"login_type": "sql"})
     assert result["result"] and secret not in str(result)
     profiles.clear()
-    assert login.present("app", login_type="sql")["changes"] == {}
+    assert login.present("app", settings={"login_type": "sql"})["changes"] == {}
     assert len(catalog["writes"]) == 1
 
 
@@ -213,11 +213,11 @@ def test_role_permission_guard_and_partial_readback(catalog):
     row = principal(catalog, "team", "R", owner="original")
     principal(catalog, "boss")
     catalog["grants_on_role"] = [{"permission": "CONTROL"}]
-    assert role.present("team", owner="boss")["result"] is False
+    assert role.present("team", settings={"owner": "boss"})["result"] is False
     catalog["grants_on_role"] = []
     catalog["apply"] = lambda sql: row.update(owner="boss")
     catalog["opts"]["test"] = False
-    result = role.present("team", owner="boss", members=["boss"])
+    result = role.present("team", settings={"owner": "boss", "members": ["boss"]})
     assert result["result"] is False
     assert list(result["changes"]) == ["owner"] and len(catalog["writes"]) == 2
 
@@ -258,7 +258,7 @@ def test_new_login_readback_requires_requested_type(catalog, kind):
     security.__pillar__["win_mssql"] = {"security": {"sql_logins": {"app": {"password": "synthetic"}}}}
     catalog["opts"]["test"] = False
     catalog["apply"] = lambda sql: principal(catalog, kind=kind)
-    result = login.present("app", login_type="sql")
+    result = login.present("app", settings={"login_type": "sql"})
     assert result["result"] is False and not result["changes"]
 
 
@@ -288,16 +288,17 @@ def test_role_creation_then_membership(catalog):
             catalog["members"].add("app")
 
     catalog["apply"] = apply
-    result = role.present("team", members=["app"])
-    assert result["result"] and list(result["changes"]) == ["created", "add:app"]
-    assert role.present("team", members=["app"])["changes"] == {}
+    result = role.present("team", settings={"members": ["app"]})
+    assert result["result"] and result["changes"] == {
+        "exists": {"old": False, "new": True}, "members": {"app": {"old": False, "new": True}}}
+    assert role.present("team", settings={"members": ["app"]})["changes"] == {}
     assert len(catalog["writes"]) == 2
 
 
 def test_contradictory_membership_guard(catalog):
     principal(catalog)
     principal(catalog, "team", "R")
-    result = role.present("team", members=["app"], remove_members=["app"], allow_remove=True)
+    result = role.present("team", settings={"members": ["app"], "remove_members": ["app"]}, allow_remove=True)
     assert result["result"] is False and not catalog["writes"]
 
 
@@ -309,7 +310,7 @@ def test_legacy_execution_boolean_guards(catalog):
 
 def test_invalid_policy_combination_when_metadata_hidden(catalog):
     principal(catalog, is_policy_checked=1, is_expiration_checked=None)
-    result = login.present("app", check_policy=False)
+    result = login.present("app", settings={"check_policy": False})
     assert result["result"] is False and not catalog["writes"]
 
 
@@ -346,7 +347,7 @@ def test_database_catalog_spelling_must_match_before_drop(catalog):
 def test_invalid_expiration_cannot_authorize_policy_change(catalog, value):
     principal(catalog, is_policy_checked=0, is_expiration_checked=value)
     catalog["opts"]["test"] = False
-    result = login.present("app", check_policy=True)
+    result = login.present("app", settings={"check_policy": True})
     assert result["result"] is False and not catalog["writes"]
 
 
@@ -365,7 +366,7 @@ def test_replacement_stops_role_sequence(catalog, principal_name, field, value):
 
     catalog.update(apply=apply)
     catalog["opts"]["test"] = False
-    result = role.present("team", members=["alice", "bob"])
+    result = role.present("team", settings={"members": ["alice", "bob"]})
     assert result["result"] is False and not result["changes"]
     assert catalog["writes"] == [("master", "ALTER SERVER ROLE [team] ADD MEMBER [alice]")]
 
@@ -405,7 +406,7 @@ def test_mapping_rejects_inconsistent_login_evidence(catalog, kind, auth, login_
               login_name=login_name, default_schema_name="dbo")
     principal(catalog, "new", kind)
     catalog["opts"]["test"] = False
-    result = user.present("app", "Lab", "new", "sales", allow_remap=True)
+    result = user.present("app", "Lab", {"login_name": "new", "default_schema": "sales"}, allow_remap=True)
     assert result["result"] is False and not catalog["writes"]
 
 
@@ -430,7 +431,7 @@ def test_remap_requires_target_sid_not_just_name(catalog):
     principal(catalog, "new")
     catalog["opts"]["test"] = False
     catalog["apply"] = lambda sql: row.update(login_name="new")
-    result = user.present("app", "Lab", "new", allow_remap=True)
+    result = user.present("app", "Lab", {"login_name": "new"}, allow_remap=True)
     assert result["result"] is False and not result["changes"]
     assert len(catalog["writes"]) == 1
 
@@ -484,7 +485,7 @@ def test_membership_only_never_transfers_ownership(catalog):
     principal(catalog, "team", "R", owner="ops")
     principal(catalog, "app")
     result = security.manage_principal("team", "server_role", test=False, confirm=True,
-                                       options={"membership_only": True, "owner": "app"})
+                                       action="membership", settings={"owner": "app"})
     assert result["result"] is False and not catalog["writes"]
 
 
@@ -519,8 +520,8 @@ def test_permissions_on_role_scoped_before_owner_change(catalog, monkeypatch, db
 
     monkeypatch.setattr(security, "_query", recorded)
     catalog["opts"]["test"] = False
-    result = (role.present("team", owner="app") if db == "master" else
-              dbrole.present("team", db, owner="app"))
+    result = (role.present("team", settings={"owner": "app"}) if db == "master" else
+              dbrole.present("team", db, settings={"owner": "app"}))
     assert probes == [(db, (permission_class, row["principal_id"]))]
     assert result["result"] is False and "permissions ON" in result["comment"]
     assert not catalog["writes"]
@@ -575,8 +576,8 @@ def test_created_role_must_not_be_fixed_before_granting_membership(catalog, data
             catalog["members"].add("app")
 
     catalog["apply"] = apply
-    result = (dbrole.present("team", db, members=["app"]) if database else
-              role.present("team", members=["app"]))
+    result = (dbrole.present("team", db, settings={"members": ["app"]}) if database else
+              role.present("team", settings={"members": ["app"]}))
     assert result["result"] is False and not result["changes"]
     assert len(catalog["writes"]) == 1 and not catalog["members"]
 
@@ -618,7 +619,7 @@ def test_role_cannot_become_fixed_between_member_changes(catalog):
 
     catalog["apply"] = apply
     catalog["opts"]["test"] = False
-    result = role.present("team", members=["alice", "bob"])
+    result = role.present("team", settings={"members": ["alice", "bob"]})
     assert result["result"] is False and not result["changes"]
     assert len(catalog["writes"]) == 1
 
@@ -628,14 +629,14 @@ def test_principal_partial_status(catalog):
     for member in ("alice", "bob"):
         principal(catalog, member)
     opts = {"members": ["alice", "bob"]}
-    plan = security.manage_principal("team", "server_role", options=opts)
-    assert plan["status"] == "planned" and plan["confirmed"] == {}
+    plan = security.manage_principal("team", "server_role", settings=opts)
+    assert plan["status"] == "planned" and plan["changes"] == {}
     catalog["apply"] = lambda sql: catalog["members"].add("alice")
-    result = security.manage_principal("team", "server_role", options=opts, test=False, confirm=True)
+    result = security.manage_principal("team", "server_role", settings=opts, test=False, confirm=True)
     assert result["status"] == "uncertain" and not result["result"]
-    assert result["phase"] == "readback"
-    assert result["plan"] == plan["changes"] and result["changes"] == result["confirmed"]
-    assert list(result["confirmed"]) == ["add:alice"]
+    assert result["error"]["stage"] == "readback"
+    assert list(plan["plan"]["members"]) == ["alice", "bob"] and "plan" not in result
+    assert result["changes"] == {"members": {"alice": {"old": False, "new": True}}}
     assert len(catalog["writes"]) == 2
 
 
@@ -686,10 +687,10 @@ def test_catalog_settings_round_trip(catalog, monkeypatch, kind, db):
         reader.setattr(security, "_query", lambda *_: {"rows": [row]})
         info = getattr(security, ("database_user" if kind == "user" else kind) + "_info")
         item = info("app", include_settings=True, **({"database": db} if db else {}))
-    settings = item["role" if is_role else kind]["settings"]
+    settings = item["item"]["settings"]
     assert settings and not {"allow_drop", "exact", "password_profile"}.intersection(settings)
     for test in (True, False):
-        reply = security.manage_principal("app", kind, database=db, options=settings,
+        reply = security.manage_principal("app", kind, database=db, settings=settings,
                                           test=test, confirm=not test)
         assert reply["status"] == "noop" and reply["changes"] == {}
     assert not catalog["writes"]
@@ -697,7 +698,7 @@ def test_catalog_settings_round_trip(catalog, monkeypatch, kind, db):
 
 @pytest.mark.parametrize("flag", ["absent", "allow_drop"])
 def test_present_does_not_accept_removal_flags(catalog, flag):
-    result = security.manage_principal("app", "login", options={flag: False}, test=False, confirm=True)
+    result = security.manage_principal("app", "login", settings={flag: False}, test=False, confirm=True)
     assert result["result"] is False and not catalog["writes"]
 
 
@@ -705,4 +706,32 @@ def test_one_shot_preflight_is_not_an_attempt(catalog):
     for result in (security.drop_login("app"), security.drop_login("app", confirm=True)):
         assert result["result"] is False and result["status"] == "failed"
         assert not result["attempted"] and not result["verified"]
+    assert not catalog["writes"]
+
+@pytest.mark.parametrize("settings", [None, [], {"login_type": None}, {"check_policy": 0},
+                                      {"allow_drop": True}, {"password": "synthetic"}])
+def test_invalid_settings_before_read(catalog, monkeypatch, settings):
+    monkeypatch.setattr(security, "_query", lambda *_: pytest.fail("unexpected read"))
+    result = security.manage_principal("app", "login", settings=settings)
+    assert result["status"] == "failed" and result["error"]["stage"] == "validate"
+    assert "synthetic" not in repr(result)
+    assert not catalog["writes"]
+
+
+def test_create_login_final_preflight_refusal_is_not_uncertain(catalog, monkeypatch):
+    def reject(*args, **kwargs):
+        raise security._security.Refusal("metadata changed")
+
+    monkeypatch.setattr(security, "_direct_plan", reject)
+    result = security.manage_principal("app", "login", test=False, confirm=True)
+    assert not catalog["writes"] and result["status"] == "failed"
+    assert result["error"]["stage"] == "plan" and not result["changes"]
+
+
+@pytest.mark.parametrize("invalid", [1, 0, None, "false"])
+def test_invalid_state_test_flag_never_dispatches(catalog, monkeypatch, invalid):
+    catalog["opts"]["test"] = invalid
+    monkeypatch.setitem(login.__salt__, "win_mssql_security.manage_principal",
+                        lambda *_a, **_kw: pytest.fail("unexpected dispatch"))
+    assert login.present("app")["result"] is False
     assert not catalog["writes"]

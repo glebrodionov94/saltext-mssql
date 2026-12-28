@@ -115,22 +115,35 @@ class PermissionTests(unittest.TestCase):
                             ("schema", {"database": "ERP", "schema_name": "dbo"}),
                             ("object", {"database": "ERP", "schema_name": "dbo", "object_name": "T"}),
                             ("endpoint", {"endpoint": "E"})):
-            for field in ("permissions", "exclude"):
+            for field in ("settings", "exclude"):
                 result = module.manage("R", scope, test=True, **args,
                                        **{field: {"grant": ["SELECT"], "deny": []}})
-                self.assertIn("empty", result["error"])
+                self.assertIn("empty", result["error"]["message"])
         self.connect.assert_not_called()
+
+    def test_strict_settings_and_preview(self):
+        for malformed in (None, {"Grant": ["SELECT"]}, {"unknown": ["SELECT"]}, {"grant": None}):
+            reply = module.manage("R", "database", database="ERP", settings=malformed, test=True)
+            self.assertEqual(reply["status"], "failed")
+            self.assertEqual(reply["error"]["stage"], "validate")
+        self.connect.assert_not_called()
+        self.snapshots = [[]]
+        reply = module.manage("R", "database", database="ERP", settings={"grant": ["SELECT"]}, test=True)
+        self.assertIs(reply["result"], True)
+        self.assertEqual(reply["plan"], {"SELECT": {"old": None, "new": "grant"}})
+        self.assertEqual(reply["changes"], {})
+        self.cursor.execute.assert_not_called()
 
     def test_settings_projection(self):
         self.snapshots = [[_entry("CONNECT"), _entry("ALTER", "D")]] * 2 + [[]]
-        row = module.info("R", "endpoint", endpoint="E", include_settings=True)
-        self.assertEqual(row["settings"], {"permissions": {"grant": ["CONNECT"]}})
-        self.assertEqual(row["unmanaged"], {"ALTER": "deny"})
-        self.assertEqual(row["selectors"]["endpoint"], "E")
-        repeat = module.manage(test=True, **row["selectors"], **row["settings"])
+        row = module.info("R", "endpoint", endpoint="E", include_settings=True)["item"]
+        self.assertEqual(row["settings"], {"grant": ["CONNECT"]})
+        self.assertEqual(row["state"]["unmanaged"], {"ALTER": "deny"})
+        self.assertEqual(row["id"]["endpoint"], "E")
+        repeat = module.manage(test=True, **row["id"], **row["scope"], settings=row["settings"])
         self.assertEqual(repeat["status"], "noop")
         self.assertEqual(repeat["changes"], {})
-        self.assertIsNone(module.info("R", "server", include_settings=True)["settings"])
+        self.assertIsNone(module.info("R", "server", include_settings=True)["item"]["settings"])
         self.cursor.execute.assert_not_called()
 
     def test_settings_selectors_round_trip(self):
@@ -141,25 +154,35 @@ class PermissionTests(unittest.TestCase):
             ("object", {"database": "ERP", "schema_name": "dbo", "object_name": "T"}, "SELECT"),
         ):
             self.snapshots = [[_entry(permission, "W")]] * 2
-            row = module.info("R", scope, instance_name="LAB", include_settings=True, **args)
-            self.assertEqual(row["selectors"]["instance_name"], "LAB")
+            row = module.info("R", scope, instance_name="LAB", include_settings=True, **args)["item"]
+            self.assertEqual(row["scope"]["instance_name"], "LAB")
             if scope == "object":
-                self.assertEqual(row["selectors"]["object_type"], "Table")
-            self.assertEqual(row["settings"], {"permissions": {"grant_with_grant": [permission]}})
-            result = module.manage(test=True, **row["selectors"], **row["settings"])
+                self.assertEqual(row["id"]["object_type"], "Table")
+            self.assertEqual(row["settings"], {"grant_with_grant": [permission]})
+            result = module.manage(test=True, **row["id"], **row["scope"], settings=row["settings"])
             self.assertEqual(result["status"], "noop")
         self.cursor.execute.assert_not_called()
+
+    def test_cleanup_after_commit_preserves_confirmed_changes(self):
+        self.snapshots = [[], [_entry("SELECT")]]
+        self.conn.close.side_effect = RuntimeError("credential-sentinel")
+        result = database.managed("R", "ERP", settings={"grant": ["SELECT"]})
+        self.assertIs(result["result"], False)
+        self.assertEqual(result["changes"], {"SELECT": {"old": None, "new": "grant"}})
+        self.assertNotIn("credential-sentinel", str(result))
+        self.conn.commit.assert_called_once()
+        self.cursor.execute.assert_called_once()
 
     def test_commit_uncertain(self):
         self.snapshots = [[], [_entry("SELECT")]]
         self.conn.commit.side_effect = RuntimeError("credential-sentinel")
-        result = module.manage("R", "database", database="ERP", permissions={"grant": ["SELECT"]},
+        result = module.manage("R", "database", database="ERP", settings={"grant": ["SELECT"]},
                                confirm=True)
         self.assertIs(result["result"], False)
         self.assertEqual(result["status"], "uncertain")
-        self.assertEqual(result["phase"], "commit")
+        self.assertEqual(result["error"]["stage"], "commit")
         self.assertEqual(result["changes"], {})
-        self.assertEqual(result["confirmed"], {})
+        self.assertNotIn("plan", result)
         self.assertNotIn("credential-sentinel", str(result))
         self.cursor.execute.assert_called_once()
 
@@ -192,7 +215,7 @@ class PermissionTests(unittest.TestCase):
     def test_server_state_preview_uses_catalog_spelling(self):
         self.opts["test"] = True
         self.snapshots = [[_entry("CONNECT SQL")]]
-        result = server.managed("OPS", {"Grant": ["ViewServerState", "AlterAnyAvailabilityGroup"]})
+        result = server.managed("OPS", {"grant": ["ViewServerState", "AlterAnyAvailabilityGroup"]})
         self.assertIsNone(result["result"], result)
         self.assertEqual(set(result["changes"]), {"VIEW SERVER STATE", "ALTER ANY AVAILABILITY GROUP"})
         self.assertIn(("VIEW ANY SECURITY DEFINITION",), [args for _, args in self.reads])
@@ -203,8 +226,8 @@ class PermissionTests(unittest.TestCase):
     def test_direct_snapshot_does_not_count_columns(self):
         self.snapshots = [[_entry("INSERT", "W"), _entry("SELECT", "R", column=5)]]
         info = module.info("U", "object", database="ERP", schema_name="dbo", object_name="T")
-        self.assertEqual(info["permissions"], {"INSERT": "grant_with_grant"})
-        self.assertEqual(info["column_exceptions"], ["SELECT"])
+        self.assertEqual(info["item"]["state"]["permissions"], {"INSERT": "grant_with_grant"})
+        self.assertEqual(info["item"]["state"]["column_exceptions"], ["SELECT"])
         self.assertIn((1, 82, 45), [args for _, args in self.reads])
 
     def test_visibility_2019_and_missing_permission(self):
@@ -382,7 +405,7 @@ class PermissionTests(unittest.TestCase):
     def test_object_quotes_names_and_adds_delegation(self):
         self.snapshots = [[], [_entry("SELECT", "W")]]
         result = objects.managed(
-            "X]Y", "ERP", "sales", "Table", {"GrantWithGrant": ["Select"]}, "order.items]"
+            "X]Y", "ERP", "sales", "Table", {"grant_with_grant": ["Select"]}, "order.items]"
         )
         self.assertTrue(result["result"], result)
         self.assertEqual(
@@ -543,7 +566,7 @@ class PermissionTests(unittest.TestCase):
     def test_endpoint_only_accepts_connect(self):
         self.snapshots = [[]]
         result = module.manage("R", "endpoint", {"grant": ["ALTER"]}, endpoint="E", test=True)
-        self.assertIn("Unsupported permission", result["error"])
+        self.assertIn("Unsupported permission", result["error"]["message"])
         self.cursor.execute.assert_not_called()
 
     def test_noop_does_not_require_write_authority(self):

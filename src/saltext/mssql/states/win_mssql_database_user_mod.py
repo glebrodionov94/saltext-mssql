@@ -12,8 +12,7 @@ def __virtual__():
     return __virtualname__
 
 
-def present(name, database, login_name=None, default_schema=None, instance_name="MSSQLSERVER",
-            allow_remap=False):
+def present(name, database, settings={}, instance_name="MSSQLSERVER", allow_remap=False):
     """Manage explicit mapping and schema. Preview shows drift; repeats do nothing.
 
     With allow_remap=True, changing a Windows user or group login preserves
@@ -24,11 +23,12 @@ def present(name, database, login_name=None, default_schema=None, instance_name=
         app:
           win_mssql_database_user.present:
             - database: Lab
-            - login_name: app
-            - default_schema: dbo
+            - settings:
+                login_name: app
+                default_schema: dbo
     """
     return _security.state(__salt__, __opts__, name, "user", instance_name, database,
-                           login_name=login_name, default_schema=default_schema,
+                           settings=settings,
                            allow_remap=allow_remap)
 
 
@@ -43,4 +43,4 @@ def absent(name, database, instance_name="MSSQLSERVER", allow_drop=False):
             - allow_drop: true
     """
     return _security.state(__salt__, __opts__, name, "user", instance_name, database,
-                           absent=True, allow_drop=allow_drop)
+                           action="absent", allow_drop=allow_drop)
