@@ -5,7 +5,7 @@ import ntpath
 import re
 from typing import Any
 from saltext.mssql.utils._connection import connect
-from saltext.mssql.utils import _connection, _restore
+from saltext.mssql.utils import _connection, _operation, _restore
 from saltext.mssql.utils._discovery import s3_capability as _s3_capability
 from saltext.mssql.utils._platform import is_windows
 from saltext.mssql.utils._sql import execute_query, quote_identifier
@@ -70,7 +70,7 @@ def capabilities(instance_name="MSSQLSERVER"):
     """Detect native S3 backup support from live local SQL Server metadata."""
     try:
         info = __salt__["win_mssql.server_info"](instance_name)
-        if info.get("result"):
+        if info.get("result") is True:
             server = info["server"]
             return {"result": True, "instance_name": instance_name,
                     "product_version": server.get("product_version"), "edition": server.get("edition"),
@@ -333,7 +333,16 @@ def _credential(conn, name, s3_only):
 
 
 def credential_info(name, instance_name="MSSQLSERVER", *, s3_only=False):
-    """Inspect exact SQL credential metadata as sysadmin, optionally requiring S3 identity."""
+    """Inspect exact SQL credential metadata as sysadmin, optionally requiring S3 identity.
+
+    Return exists and item (null when absent). Secrets are not readable.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_backup.credential_info name=s3://store.invalid/lab
+    """
     try:
         _credential_name(name, s3_only)
         conn = connect(instance_name, __pillar__, 5, "master")
@@ -341,12 +350,18 @@ def credential_info(name, instance_name="MSSQLSERVER", *, s3_only=False):
             row = _credential(conn, name, s3_only)
         finally:
             conn.close()
-        return {"result": True, "exists": row is not None, "credential": row}
+        item = None
+        if row is not None:
+            item = dict(id={"name": name}, scope={"instance_name": instance_name}, settings={},
+                        state={"credential_identity": row["credential_identity"]})
+        return dict(result=True, exists=item is not None, item=item)
     except Exception:
         return {"result": False, "error": "Check sysadmin visibility, exact credential name and identity"}
 
 
 def _target(profile, instance, expected):
+    if not isinstance(profile, str) or not profile.strip():
+        raise ValueError("Invalid credential profile")
     cfg = _connection.pillar_root(__pillar__).get("s3", {}).get("credentials", {}).get(profile)
     if not isinstance(cfg, dict):
         raise ValueError("Missing S3 credential profile")
@@ -362,7 +377,7 @@ def _target(profile, instance, expected):
     if len(name) > 128 or (expected is not None and name != expected):
         raise ValueError("Credential name must match the exact Pillar URI")
     support = capabilities(instance)
-    if not support.get("result") or support.get("s3_backup_supported") is not True:
+    if support.get("result") is not True or support.get("s3_backup_supported") is not True:
         raise ValueError("Native SQL Server S3 connector unavailable")
     return name, access + ":" + secret
 
@@ -371,91 +386,145 @@ def _exists(name, instance):
     info = credential_info(name, instance)
     if info.get("result") is not True or type(info.get("exists")) is not bool:
         raise ValueError("Cannot inspect credential")
+    item = info["item"]
     if info["exists"]:
-        row = info["credential"]
-        if row["name"] != name or row["credential_identity"] != "S3 Access Key":
+        if (item["id"] != {"name": name} or item["scope"] != {"instance_name": instance}
+                or item["state"]["credential_identity"] != "S3 Access Key"):
             raise ValueError("Unexpected credential name or identity")
+    elif item is not None:
+        raise ValueError("Contradictory credential metadata")
     return info["exists"]
 
 
+def _invalid_credential():
+    return _operation.outcome("failed", "Check credential target and boolean test or confirm flags",
+                              stage="input", code="invalid_request")
+
+
 def s3_credential_plan(profile, name, instance_name="MSSQLSERVER"):
-    """Validate the requested URI and return only native SQL credential metadata."""
-    try:
-        target, _ = _target(profile, instance_name, name)
-        if name != target:
-            raise ValueError("Missing name")
-        return {"result": True, "credential_name": target, "exists": _exists(target, instance_name)}
-    except Exception:
-        return {"result": False, "error": "Check S3 profile, exact URI, native connector support and SQL identity"}
-
-
-def _provision(profile, instance, expected, rotate):
-    try:
-        name, secret = _target(profile, instance, expected)
-        present = _exists(name, instance)
-        if rotate and (not present or expected != name):
-            return {"result": False, "error": "Rotation requires an existing exact credential"}
-        if present and not rotate:
-            return {"result": True, "changed": False, "credential_name": name}
-        verb = "ALTER" if rotate else "CREATE"
-        sql = (
-            f"{verb} CREDENTIAL {quote_identifier(name)} "
-            "WITH IDENTITY = 'S3 Access Key', SECRET = " + _sql_literal(secret)
-        )
-        if _run(sql, instance, 30).get("result") is not True or not _exists(name, instance):
-            raise RuntimeError("Credential not verified")
-        return {"result": True, "changed": True, "credential_name": name}
-    except Exception:
-        # Driver diagnostics may include the whole statement, including SECRET.
-        return {"result": False, "error": "S3 credential operation failed or unverified; inspect SQL metadata"}
-
-
-def create_s3_credential(profile, instance_name="MSSQLSERVER", confirm=False, expected_name=None):
-    """Create from protected Pillar without replacing existing secrets. Requires confirm=True."""
-    if confirm is not True:
-        return {"result": False, "error": "Creating a credential requires confirm=True"}
-    return _provision(profile, instance_name, expected_name, False)
-
-
-def rotate_s3_credential(profile, name, instance_name="MSSQLSERVER", confirm=False):
-    """Immediately replace a matching credential secret. SQL only exposes metadata for verification.
+    """Validate an exact profile URI and report exists with a creation plan or noop.
 
     CLI Example:
 
     .. code-block:: bash
 
-        salt 'sql-lab' win_mssql_backup.rotate_s3_credential profile=lab name=s3://store.invalid/lab confirm=True
+        salt-call --local win_mssql_backup.s3_credential_plan profile=lab name=s3://store.invalid/lab
     """
-    if confirm is not True or not name:
-        return {"result": False, "error": "Rotation requires an exact name and confirm=True"}
-    return _provision(profile, instance_name, name, True)
+    if not name:
+        return _invalid_credential()
+    return _provision(profile, instance_name, name, False, True, False)
 
 
-def drop_credential(name, instance_name="MSSQLSERVER", confirm=False, *, s3_only=True):
-    """Drop an exact S3 credential as sysadmin; s3_only=False allows general SQL credentials."""
-    if confirm is not True:
-        return {"result": False, "error": "Dropping a credential requires confirm=True"}
-    attempted = False
+def _provision(profile, instance, expected, rotate, test, confirm):
+    if (type(test) is not bool or type(confirm) is not bool or not (test or confirm)
+            or (rotate and not expected)):
+        return _invalid_credential()
+    stage = "preflight"
+    try:
+        name, secret = _target(profile, instance, expected)
+        present = _exists(name, instance)
+        if rotate and (not present or expected != name):
+            return _operation.outcome("failed", "Rotation requires an existing exact credential",
+                                      stage=stage, code="missing_credential")
+        if present and not rotate:
+            return _operation.outcome("noop", "Credential already exists; secret left unchanged",
+                                      credential_name=name, exists=True)
+        delta = {"action": "rotate_secret"} if rotate else {"exists": {"old": False, "new": True}}
+        if test:
+            return _operation.outcome("planned", "Would rotate secret" if rotate else "Would create credential",
+                                      delta, credential_name=name, exists=present)
+        verb = "ALTER" if rotate else "CREATE"
+        sql = (
+            f"{verb} CREDENTIAL {quote_identifier(name)} "
+            "WITH IDENTITY = 'S3 Access Key', SECRET = " + _sql_literal(secret)
+        )
+        stage = "statement"
+        if _run(sql, instance, 30).get("result") is not True:
+            raise RuntimeError
+        stage = "verification"
+        if not _exists(name, instance):
+            raise RuntimeError
+        return _operation.outcome("applied", "SQL command completed; verified credential metadata only",
+                                  delta, credential_name=name, exists=True)
+    except Exception:
+        # Never pass driver exceptions through: they can contain the complete statement.
+        return _operation.outcome("failed" if stage == "preflight" else "uncertain",
+                                  "S3 credential operation failed or unverified; inspect SQL metadata",
+                                  stage=stage, code="credential_unverified")
+
+
+def create_s3_credential(profile, name=None, instance_name="MSSQLSERVER", confirm=False, test=False):
+    """Preview or create from protected Pillar. An existing credential is a noop.
+
+    Supply name to pin the exact URI. Apply requires confirm=True.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_backup.create_s3_credential profile=lab name=s3://store.invalid/lab test=True
+    """
+    return _provision(profile, instance_name, name, False, test, confirm)
+
+
+def rotate_s3_credential(profile, name, instance_name="MSSQLSERVER", confirm=False, test=False):
+    """Preview or explicitly replace a matching secret. Every confirmed apply rotates.
+
+    SQL only exposes metadata for verification. Never retry an uncertain rotation blindly.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_backup.rotate_s3_credential profile=lab name=s3://store.invalid/lab test=True
+    """
+    return _provision(profile, instance_name, name, True, test, confirm)
+
+
+def drop_credential(name, instance_name="MSSQLSERVER", confirm=False, *, s3_only=True, test=False):
+    """Preview or drop an exact S3 credential as sysadmin. Absence is a noop.
+
+    Apply requires confirm=True; s3_only=False allows general SQL credentials.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_backup.drop_credential name=s3://store.invalid/lab test=True
+    """
+    if type(confirm) is not bool or type(test) is not bool or not (test or confirm):
+        return _invalid_credential()
+    stage = "preflight"
+    delta = {"exists": {"old": True, "new": False}}
     try:
         _credential_name(name, s3_only)
         conn = connect(instance_name, __pillar__, 5, "master")
         try:
             if _credential(conn, name, s3_only) is None:
-                return {"result": True, "changed": False, "credential_name": name}
+                return _operation.outcome("noop", "Credential already absent", credential_name=name)
+            if test:
+                return _operation.outcome("planned", "Would drop credential", delta, credential_name=name)
             cursor = conn.cursor()
             try:
-                attempted = True
+                stage = "statement"
                 cursor.execute(f"DROP CREDENTIAL {quote_identifier(name)}")
                 while cursor.nextset():
                     pass
                 count = cursor.rowcount
             finally:
                 cursor.close()
+            stage = "verification"
             if _credential(conn, name, s3_only) is not None:
                 raise RuntimeError("Not removed")
+            stage = "close"
         finally:
             conn.close()
-        return dict(result=True, changed=True, credential_name=name, rowcount=count)
+        return _operation.outcome("applied", "Verified credential absence", delta,
+                                  credential_name=name, rowcount=count)
     except Exception:
-        return dict(result=False, outcome_unknown=attempted,
-                    error="Credential removal failed or unverified; inspect SQL metadata")
+        if stage == "close":
+            return _operation.outcome("partial", "Verified credential absence but cleanup failed",
+                                      delta, credential_name=name, stage=stage, code="cleanup_failed")
+        return _operation.outcome("failed" if stage == "preflight" else "uncertain",
+                                  "Credential removal failed or unverified; inspect SQL metadata",
+                                  stage=stage, code="credential_unverified", outcome_unknown=stage != "preflight")

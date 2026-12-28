@@ -1,0 +1,1 @@
+Use strict settings for backup policies and calendars, scoped inventory items and separate execution plans, verified changes and errors for policy and SQL credential operations. Pin credential creation with name instead of expected_name.

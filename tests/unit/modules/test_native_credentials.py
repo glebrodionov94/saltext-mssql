@@ -4,10 +4,17 @@ import pytest
 
 from saltext.mssql.modules import win_mssql_backup_mod as api
 from saltext.mssql.states import win_mssql_backup_mod as state
+from saltext.mssql.utils import _operation
 
 NAME = "s3://store.invalid:9000/lab"
 SECRET = "SentinelNoReturn"
 ROW = {"name": NAME, "credential_identity": "S3 Access Key"}
+
+
+ITEM = dict(id={"name": NAME}, scope={"instance_name": "MSSQLSERVER"}, settings={},
+            state={"credential_identity": "S3 Access Key"})
+CREATE = {"exists": {"old": False, "new": True}}
+DROP = {"exists": {"old": True, "new": False}}
 
 
 @pytest.fixture
@@ -19,7 +26,9 @@ def lab(monkeypatch):
     monkeypatch.setattr(api, "capabilities", lambda *_: {"result": True, "s3_backup_supported": True})
 
     def info(name, instance):
-        return {"result": True, "exists": bool(rows), "credential": rows[0] if rows else None}
+        item = dict(ITEM, id={"name": rows[0]["name"]},
+                    state={"credential_identity": rows[0]["credential_identity"]}) if rows else None
+        return {"result": True, "exists": bool(rows), "item": item}
 
     def run(sql, *args):
         writes.append(sql)
@@ -63,7 +72,7 @@ def test_lifecycle(lab):
     assert state.credential_present(NAME, "lab")["result"] is None and not lab[1]
     state.__opts__["test"] = False
     result = state.credential_present(NAME, "lab")
-    assert result["result"] and result["changes"] == {"created": NAME}
+    assert result["result"] and result["changes"] == CREATE
     assert not state.credential_present(NAME, "lab")["changes"] and len(lab[1]) == 1
     assert not api.rotate_s3_credential("lab", NAME, confirm=1)["result"]
     assert not api.rotate_s3_credential("lab", NAME + "2", confirm=True)["result"]
@@ -78,7 +87,8 @@ def test_provider_readback(lab, race):
     def create(*args, **kwargs):
         if race:
             lab[0].append(ROW)
-        return {"result": True, "changed": not race, "credential_name": NAME}
+        return _operation.outcome("noop" if race else "applied", "created", {} if race else CREATE,
+                                  credential_name=NAME)
 
     state.__salt__["win_mssql_backup.create_s3_credential"] = create
     result = state.credential_present(NAME, "lab")
@@ -91,6 +101,7 @@ def test_redaction(lab, monkeypatch, caplog):
 
     monkeypatch.setattr(api, "_run", fail)
     result = api.create_s3_credential("lab", confirm=True)
+    assert result["status"] == "uncertain" and not result["changes"]
     assert not result["result"] and SECRET not in str(result) + caplog.text
 
 
@@ -122,3 +133,15 @@ def test_timeout_before_cursor(monkeypatch):
     monkeypatch.setattr(api, "connect", lambda *_: Connection())
     assert api._run("SELECT 1", timeout=5)["result"]
 
+
+def test_credential_outcomes(lab):
+    plan = api.s3_credential_plan("lab", NAME)
+    assert plan["status"] == "planned" and plan["plan"] == CREATE and not plan["changes"]
+    assert api.create_s3_credential("lab", name=NAME, test=True) == plan
+    assert not lab[1]
+    result = api.create_s3_credential("lab", name=NAME, confirm=True)
+    assert result["status"] == "applied" and result["changes"] == CREATE
+    assert api.s3_credential_plan("lab", NAME)["status"] == "noop"
+    rotate = api.rotate_s3_credential("lab", NAME, test=True)
+    assert rotate["plan"] == {"action": "rotate_secret"} and len(lab[1]) == 1
+    assert SECRET not in repr((plan, rotate, result))

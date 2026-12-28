@@ -1,6 +1,8 @@
 """Idempotent states for native SQL Server backup credentials."""
 from __future__ import annotations
 
+from saltext.mssql.utils import _operation
+
 __virtualname__ = "win_mssql_backup"
 
 def __virtual__():
@@ -17,35 +19,40 @@ def credential_present(name, profile, instance_name="MSSQLSERVER"):
           win_mssql_backup.credential_present:
             - profile: lab
     """
-    ret = {"name": name, "result": False, "changes": {}, "comment": ""}
     try:
-        if type(__opts__.get("test", False)) is not bool:
-            raise ValueError("Invalid test mode")
+        test = __opts__.get("test", False)
+        if type(test) is not bool:
+            raise ValueError
         inspect = __salt__["win_mssql_backup.s3_credential_plan"]
         plan = inspect(profile, name, instance_name)
-        if plan.get("result") is not True or plan.get("credential_name") != name:
-            ret["comment"] = "Check S3 profile, exact URI, native connector support and SQL identity"
-        elif plan.get("exists") is True:
-            ret.update(result=True, comment="Credential already exists; secret left unchanged")
-        elif plan.get("exists") is not False:
-            ret["comment"] = "Unknown credential status"
-        elif __opts__.get("test"):
-            ret.update(result=None, changes={"created": name}, comment="Credential would be created")
-        else:
-            result = __salt__["win_mssql_backup.create_s3_credential"](
-                profile, instance_name=instance_name, confirm=True, expected_name=name
-            )
-            if (result.get("result") is not True or result.get("credential_name") != name
-                    or type(result.get("changed")) is not bool):
-                raise ValueError("Credential creation failed")
+        preview = _translate(name, plan, True, True)
+        if preview["result"] is False or plan.get("exists") is not (plan["status"] == "noop"):
+            raise ValueError
+        if test or plan["exists"]:
+            return preview
+        reply = __salt__["win_mssql_backup.create_s3_credential"](
+            profile, name=name, instance_name=instance_name, confirm=True
+        )
+        ret = _translate(name, reply, False, True)
+        if ret["result"] is True:
             after = inspect(profile, name, instance_name)
-            if after.get("result") is not True or after.get("credential_name") != name or after.get("exists") is not True:
-                raise ValueError("Credential not verified")
-            ret.update(result=True, comment="Verified SQL credential metadata")
-            if result["changed"]:
-                ret["changes"] = {"created": name}
+            if after.get("exists") is not True or _translate(name, after, True, True)["result"] is not True:
+                raise ValueError
+        return ret
     except Exception:
-        ret["comment"] = "Credential creation failed or unverified; inspect SQL metadata"
+        return dict(name=name, result=False, changes={},
+                    comment="Credential creation failed or unverified; inspect SQL metadata")
+
+
+def _translate(name, reply, test, present):
+    if reply.get("credential_name") != name:
+        raise ValueError
+    ret = _operation.state(name, reply, test)
+    if ret["changes"]:
+        delta = ret["changes"]["exists"]
+        if (set(ret["changes"]) != {"exists"} or set(delta) != {"old", "new"}
+                or delta["old"] is not (not present) or delta["new"] is not present):
+            raise ValueError
     return ret
 
 
@@ -68,31 +75,26 @@ def credential_absent(name, instance_name="MSSQLSERVER", allow_drop=False, *, s3
         current = inspect(name, instance_name, s3_only=s3_only)
         if current.get("result") is not True or type(current.get("exists")) is not bool:
             raise ValueError("Unknown credential status")
-        if not current["exists"] and current["credential"] is None:
-            ret.update(result=True, comment="SQL Server credential is already absent")
-            return ret
-        row = current["credential"]
-        if (not current["exists"] or row["name"] != name
-                or (s3_only and row["credential_identity"] != "S3 Access Key")):
-            raise ValueError("Unexpected credential")
+        item = current["item"]
+        if not current["exists"] and item is None:
+            return _operation.state(name, _operation.outcome("noop", "Credential already absent"), test)
+        if (not current["exists"] or item["id"] != {"name": name}
+                or item["scope"] != {"instance_name": instance_name}
+                or (s3_only and item["state"]["credential_identity"] != "S3 Access Key")):
+            raise ValueError
         if not allow_drop:
             ret["comment"] = "Dropping credentials requires allow_drop=True"
-        elif test:
-            ret.update(result=None, changes={"removed": name}, comment="Credential would be dropped")
-        else:
-            result = __salt__["win_mssql_backup.drop_credential"](
-                name, instance_name=instance_name, confirm=True, s3_only=s3_only
-            )
-            if (result.get("result") is not True or result.get("credential_name") != name
-                    or type(result.get("changed")) is not bool):
-                raise ValueError("Credential removal failed")
+            return ret
+        reply = __salt__["win_mssql_backup.drop_credential"](
+            name, instance_name=instance_name, confirm=not test, test=test, s3_only=s3_only
+        )
+        result = _translate(name, reply, test, False)
+        if not test and (result["result"] is True or result["changes"]):
             after = inspect(name, instance_name, s3_only=s3_only)
             if (after.get("result") is not True or after.get("exists") is not False
-                    or after["credential"] is not None):
-                raise ValueError("Removal not verified")
-            ret.update(result=True, comment="Verified credential absence")
-            if result["changed"]:
-                ret["changes"] = {"removed": name}
+                    or after["item"] is not None):
+                raise ValueError
+        return result
     except Exception:
         ret["comment"] = "Credential removal failed or unverified; inspect SQL metadata"
-    return ret
+        return ret

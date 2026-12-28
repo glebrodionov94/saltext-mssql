@@ -57,6 +57,45 @@ SQL-опция `FILE` не добавляется. Не меняйте носи�
 проверяется отсутствие; исчезновение до записи не даёт `changes`. Не допускайте
 конкурентной замены объекта. Секреты не читаются и не сравниваются.
 
+`credential_info` возвращает `result`, `exists` и `item` (`null` при
+подтверждённом отсутствии). Имя и экземпляр — `item.id.name` и
+`item.scope.instance_name`, наблюдаемая identity — `item.state.credential_identity`.
+`settings` пуст: по метаданным нельзя восстановить профиль или секрет. Для
+единственной ссылки на профиль служит плоский аргумент `profile`. Вместо
+`expected_name` в `create_s3_credential` используйте `name` для привязки к URI.
+
+```bash
+salt 'sql-lab' win_mssql_backup.s3_credential_plan profile=lab name=s3://store.invalid/lab
+salt 'sql-lab' win_mssql_backup.create_s3_credential profile=lab name=s3://store.invalid/lab test=True
+```
+
+```yaml
+lab-backup-key:
+  win_mssql_backup.credential_present:
+    - name: s3://store.invalid/lab
+    - profile: lab
+```
+
+Предпросмотр создания и удаления: `status=planned`, `result=true`,
+`plan.exists` с `old`/`new`, `changes={}`. После записи `applied` содержит
+проверенный переход в `changes`, повтор — `noop`. Только отдельная команда
+`rotate_s3_credential` меняет секрет существующей записи (`test=True` покажет
+`plan.action=rotate_secret`). Каждое подтверждение вновь выполняет ALTER.
+При `result=false` проверяйте `error.stage` и `error.code`; при `uncertain`
+не повторяйте запись автоматически. `partial` возможен после подтверждённого
+удаления при ошибке закрытия соединения.
+
+## Исключения для разовых операций
+
+Немедленные `backup_database`, `restore_database`, `verify_backup` в
+`win_mssql_backup` возвращают результат команды, а не состояние ресурса.
+`capabilities` и `win_mssql_restore.file_list` — диагностические чтения.
+Для `win_mssql_media.backup_database` важны резервирование файла и проверка
+заголовка (`changed`, `verified`), для `win_mssql_restore.restore_chain` —
+порядок носителей, `completed_steps` и `recovered`. Эти отчёты сохраняют
+свои `phase`, `plan` и `preview_id`: их нельзя переводить в идемпотентный
+State или автоматически повторять после ошибки.
+
 ## Новый файл со сроком хранения
 
 При `win_mssql_media.backup_database` модуль проверяет типы признаков занятости

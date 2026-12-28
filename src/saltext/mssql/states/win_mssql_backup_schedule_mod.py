@@ -12,21 +12,7 @@ def __virtual__():
     return __virtualname__
 
 
-def managed(
-    name,
-    frequency=None,
-    start_time=None,
-    enabled=True,
-    every=None,
-    weekdays=None,
-    start_date=None,
-    day=None,
-    occurrence=None,
-    subday=None,
-    subday_interval=None,
-    end_time=None,
-    instance_name="MSSQLSERVER",
-):
+def managed(name, settings, instance_name="MSSQLSERVER"):
     """
     Preview drift in test mode; do nothing when the schedule matches.
 
@@ -34,22 +20,13 @@ def managed(
 
         night:
           win_mssql_backup_schedule.managed:
-            - frequency: daily
-            - start_time: "02:00:00"
+            - settings:
+                frequency: daily
+                start_time: "02:00:00"
     """
     return _apply(
         name, __salt__[_PROVIDER], __opts__, "present", name=name,
-        frequency=frequency,
-        start_time=start_time,
-        enabled=enabled,
-        every=every,
-        weekdays=weekdays,
-        start_date=start_date,
-        day=day,
-        occurrence=occurrence,
-        subday=subday,
-        subday_interval=subday_interval,
-        end_time=end_time,
+        settings=settings,
         instance_name=instance_name,
     )
 
