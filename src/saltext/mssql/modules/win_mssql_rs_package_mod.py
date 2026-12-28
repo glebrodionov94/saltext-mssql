@@ -148,7 +148,7 @@ def _matching_pins(name, action, current, version, digest):
 
 
 def _review(name, action, expected_version, expected_edition_id, media_path, pins=None):
-    result = {"result": False, "changes": {}, "review_only": True}
+    result = {"result": False, "changes": {}, "review_only": True, "kind": "checklist"}
     if (
         action not in ("upgrade", "repair", "uninstall")
         or (action == "uninstall") != (media_path is None)

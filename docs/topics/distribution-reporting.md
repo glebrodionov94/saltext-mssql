@@ -123,7 +123,12 @@ rights. This setup state installs a missing report server only. It never
 installs the SQL Server Database Engine, upgrades editions, repairs or removes
 an installation.
 
-Stage the corresponding Microsoft executable on a fixed local drive. Use the
+Stage the executable on a local fixed volume, in a dedicated directory.
+Use SYSTEM, Administrators or TrustedInstaller ownership throughout the path.
+Do not grant other principals write or deletion rights to the directory,
+its non-root ancestors or the installer. Reparse points and substituted drives
+are refused. Setup rechecks the protected path and pinned digest immediately
+before launch while holding a read lock. Use the
 original filename, SQLServerReportingServices.exe or PowerBIReportServer.exe.
 Replace the placeholder with a SHA-256 digest obtained from a trusted source.
 The provider verifies the file hash, product metadata and Microsoft
@@ -167,7 +172,10 @@ Reservations are additive. Existing URLs are preserved. Wildcard hosts
 require `allow_wildcard: true`. Renaming a virtual directory with existing
 reservations requires separate maintenance. For HTTPS, provision the
 certificate and bindings for both applications first. The state checks the
-application and port before enabling enforcement. Independently validate the
+application, port, exact static IP and certificate eligibility before enabling
+enforcement. DNS and wildcard HTTPS reservations cannot establish a matching
+IP here. Replace the documentation address below with a local static address.
+Independently validate the
 certificate, hostnames and end-to-end connectivity. Disabling enforcement
 requires `allow_disable: true`.
 
@@ -178,9 +186,9 @@ secure_reporting_web:
     - report_server_directory: ReportServer
     - reports_directory: Reports
     - report_server_urls:
-      - 'https://reports.example.org:443'
+      - 'https://192.0.2.1:443'
     - reports_urls:
-      - 'https://reports.example.org:443'
+      - 'https://192.0.2.1:443'
     - use_ssl: true
 ```
 
@@ -190,7 +198,10 @@ Use this stage for a new report server with no catalog connection. Provide
 a local standalone SQL Server Standard or Enterprise engine, including a
 compatible Developer edition, and SQL sysadmin permissions. Confirm exact
 compatibility with the report server release. The service identity must
-already be configured.
+already be configured. As in `win_mssql_rs_catalog.plan`, use an ASCII letter
+or underscore first, followed by letters, digits or underscores (also `$` for
+an instance). Limits: database 100 characters, instance 16. System names and
+`distribution` are refused.
 
 ```yaml
 report_catalog:
@@ -219,6 +230,38 @@ binding alone does not establish service readiness.
 salt-call --local win_mssql_reporting.info SSRS
 salt-call --local win_mssql_reporting.info SSRS configuration=True
 ```
+
+## Interpreting Reporting Services results
+
+For the same `name` (SSRS or PBIRS), pass only nonempty `settings` as keyword
+arguments, not the full inventory. For example, take `settings` from
+`win_mssql_reporting.info` with `configuration=True` and compare it with
+`win_mssql_reporting.manage` using `test=True`. With unchanged inputs this
+returns `result: true`, `changes: {}`. The equivalent web projection from
+`win_mssql_rs_web.info` also excludes empty directories, empty URL sets,
+consent and `secure_connection_level` (an integer, not a Boolean policy).
+`win_mssql_rs_identity.info` projects matching service names, a nonempty
+unattended account and only an enabled, complete SMTP pair for `plan`.
+`win_mssql_rs_catalog.info` projects positive writable seconds for
+`manage_timeouts`; review and preview share initialization, identity, range
+and setter signature checks. `win_mssql_rs_ops.diagnostics include_web=True`
+reads `web_enabled` via CIM on a running, initialized installation, not HTTP.
+
+`kind` distinguishes package `checklist`, catalog/key `review`, web/identity
+`comparison` and unattended removal `preview`. The latter uses the same
+narrow snapshot as apply, not SMTP. Early refusals may only contain an error.
+Catalog `script_inputs.DatabaseName` and `ServerVersion` retain native WMI
+spelling. A binding comparison marks HTTP.sys ownership unknown and warns
+about another application's HTTPS reservation on that port. It cannot prove TLS.
+
+On setup, web or binding failure, `changes.completed` contains only verified
+steps. `acknowledged` records method responses or batch counts, not proof of
+registration, binding or permissions. `readback: unknown` means inspect first;
+never automatically retry. Unattended removal also passes its readback through
+the state. `activation.target` distinguishes `windows` from `service`;
+`pending: null` means unknown. `recommended` and `restart_required` advise,
+never trigger a restart. Catalog creation advises already in preview and a
+matching uninitialized binding repeats the advice even without changes.
 
 ## Windows integration checks
 

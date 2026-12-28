@@ -44,6 +44,8 @@ def _response(**overrides):
         logon_type=2,
         logon_timeout=15,
         query_timeout=120,
+        identity="installation",
+        setters={"SetDatabaseQueryTimeout": "QueryTimeout", "SetDatabaseLogonTimeout": "LogonTimeout"},
         methods=_METHODS + ["UNRELATED"],
         other="SENTINEL",
     )
@@ -216,7 +218,11 @@ def test_powershell_projection_with_local_cim_doubles(monkeypatch):
     doubles = r"""
 function Get-CimClass($Namespace, $ClassName) {
     if ($Namespace -ne 'root\Microsoft\SQLServer\ReportServer\RS_PBIRS\v15\Admin') { exit 2 }
-    [pscustomobject]@{CimClassMethods=@([pscustomobject]@{Name='SetDatabaseQueryTimeout'})}
+    $params = @(
+        [pscustomobject]@{Name='QueryTimeout'; CimType='SInt32'; Qualifiers=@{In=@{Value=$true}}}
+        [pscustomobject]@{Name='HRESULT'; CimType='SInt32'; Qualifiers=@{Out=@{Value=$true}}}
+    )
+    [pscustomobject]@{CimClassMethods=@([pscustomobject]@{Name='SetDatabaseQueryTimeout'; Parameters=$params})}
 }
 function Get-CimInstance($Namespace, $ClassName, $Property) {
     if ($ClassName -eq '__NAMESPACE') { return [pscustomobject]@{Name='v15'} }

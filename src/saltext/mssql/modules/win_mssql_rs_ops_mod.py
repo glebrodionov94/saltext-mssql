@@ -36,12 +36,13 @@ def service(name, status, timeout=60, confirm=False, test=False):
     return _service.control(name, status, timeout, confirm, test)
 
 
-def diagnostics(name="SSRS", limit=32):
+def diagnostics(name="SSRS", limit=32, include_web=False):
     """
     Return local SSRS or PBIRS registration and SCM status, not HTTP reachability.
 
     Inspect metadata for at most 1-128 directory entries. No contents or paths
-    are returned. A missing product is not an error.
+    are returned. A missing product is not an error. With include_web=True,
+    a running, initialized installation must expose the Boolean CIM web_enabled flag.
 
     CLI Example:
 
@@ -50,12 +51,24 @@ def diagnostics(name="SSRS", limit=32):
         salt-call --local win_mssql_rs_ops.diagnostics name=SSRS limit=32
     """
     try:
+        if type(include_web) is not bool:
+            return {"result": False, "error": "include_web must be a boolean"}
         if type(limit) is not int or not 1 <= limit <= 128:
             return {"result": False, "error": "Expected an integer limit from 1 to 128"}
         data = _local.registration(name)
     except Exception:
         return {"result": False, "error": "Check SSRS or PBIRS registration and local read rights"}
-    data["web_accessible"] = None
+    data = dict(data, web_accessible=None)
+    if include_web and data["installed"]:
+        try:
+            if data["status"] != "running":
+                raise ValueError
+            enabled = _service._web_status(data["name"])
+            if type(enabled) is not bool:
+                raise ValueError
+            data["web_enabled"] = enabled
+        except Exception:
+            return {"result": False, **data, "error": "Check running service, CIM and admin rights"}
     if data["installed"]:
         try:
             data.update(_ops.metadata(data["name"], limit))

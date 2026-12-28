@@ -1,5 +1,7 @@
 """Manage local Report Server catalog timeouts."""
 
+from saltext.mssql.utils._reporting import apply_state as _apply
+
 __virtualname__ = "win_mssql_rs_catalog"
 _MANAGE = "win_mssql_rs_catalog.manage_timeouts"
 
@@ -24,20 +26,7 @@ def timeouts(name, logon_timeout=None, query_timeout=None, confirm=False):
             - query_timeout: 60
             - confirm: true
     """
-    ret = {"name": name, "result": False, "changes": {}, "comment": "Catalog check failed"}
-    try:
-        report = __salt__[_MANAGE](
-            name=name,
-            logon_timeout=logon_timeout,
-            query_timeout=query_timeout,
-            confirm=confirm,
-            test=__opts__.get("test", False),
-        )
-        ret.update(
-            result=report["result"],
-            changes=report["changes"],
-            comment=report.get("error") or report.get("comment", ""),
-        )
-    except Exception:
-        ret["comment"] = "Cannot verify local catalog timeouts; inspect before retrying"
-    return ret
+    return _apply(
+        name, __salt__.get(_MANAGE), __opts__, name=name,
+        logon_timeout=logon_timeout, query_timeout=query_timeout, confirm=confirm,
+    )

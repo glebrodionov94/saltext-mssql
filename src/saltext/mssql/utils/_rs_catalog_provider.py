@@ -170,7 +170,7 @@ def _project(row, name):
     return state
 
 
-def inspect(name, methods, upgrade=False):
+def inspect(name, methods, upgrade=False, requested=None):
     if not isinstance(name, str) or not name.isascii() or name.upper() not in ("SSRS", "PBIRS"):
         return failure("Select SSRS or PBIRS")
     try:
@@ -184,6 +184,10 @@ def inspect(name, methods, upgrade=False):
             "catalog": _project(row, name.upper()),
             "advertised_methods": sorted(set(row["methods"]).intersection(methods)),
         }
+        if requested is not None:
+            state = report["catalog"]
+            diff = {key: value for key, value in requested.items() if state[key] != value}
+            report["blockers"] = timeout_blockers(row, state, diff)
         if upgrade:
             version = row.get("version")
             report["script_inputs"] = {}
@@ -199,6 +203,7 @@ def inspect(name, methods, upgrade=False):
 def review(report, action, required, checks, proposed=None, blockers=()):
     missing = sorted(set(required).difference(report["advertised_methods"]))
     report.update(
+        kind="review",
         action=action,
         read_only=True,
         result=not missing and not blockers,
@@ -213,6 +218,21 @@ def review(report, action, required, checks, proposed=None, blockers=()):
     return report
 
 
+def timeout_blockers(row, state, diff):
+    blockers = []
+    if not state["initialized"] or state["logon_type"] != 2:
+        blockers.append("Require an initialized local service account binding")
+    if (not isinstance(row.get("identity"), str) or not row["identity"].strip()
+            or any(state[key] >= 2**31 for key in TIMEOUTS)):
+        blockers.append("Invalid installation or timeout metadata")
+    for key in diff:
+        method = TIMEOUTS[key]
+        allowed = ("LogonTimeout", "QueryTimeout") if key == "query_timeout" else ("LogonTimeout",)
+        if method not in row["methods"] or row.get("setters", {}).get(method) not in allowed:
+            blockers.append("Missing or unsupported catalog timeout method")
+    return blockers
+
+
 def reconcile(name, requested, confirm, test):
     if not isinstance(name, str) or not name.isascii() or name.upper() not in ("SSRS", "PBIRS"):
         return failure("Select SSRS or PBIRS")
@@ -220,23 +240,13 @@ def reconcile(name, requested, confirm, test):
     try:
         row = _read(name)
         state = _project(row, name)
-        if not state["initialized"] or state["logon_type"] != 2:
-            return failure("Require an initialized local service account binding")
-        if (
-            not isinstance(row["identity"], str)
-            or not row["identity"].strip()
-            or any(state[key] >= 2**31 for key in TIMEOUTS)
-        ):
-            return failure("Invalid installation or timeout metadata")
         diff = {
             key: {"old": state[key], "new": value}
             for key, value in requested.items() if state[key] != value
         }
-        for key in diff:
-            method = TIMEOUTS[key]
-            allowed = ("LogonTimeout", "QueryTimeout") if key == "query_timeout" else ("LogonTimeout",)
-            if method not in row["methods"] or row["setters"].get(method) not in allowed:
-                return failure("Missing or unsupported catalog timeout method")
+        blockers = timeout_blockers(row, state, diff)
+        if blockers:
+            return failure(blockers[0])
     except Exception:
         return failure("Cannot validate local Report Server catalog and rights")
     if not diff:

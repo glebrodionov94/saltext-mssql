@@ -26,6 +26,7 @@ def __virtual__():
 def info(name="SSRS"):
     """
     Return local catalog settings and advertised methods, not database membership.
+    Nonempty settings can be passed to manage_timeouts with the same name.
 
     CLI Example:
 
@@ -33,7 +34,13 @@ def info(name="SSRS"):
 
         salt-call --local win_mssql_rs_catalog.info name=SSRS
     """
-    return _rs_catalog_provider.inspect(name, _METHODS)
+    report = _rs_catalog_provider.inspect(name, _METHODS, requested={})
+    if report["result"]:
+        state = report["catalog"]
+        report["settings"] = {} if report.pop("blockers") else {
+            key: state[key] for key in _rs_catalog_provider.TIMEOUTS if state[key] > 0
+        }
+    return report
 
 
 def _binding(report, action, database, instance):
@@ -94,7 +101,7 @@ def plan(
         type(v) is not int or not 1 <= v < 2**31 for v in requested.values()
     ):
         return _rs_catalog_provider.failure("Use positive integer seconds up to 2147483647 only with timeouts")
-    report = _rs_catalog_provider.inspect(name, _METHODS, upgrade=action == "upgrade")
+    report = _rs_catalog_provider.inspect(name, _METHODS, upgrade=action == "upgrade", requested=requested or None)
     if not report["result"]:
         return report
     state = report["catalog"]
@@ -131,7 +138,7 @@ def plan(
     }
     return _rs_catalog_provider.review(
         report, action, [_rs_catalog_provider.TIMEOUTS[key] for key in diff],
-        ["Confirm workload limits and controlled restart requirements"], diff,
+        ["Confirm workload limits and controlled restart requirements"], diff, blockers=report["blockers"],
     )
 
 

@@ -52,6 +52,8 @@ function Invoke-CimMethod { throw 'unexpected method' }
         "result": True,
         "service_actual": _SERVICE,
         "service_configured": r"LAB\Old",
+        "settings": dict(unattended_account=_USER, smtp_server="mail.example.org",
+                         sender_email_address="rs@example.org"),
         "unattended_account": _USER,
         "send_using_smtp_server": True,
         "smtp_server": "mail.example.org",
@@ -151,13 +153,24 @@ def test_removal_requires_exact_account_and_literal_consent(current):
         assert preview("SSRS", _USER, allow_remove=consent)["result"] is False
     assert preview("SSRS", "", allow_remove=True)["result"] is False
     current.assert_not_called()
+    current.return_value = dict(version="v16", installation="1b89adbe-247d-4c7f-9f52-4839c09f1484", account=_USER)
     assert preview("SSRS", r"LAB\Wrong", allow_remove=True)["result"] is False
     result = preview("SSRS", _USER, allow_remove=True)
     assert result["result"] is None
     assert result["changes"] == {"unattended_account": {"old": _USER, "new": ""}}
-    assert current.return_value["UnattendedExecutionAccount"] == _USER
-    current.return_value["UnattendedExecutionAccount"] = None
+    assert current.return_value["account"] == _USER
+    current.return_value["account"] = None
     assert preview("SSRS", _USER, allow_remove=True)["result"] is False
-    current.return_value["UnattendedExecutionAccount"] = ""
+    current.return_value["account"] = ""
     repeat = preview("SSRS", _USER, allow_remove=True)
     assert repeat["result"] is True and not repeat["changes"]
+
+
+def test_settings_exclude_disabled_smtp(current):
+    from saltext.mssql.modules import win_mssql_rs_identity_mod as api
+
+    current.return_value["SendUsingSMTPServer"] = False
+    settings = api.info()["settings"]
+    assert settings == dict(service_account=_SERVICE, unattended_account=_USER)
+    result = api.plan("SSRS", **settings)
+    assert result["kind"] == "comparison" and result["result"] is True and not result["changes"]

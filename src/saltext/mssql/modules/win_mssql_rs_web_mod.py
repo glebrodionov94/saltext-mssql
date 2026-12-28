@@ -26,6 +26,7 @@ def info(name="SSRS"):
     """Return local native WMI directories, reservations, IPs, certificate hashes and bindings.
 
     No TLS probe is performed. A failed or unsupported read returns result=False.
+    The settings mapping is for reporting.manage, not a binding or SSL policy.
 
     CLI Example:
 
@@ -34,7 +35,8 @@ def info(name="SSRS"):
         salt-call --local win_mssql_rs_web.info name=SSRS
     """
     try:
-        return {"result": True, **_rs_web.inventory(name)}
+        state = _rs_web.inventory(name)
+        return {"result": True, "settings": _rs_web.web_settings(state), **state}
     except Exception as exc:
         return _rs_web_provider.failure(exc)
 

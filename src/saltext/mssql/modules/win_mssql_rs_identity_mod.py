@@ -17,7 +17,9 @@ def __virtual__():
 def info(name="SSRS"):
     """Return local service and unattended account names, SMTP mode, server and sender.
 
-    Never retrieve authentication secrets or test mail delivery. A failed or
+    Pass nonempty settings to plan for a read-only comparison. Disabled SMTP
+    and divergent service accounts are excluded. Never retrieve authentication
+    secrets or test mail delivery. A failed or
     unsupported WMI read returns result=False, not an empty configuration.
 
     CLI Example:
@@ -59,6 +61,7 @@ def plan_unattended_removal(name, expected_account, allow_remove=False):
     r"""Preview removal only for a matching unattended account and allow_remove=True.
 
     Return result=None for drift, True for an empty account or False on refusal.
+    Require the same initialized installation and method as removal preview.
     No account, password or service is changed.
 
     CLI Example:

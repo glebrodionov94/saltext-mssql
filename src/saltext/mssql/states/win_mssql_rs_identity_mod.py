@@ -1,5 +1,7 @@
 """Manage the unattended entry of one local native-mode report server."""
 
+from saltext.mssql.utils._reporting import apply_state as _apply
+
 __virtualname__ = "win_mssql_rs_identity"
 _FUNCTION = "win_mssql_rs_identity.remove_unattended_account"
 
@@ -25,25 +27,7 @@ def unattended_account_absent(name, expected_account, allow_remove=False):
             - expected_account: 'LAB\Reader'
             - allow_remove: true
     """
-    preview = bool(__opts__.get("test"))
-    try:
-        response = __salt__[_FUNCTION](
-            name=name,
-            expected_account=expected_account,
-            allow_remove=allow_remove,
-            confirm=not preview,
-            test=preview,
-        )
-        return {
-            "name": name,
-            "result": response["result"],
-            "changes": response["changes"],
-            "comment": response.get("error") or response["comment"],
-        }
-    except Exception:
-        return {
-            "name": name,
-            "result": False,
-            "changes": {},
-            "comment": "Unattended account operation failed; inspect before retrying",
-        }
+    return _apply(
+        name, __salt__.get(_FUNCTION), __opts__, name=name,
+        expected_account=expected_account, allow_remove=allow_remove,
+    )

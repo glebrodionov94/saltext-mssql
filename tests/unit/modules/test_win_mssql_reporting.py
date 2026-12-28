@@ -22,7 +22,7 @@ _BOUND = dict(database="ReportServer", database_server="SQL01")
 
 
 def read(**kwargs):
-    current = dict(logon_type=2, report_server_ports=[443], reports_ports=[443],
+    current = dict(secure_connection_level=int(kwargs.get("use_ssl", False)), logon_type=2, report_server_ports=[443], reports_ports=[443],
                    database="", database_server="", initialized=False, identity=_ID,
                    report_server_directory="", reports_directory="", report_server_urls=[],
                    reports_urls=[], use_ssl=False)
@@ -39,6 +39,7 @@ class ReportingTests(unittest.TestCase):
                    for n in ("manage", "install", "create_catalog")}
         self.enterContext(patch.object(state, "__salt__", mapping, create=True))
         self.run = self.enterContext(patch.object(provider, "run"))
+        self.enterContext(patch.object(rs._rs_ops_provider, "fixed_path"))
         self.isfile = self.enterContext(patch.object(rs.os.path, "isfile", return_value=True))
         self.enterContext(patch.dict(os.environ, {"COMPUTERNAME": "SQL01"}))
         self.connect = self.enterContext(patch.object(api, "connect"))
@@ -49,6 +50,32 @@ class ReportingTests(unittest.TestCase):
                           machine="SQL01", is_admin=1, catalog_id=None, temp_id=None)
         self.full = dict(self.empty, catalog_id=8, temp_id=9)
         self.query.return_value = {"rows": [self.empty]}
+
+    def test_readback_requires_full_projection(self):
+        for drift in ({"reports_urls": [_URL]}, {"installation_id": "other"}, {"identity": "other"}):
+            base = dict(reports_directory="Reports", reports_urls=["http://+:80"], installation_id="original")
+            after = dict(base, reports_urls=["http://+:80", _URL])
+            self.run.side_effect = [read(**base), {"written": True}, read(**{**after, **drift})]
+            result = state.managed("SSRS", reports_urls=[_URL])
+            self.assertIs(result["result"], False)
+            self.assertEqual(result["changes"], {})
+            self.assertEqual(result["readback"], "unknown")
+            self.assertEqual(len(result["acknowledged"]), 1)
+
+    def test_invalid_flags_and_reserved_target_before_io(self):
+        for result in (api.info(configuration="False"), api.create_catalog("SSRS", "distribution", test=True),
+                       api.create_catalog("SSRS", instance_name="1SQL", test=True),
+                       api.manage("SSRS", test=True, allow_wildcard=1)):
+            self.assertIs(result["result"], False)
+        self.run.assert_not_called()
+
+    def test_settings_round_trip(self):
+        value = read(reports_directory="Reports", reports_urls=[_URL])
+        self.run.side_effect = [_INSTALLED, value, value]
+        settings = api.info(configuration=True)["settings"]
+        self.assertEqual(settings, dict(reports_directory="Reports", reports_urls=[_URL]))
+        self.assertEqual(api.manage("SSRS", test=True, **settings)["changes"], {})
+        self.assertEqual(self.run.call_count, 3)
 
     def test_virtual(self):
         with patch.object(api, "is_windows", return_value=False):
@@ -75,6 +102,7 @@ class ReportingTests(unittest.TestCase):
         self.run.side_effect = [_ABSENT, {"validated": True}]
         result = state.installed("SSRS", **_SETUP)
         self.assertIsNone(result["result"], result)
+        self.assertIsNone(result["activation"]["pending"])
         self.assertEqual(self.run.call_args.args, ("SSRS", "media"))
         self.assertEqual(self.run.call_args.kwargs["edition"], "Dev")
         self.assertEqual(self.run.call_args.kwargs["digest"], _HASH)
@@ -87,6 +115,22 @@ class ReportingTests(unittest.TestCase):
         self.isfile.return_value = False
         self.assertEqual(state.installed("SSRS", **_SETUP)["changes"], {})
         self.isfile.assert_called_once()
+
+    def test_reboot_signal_survives_failed_readback(self):
+        self.run.side_effect = [_ABSENT, {"exit_code": 3010}, _ABSENT]
+        result = state.installed("SSRS", **_SETUP)
+        self.assertIs(result["result"], False)
+        self.assertEqual(result["changes"], {})
+        self.assertEqual(result["activation"], dict(target="windows", pending=True, recommended=True))
+
+    def test_catalog_binding_failure_only_pair_verified(self):
+        self.run.side_effect = [read(), _GENERATED, {"written": True}, read(**_BOUND, identity="other")]
+        self.query.side_effect = [{"rows": [data]} for data in (self.empty, self.empty, self.full)]
+        result = state.catalog_present("SSRS")
+        self.assertIs(result["result"], False)
+        self.assertEqual(result["changes"], {"completed": {"catalog_pair": {"old": False, "new": True}}})
+        self.assertIs(result["acknowledged"]["binding"], True)
+        self.assertEqual(self.cursor.execute.call_count, 3)
 
     def test_pbirs_reboot_required(self):
         self.run.side_effect = [_ABSENT, {"exit_code": 3010}, _INSTALLED]
@@ -112,9 +156,12 @@ class ReportingTests(unittest.TestCase):
         self.run.side_effect = [_ABSENT, {"exit_code": 0}, _ABSENT]
         result = state.installed("SSRS", **_SETUP)
         self.assertFalse(result["result"])
-        self.assertEqual(result["changes"]["completed"], ["setup"])
+        self.assertEqual(result["changes"], {})
+        self.assertEqual(result["acknowledged"], ["setup"])
+        self.assertEqual(result["readback"], "unknown")
 
-    def test_directory_url_and_ssl_order(self):
+    @patch.object(api._rs_web, "check_enforcement")
+    def test_directory_url_and_ssl_order(self, screen):
         options = dict(report_server_directory="ReportServer", reports_directory="Reports",
                        report_server_urls=[_URL], reports_urls=[_URL], use_ssl=True)
         values = [read()]
@@ -126,6 +173,7 @@ class ReportingTests(unittest.TestCase):
         result = state.managed("SSRS", **options)
         self.assertTrue(result["result"], result)
         self.assertTrue(result["restart_required"])
+        self.assertEqual(screen.call_count, 2)
         methods = [op["method"] for op in result["changes"]["operations"]]
         self.assertEqual(methods, ["SetVirtualDirectory", "SetVirtualDirectory", "ReserveURL",
                                    "ReserveURL", "SetSecureConnectionLevel"])
@@ -189,6 +237,8 @@ class ReportingTests(unittest.TestCase):
         self.run.side_effect = [read(), _GENERATED]
         result = state.catalog_present("SSRS")
         self.assertIsNone(result["result"], result)
+        self.assertTrue(result["restart_required"])
+        self.assertEqual(result["activation"]["target"], "service")
         self.assertNotIn("CREATE DATABASE", str(result))
         self.assertEqual(self.run.call_args.args, ("SSRS", "scripts"))
         self.cursor.execute.assert_not_called()
@@ -203,6 +253,7 @@ class ReportingTests(unittest.TestCase):
         self.assertEqual(self.run.call_args_list[2].kwargs["server"], "SQL01")
         repeat = state.catalog_present("SSRS")
         self.assertTrue(repeat["result"], repeat)
+        self.assertTrue(repeat["activation"]["recommended"])
         self.assertEqual(repeat["changes"], {})
         self.assertEqual(self.cursor.execute.call_count, 3)
 
@@ -228,7 +279,9 @@ class ReportingTests(unittest.TestCase):
         self.cursor.execute.side_effect = [None, RuntimeError("private script text")]
         result = state.catalog_present("SSRS")
         self.assertFalse(result["result"])
-        self.assertEqual(result["changes"], {"completed": {"creation": 1}})
+        self.assertEqual(result["changes"], {})
+        self.assertEqual(result["acknowledged"], {"creation": 1})
+        self.assertEqual(result["readback"], "unknown")
         self.assertNotIn("private script", str(result))
         self.assertEqual(self.run.call_count, 2)
 

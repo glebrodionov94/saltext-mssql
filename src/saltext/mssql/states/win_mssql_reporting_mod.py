@@ -1,6 +1,6 @@
 """Local standalone report server setup, catalog creation and web configuration."""
 
-from saltext.mssql.utils._instance_state import apply as _apply
+from saltext.mssql.utils._reporting import apply_state as _apply
 
 __virtualname__ = "win_mssql_reporting"
 

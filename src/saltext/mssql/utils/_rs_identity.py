@@ -78,11 +78,20 @@ def inventory(name):
             check = {"smtp_server": _host, "sender_email_address": _sender}.get(key, _account)
             if not check(value):
                 raise ValueError
-    return {"name": name, **state}
+    settings = {}
+    actual = state["service_actual"]
+    if actual and actual.lower() == (state["service_configured"] or "").lower():
+        settings["service_account"] = actual
+    if state["unattended_account"]:
+        settings["unattended_account"] = state["unattended_account"]
+    if state["send_using_smtp_server"] and state["smtp_server"] and state["sender_email_address"]:
+        settings.update(smtp_server=state["smtp_server"], sender_email_address=state["sender_email_address"])
+    return {"name": name, "settings": settings, **state}
 
 
 def _preview(state, changes):
     return {
+        "kind": "comparison",
         "name": state["name"],
         "result": None if changes else True,
         "changes": changes,
@@ -124,15 +133,7 @@ def plan(name, service, unattended, server, sender):
 
 
 def removal(name, expected_account, allow_remove):
-    if allow_remove is not True or not _account(expected_account):
-        raise local.Refusal("Removal preview requires expected_account and allow_remove=True")
-    state = inventory(name)
-    old = state["unattended_account"]
-    if old == "":
-        return _preview(state, {})
-    if old is None or old.lower() != expected_account.lower():
-        raise local.Refusal("Unattended account is unknown or differs from expected_account")
-    return _preview(state, {"unattended_account": {"old": old, "new": ""}})
+    return dict(remove(name, expected_account, allow_remove, False, True), kind="preview")
 
 
 _FIELDS = ["InstallationID", "IsInitialized", "UnattendedExecutionAccount"]
