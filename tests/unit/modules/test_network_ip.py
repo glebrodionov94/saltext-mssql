@@ -49,13 +49,13 @@ def reconcile(**kwargs):
 def test_preview_reverse_plan_and_consent(reg):
     saved = copy.deepcopy((reg.data, BINDINGS))
     preview = reconcile(test=True)
-    assert preview["result"] and not preview["applied"]
+    assert preview["result"] and preview["status"] == "planned"
     assert preview["restart_required_if_applied"] and preview["service_name"] == "MSSQL$ERP"
     assert preview["rollback"]["bindings"]["IP2"] == {
         "ip_address": "::1", "enabled": False, "tcp_port": "", "dynamic_ports": "52001",
     }
     assert preview["rollback"]["instance_id"] == IDENT
-    assert preview["changes"]["tcp.bindings.IP2.dynamic_ports"] == {"old": "52001", "new": ""}
+    assert preview["plan"]["tcp"]["bindings"]["IP2"]["dynamic_ports"] == {"old": "52001", "new": ""}
     for options in ({}, {"confirm": 1}, {"confirm": True, "test": "False"}):
         assert not reconcile(**options)["result"]
     assert saved == (reg.data, BINDINGS) and not reg.writes
@@ -65,12 +65,12 @@ def test_apply_reads_back_and_repeat_is_quiet(reg):
     preview = reconcile(test=True, confirm=True)
     assert not reg.writes
     result = reconcile(confirm=True)
-    assert result["result"] and result["applied"] and result["restart_required"]
-    assert result["changes"] == preview["changes"] and result["rollback"] == preview["rollback"]
+    assert result["result"] and result["status"] == "applied" and result["restart_required"]
+    assert result["changes"] == preview["plan"] and result["rollback"] == preview["rollback"]
     assert reg.writes == [(TWO, "TcpPort", "51433"), (TWO, "TcpDynamicPorts", ""),
                           (TWO, "Enabled", 1)]
     repeat = reconcile()
-    assert repeat["result"] and not repeat["applied"] and not repeat["restart_required"]
+    assert repeat["result"] and repeat["status"] == "noop" and not repeat["restart_required"]
     assert repeat["changes"] == {} and len(reg.writes) == 3
 
 
@@ -89,7 +89,7 @@ def test_uncertain_write_stops_and_keeps_recovery_values(reg, failure):
 
     reg.SetValueEx = unreliable
     result = reconcile(confirm=True)
-    assert not result["result"] and result["applied"] is None and len(reg.writes) == 1
+    assert not result["result"] and result["status"] == "uncertain" and len(reg.writes) == 1
     assert "secret" not in str(result) and result["restart_required"] is None
     assert result["rollback"]["bindings"]["IP2"]["dynamic_ports"] == "52001"
 
@@ -164,7 +164,7 @@ def test_all_keys_checked_before_first_write(reg, monkeypatch, drift):
     result = reconcile(confirm=True, bindings={
         **BINDINGS, "IP1": {"ip_address": "192.0.2.1", "enabled": False},
     })
-    assert not result["result"] and result["applied"] is False and not reg.writes
+    assert not result["result"] and result["status"] == "failed" and not reg.writes
     assert "secret" not in str(result)
 
 
@@ -194,7 +194,7 @@ def test_last_readback_verifies_whole_snapshot(reg):
 
     reg.SetValueEx = collateral
     result = reconcile(confirm=True)
-    assert result["result"] is False and result["applied"] is None
+    assert result["result"] is False and result["status"] == "uncertain"
     assert result["changes"] == {} and result["planned_changes"] and result["rollback"]
 
 
@@ -207,7 +207,10 @@ def test_default_instance_and_multi_group_cutover(reg, monkeypatch):
     result = module.set_tcp_bindings(bindings, IDENT, confirm=True)
     assert result["result"] and result["service_name"] == "MSSQLSERVER"
     assert reg.writes == [(TWO, "Enabled", 1), (ONE, "Enabled", 0)]
-    assert not module.set_tcp_bindings(bindings, IDENT, test=True)["changes"]
+    for options in ({"test": True}, {"confirm": True}):
+        repeat = module.set_tcp_bindings(bindings, IDENT, **options)
+        assert repeat["result"] and repeat["status"] == "noop" and not repeat["changes"]
+    assert reg.writes == [(TWO, "Enabled", 1), (ONE, "Enabled", 0)]
 
 
 def test_state_example_binds_without_dispatch():

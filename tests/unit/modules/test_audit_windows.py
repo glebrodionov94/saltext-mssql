@@ -49,10 +49,13 @@ def test_ambiguity(monkeypatch):
 
 
 def test_metadata(monkeypatch):
-    data = {"planned_changes": {"x": {"old": 1, "new": 2}}, "applied": None,
+    data = {"planned_changes": {"x": {"old": 1, "new": 2}}, "status": "uncertain",
             "restart_required": None, "service_name": "MSSQLSERVER"}
     monkeypatch.setattr(state, "__opts__", {}, raising=False)
-    monkeypatch.setattr(state, "__salt__", {state._SET: lambda **kw: dict(data, result=False, error="failed")}, raising=False)
+    monkeypatch.setattr(state, "__salt__", {state._SET: lambda **kw: dict(
+        data, result=False, changes={}, comment="Unverified write",
+        error={"code": "unverified_write", "stage": "write_or_readback"},
+    )}, raising=False)
     result = state.tcp_bindings("label", {}, "id")
     assert not result["changes"] and all(result[k] == v for k, v in data.items())
     response = _instance_state.apply("label", lambda **kw: dict(result=True, restart_pending=None), {})

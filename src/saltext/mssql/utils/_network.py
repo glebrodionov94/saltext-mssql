@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from ipaddress import ip_address
 
 from saltext.mssql.utils import _discovery
+from saltext.mssql.utils import _operation
 from saltext.mssql.utils import _platform
 
 
@@ -147,7 +148,7 @@ def _fields(settings, allowed):
         raise Refusal("Expected a non-empty mapping of supported settings")
 
 
-def _binding(row, options, listen_all):
+def _binding_options(options, listen_all):
     fields = {"tcp_port", "use_dynamic_port"}
     if not listen_all:
         fields.update(("enabled", "ip_address"))
@@ -155,14 +156,12 @@ def _binding(row, options, listen_all):
     changes = {}
     if not listen_all:
         address = options.get("ip_address")
-        try:
-            matches = isinstance(address, str) and str(ip_address(address)) == row["ip_address"]
-        except ValueError:
-            matches = False
-        if not matches or len(options) == 1:
+        if not isinstance(address, str) or len(options) == 1:
             raise Refusal("Pin the current ip_address and specify enabled or a port mode")
-        if not row["active"]:
-            raise Refusal("Cannot target an inactive address")
+        try:
+            ip_address(address)
+        except ValueError:
+            raise Refusal("Pin a valid ip_address") from None
         if "enabled" in options:
             if type(options["enabled"]) is not bool:
                 raise Refusal("enabled must be a boolean")
@@ -170,12 +169,44 @@ def _binding(row, options, listen_all):
     if "use_dynamic_port" in options:
         if options["use_dynamic_port"] is not True or "tcp_port" in options:
             raise Refusal("Use either use_dynamic_port: true or tcp_port")
-        # Preserve the assigned number: a positive dynamic port is not a static port.
-        changes.update(tcp_port="", dynamic_ports=row["dynamic_ports"] or "0")
+        changes.update(tcp_port="", dynamic_ports="0")
     elif "tcp_port" in options:
         port = options["tcp_port"]
         changes.update(tcp_port=_ports(str(port) if type(port) is int else port), dynamic_ports="")
     return changes
+
+
+def _binding(row, options, listen_all):
+    changes = _binding_options(options, listen_all)
+    if not listen_all:
+        if str(ip_address(options["ip_address"])) != row["ip_address"]:
+            raise Refusal("Pin the current ip_address and specify enabled or a port mode")
+        if not row["active"]:
+            raise Refusal("Cannot target an inactive address")
+    if "use_dynamic_port" in options and row["dynamic_ports"]:
+        changes["dynamic_ports"] = row["dynamic_ports"]
+    return changes
+
+
+def validate(settings, *, allowed=None, per_ip=False):
+    """Reject malformed requests before inventory; defer current-value checks."""
+    _fields(settings, allowed or {"keep_alive_ms", "pipe_name", "listen_on_all_ips", "bindings"})
+    if "keep_alive_ms" in settings:
+        _keep_alive(settings["keep_alive_ms"])
+    if "pipe_name" in settings:
+        _pipe(settings["pipe_name"])
+    if "listen_on_all_ips" in settings and type(settings["listen_on_all_ips"]) is not bool:
+        raise Refusal("listen_on_all_ips must be a boolean")
+    if "bindings" in settings:
+        bindings = settings["bindings"]
+        if not isinstance(bindings, dict) or not bindings:
+            raise Refusal("Expected non-empty bindings")
+        for name, options in bindings.items():
+            if not isinstance(name, str) or not re.fullmatch(r"IP(All|[1-9][0-9]*)", name):
+                raise Refusal("Invalid binding group")
+            if per_ip and name == "IPAll":
+                raise Refusal("Only IPn bindings are writable")
+            _binding_options(options, name == "IPAll")
 
 
 def _binding_diff(tcp, settings):
@@ -293,19 +324,23 @@ def apply_bindings(current, plan, result):
                 handle = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path + "\\" + name, 0, access)
                 keys[name] = stack.enter_context(handle)
                 _check_handle(keys[name], groups[name])
+        verified = {}
         for name, field, value in sorted(operations, key=_order):
+            result.pop("confirmed", None)
             if inventory(current["instance_name"], standalone=True) != current:
                 raise Refusal("Local instance or network configuration changed before write")
             key = keys[name]
             _check_handle(key, groups[name])
             kind = winreg.REG_DWORD if field == "enabled" else winreg.REG_SZ
-            result.update(applied=None, restart_required=None)
+            result.update(attempted=True, confirmed=verified.copy())
             winreg.SetValueEx(key, _VALUES[field], 0, kind, int(value) if field == "enabled" else value)
             groups[name][field] = value
             _check_handle(key, groups[name])
+            label = f"tcp.bindings.{name}.{field}"
+            verified[label] = plan["changes"][label]
+        result.pop("confirmed", None)
         if inventory(current["instance_name"], standalone=True) != current:
             raise Refusal("Local instance or network configuration changed during readback")
-    result.update(applied=True, restart_required=True)
 
 
 _PROTOCOL_VALUES = {
@@ -359,21 +394,24 @@ def apply_protocol_settings(current, plan, result):
                 raise Refusal("Protocol setting changed during registry preflight")
             targets[label] = (key, field, number)
 
+        verified = {}
         for label, (key, field, number) in targets.items():
             change = plan["changes"][label]
+            result.pop("confirmed", None)
             if (protocol_inventory(current["instance_name"]) != current
                     or _value(key, field, number=number) != change["old"]):
                 raise Refusal("Local instance or protocol configuration changed before write")
             kind = winreg.REG_DWORD if number else winreg.REG_SZ
-            result.update(applied=None, restart_required=None)
+            result.update(attempted=True, confirmed=verified.copy())
             winreg.SetValueEx(key, field, 0, kind, change["new"])
             if _value(key, field, number=number) != change["new"]:
                 raise Refusal("Protocol setting readback failed")
             group, setting = label.split(".")
             current["protocols"][group][setting] = change["new"]
+            verified[label] = change
+        result.pop("confirmed", None)
         if protocol_inventory(current["instance_name"]) != current:
             raise Refusal("Local instance or protocol configuration changed during readback")
-    result.update(applied=True, restart_required=True)
 
 
 def projection(current):
@@ -382,8 +420,8 @@ def projection(current):
     tcp = protocols["tcp"]
     settings, omitted = {}, {}
     try:
-        settings["protocol_settings"] = {"keep_alive_ms": _keep_alive(tcp["keep_alive_ms"]),
-                                         "pipe_name": _pipe(protocols["named_pipes"]["pipe_name"])}
+        settings.update(keep_alive_ms=_keep_alive(tcp["keep_alive_ms"]),
+                        pipe_name=_pipe(protocols["named_pipes"]["pipe_name"]))
     except Refusal as exc:
         omitted["protocol_settings"] = str(exc)
     bindings = {}
@@ -417,3 +455,34 @@ def applicable(current, settings):
         return True
     except Refusal:
         return False
+
+
+def delta(changes):
+    """Group the registry planner's leaf operations by protocol and IP group."""
+    result = {}
+    for path, pair in changes.items():
+        *parents, field = path.split(".")
+        node = result
+        for key in parents:
+            node = node.setdefault(key, {})
+        node[field] = pair
+    return result
+
+
+def managed(name, opts, functions, key, *, confirm, **kwargs):
+    """Dispatch once, preserving activation and recovery facts outside Salt changes."""
+    test = opts.get("test", False)
+    invalid = _operation.state(name, None, test)
+    if type(test) is not bool:
+        return invalid
+    try:
+        reply = functions[key](test=test, confirm=confirm, **kwargs)
+        ret = _operation.state(name, reply, test)
+        if ret != invalid:
+            for field in ("status", "error", "service_name", "restart_required",
+                          "restart_required_if_applied", "rollback", "planned_changes"):
+                if field in reply:
+                    ret[field] = reply[field]
+        return ret
+    except Exception:
+        return invalid

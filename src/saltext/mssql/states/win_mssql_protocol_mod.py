@@ -1,5 +1,5 @@
 """Idempotent states for local SQL Server network protocols."""
-from saltext.mssql.utils import _instance_state
+from saltext.mssql.utils import _network
 __virtualname__ = "win_mssql_protocol"
 
 def __virtual__():
@@ -7,7 +7,7 @@ def __virtual__():
         return False, "The win_mssql_windows execution module is not available"
     return __virtualname__
 
-def managed(protocol, enabled, instance_name="MSSQLSERVER", name=None):
+def managed(name, protocol, enabled, instance_name="MSSQLSERVER"):
     """Manage standalone SQL protocol settings; name is only the Salt label.
 
     Preview returns None for changes and True on no-op. Select tcp,
@@ -22,7 +22,7 @@ def managed(protocol, enabled, instance_name="MSSQLSERVER", name=None):
             - enabled: true
             - protocol: tcp
     """
-    return _instance_state.apply(
-        protocol if name is None else name, __salt__["win_mssql_windows.set_protocol"], __opts__,
-        instance_name=instance_name, protocol=protocol, enabled=enabled,
+    return _network.managed(
+        name, __opts__, __salt__, "win_mssql_windows.set_protocol",
+        instance_name=instance_name, protocol=protocol, enabled=enabled, confirm=__opts__.get("test", False) is False,
     )

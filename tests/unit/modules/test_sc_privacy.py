@@ -59,7 +59,9 @@ def test_failed_query_is_private_and_blocks_control(sc, failure):
     status = module.service_status("TEST")
     assert status["result"] is False
     assert status["error"] and SECRET not in repr(status)
-    assert module.service_control("TEST", confirm=True) == status
+    control = module.service_control("TEST", confirm=True)
+    assert control["status"] == "failed" and control["error"]["message"] == status["error"]
+    assert SECRET not in repr(control)
     assert [call.args[0] for call in sc.call_args_list] == [["SCM", "query", SERVICE]] * 2
 
 
@@ -75,7 +77,9 @@ def test_control_only_reports_safe_actions(sc, action, responses, commands):
     sc.side_effect = [_response(code) for code in responses]
     result = module.service_control("TEST", action=action, confirm=True)
     assert SECRET not in repr(result)
-    assert result == {
+    assert result["status"] == ("noop" if action == "start" else "applied")
+    assert bool(result["changes"]) == (action != "start")
+    assert {k: result[k] for k in ("result", "service", "action", "output")} == {
         "result": True,
         "service": SERVICE,
         "action": action,
@@ -114,6 +118,7 @@ def test_restart_failure_keeps_verified_stop(sc):
     result = module.service_control("TEST", confirm=True)
     assert result["result"] is False
     assert result["confirmed"] == ["stop"]
+    assert result["status"] == "partial" and result["changes"] == {"state": {"old": "running", "new": "stopped"}}
     assert SECRET not in repr(result)
 
 
@@ -123,7 +128,7 @@ def test_restart_timeout_after_verified_stop(sc, monkeypatch):
     monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: next(clock)))
     sc.side_effect = [_response(4), _response(), _response(1), _response(), _response(2)]
     result = module.service_control("TEST", confirm=True, timeout=2)
-    assert result["result"] is False and "timed out" in result["error"]
+    assert result["result"] is False and "timed out" in result["error"]["message"]
     assert result["confirmed"] == ["stop"] and result["output"] == ["stop", "start"]
 
 
@@ -133,3 +138,20 @@ def test_pending_after_command_waits_without_replay(sc, monkeypatch):
     result = module.service_control("TEST", action="start", confirm=True)
     assert result["result"] is True and result["output"] == ["start"]
     assert [call.args[0][1] for call in sc.call_args_list] == ["query", "start", "query", "query"]
+
+
+def test_service_interop_repeat_is_read_only(sc, monkeypatch):
+    from saltext.mssql.states import win_mssql_service_mod as state
+
+    monkeypatch.setattr(state, "__opts__", {"test": False}, raising=False)
+    monkeypatch.setattr(state, "__salt__", {
+        "win_mssql_windows.service_status": module.service_status,
+        "win_mssql_windows.service_control": module.service_control,
+    }, raising=False)
+    sc.side_effect = [_response(code) for code in (1, 1, None, 4, 4, 4)]
+    applied = state.running("label", instance_name="TEST")
+    assert applied["result"] is True and applied["changes"]["state"]["new"] == "running"
+    repeat = state.running("label", instance_name="TEST")
+    assert repeat["result"] is True and repeat["changes"] == {}
+    assert module.service_control("TEST", action="start", confirm=True)["status"] == "noop"
+    assert [call.args[0][1] for call in sc.call_args_list if call.args[0][1] != "query"] == ["start"]
