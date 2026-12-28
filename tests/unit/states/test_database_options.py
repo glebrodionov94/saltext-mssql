@@ -376,7 +376,9 @@ def test_tracking_enable_and_extend(lab):
     row = {"retention_period": 3, "retention_period_units": 3, "is_auto_cleanup_on": True}
     lab["apply"] = lambda sql: lab["tracking"].append(row)
     assert manage("L]ab", desired, test=False, confirm=True)["changes"] == preview["changes"]
-    assert manage("L]ab", desired, test=False, confirm=True) == {"result": True, "changes": {}}
+    assert manage("L]ab", desired, test=False, confirm=True) == {
+        "result": True, "changes": {}, "mode": "apply", "phase": "noop", "uncertain": False,
+    }
     assert lab["writes"] == [
         "ALTER DATABASE [L]]ab] SET CHANGE_TRACKING = ON (CHANGE_RETENTION = 3 DAYS, AUTO_CLEANUP = ON)"
     ]
@@ -454,7 +456,9 @@ def test_defaults(lab):
 
     lab["apply"] = apply
     assert manage("L]ab", desired, test=False, confirm=True)["changes"] == preview["changes"]
-    assert manage("L]ab", desired, test=False, confirm=True) == {"result": True, "changes": {}}
+    assert manage("L]ab", desired, test=False, confirm=True) == {
+        "result": True, "changes": {}, "mode": "apply", "phase": "noop", "uncertain": False,
+    }
     assert lab["writes"] == [
         "ALTER DATABASE [L]]ab] MODIFY FILEGROUP [G]]roup] DEFAULT",
         "ALTER DATABASE [L]]ab] MODIFY FILEGROUP [Fs2] DEFAULT",
@@ -710,3 +714,27 @@ def test_replaced_default_target_is_not_verified(lab, key, when):
     result = lab["module"].manage("L]ab", desired, test=False, confirm=True)
     assert result["result"] is False and not result["changes"]
     assert len(lab["writes"]) == (0 if when == "before" else 1)
+
+
+def test_options_reusable_subset(lab):
+    lab["db"].update(auto_close=True, page_verify="NONE")
+    api = lab["module"]
+    result = api.info("L]ab")
+    args = result["settings"]
+    assert args["properties"]["maxdop"] == 0
+    for key in ("auto_close", "page_verify", "ledger", "change_tracking", "snapshot_isolation"):
+        assert key in result["omitted"] and key not in args["properties"]
+    preview = api.manage("L]ab", **args, test=True)
+    assert preview["result"] is True and not preview["changes"] and not lab["writes"]
+
+
+def test_options_unconfirmed_readback(lab):
+    reply = lab["module"].manage("L]ab", {"maxdop": 2}, test=False, confirm=True)
+    assert reply["result"] is False and reply["phase"] == "verify" and reply["uncertain"]
+    assert len(lab["writes"]) == 1 and not reply["changes"]
+
+
+def test_options_provider_message(lab):
+    lab["state"].__salt__["win_mssql_database_options.manage"] = MagicMock(
+        return_value={"result": False, "error": "credential-secret", "changes": {}})
+    assert "credential-secret" not in str(lab["state"].managed("L]ab", {"maxdop": 2}))

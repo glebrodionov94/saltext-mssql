@@ -4,6 +4,7 @@ from contextlib import closing
 
 from saltext.mssql.utils import _snapshot
 from saltext.mssql.utils._connection import connect
+from saltext.mssql.utils._database import progress as _progress
 from saltext.mssql.utils._platform import is_windows
 
 __virtualname__ = "win_mssql_snapshot"
@@ -18,6 +19,7 @@ def __virtual__():
 def info(name, instance_name="MSSQLSERVER"):
     """Return result, source metadata, files and native snapshots for a local user database.
 
+    Settings contain enabled only for stable, reproducible isolation.
     Catalog changes during file lookup invalidate the inventory. A successful
     read does not lock the source or authorize a restore.
 
@@ -60,6 +62,7 @@ def isolation(name, enabled, instance_name="MSSQLSERVER", test=True, confirm=Fal
 
 
 def _run(instance, source, action=None, test=True, confirm=False, **args):
+    status = _progress(test) if action else {}
     try:
         _snapshot.ident(source)
         if type(test) is not bool or type(confirm) is not bool or (not test and not confirm):
@@ -76,13 +79,24 @@ def _run(instance, source, action=None, test=True, confirm=False, **args):
             conn.timeout = 30
             before = _snapshot.inventory(conn, source, args.get("name"))
             if action is None:
-                return {"result": True, **before}
+                current = before["database"]["snapshot_isolation_state"]
+                settings = {}
+                if type(current) is int and current in (0, 1):
+                    try:
+                        _snapshot.plan(before, "isolation", enabled=current == 1)
+                    except _snapshot.Refusal:
+                        pass
+                    else:
+                        settings["enabled"] = current == 1
+                return {"result": True, **before, "settings": settings}
             changes, ddl = _snapshot.plan(before, action, **args)
             if changes and not test:
                 with closing(conn.cursor()) as cursor:
+                    status.update(phase="write", uncertain=True)
                     cursor.execute(ddl)
                     while cursor.nextset():
                         pass
+                status["phase"] = "verify"
                 after = _snapshot.inventory(conn, source, args.get("name"))
                 stable = ("database_id", "create_date", "database_guid", "is_read_committed_snapshot_on")
                 if action == "create":
@@ -91,9 +105,10 @@ def _run(instance, source, action=None, test=True, confirm=False, **args):
                         or (action == "create" and after["files"] != before["files"])
                         or _snapshot.plan(after, action, **args)[0]):
                     raise _snapshot.Refusal("Snapshot readback mismatch; inspect the catalog")
-            return {"result": True, "changes": changes}
+            phase = "noop" if not changes else "preview" if test else "complete"
+            return {"result": True, "changes": changes, **_progress(test, phase)}
     except _snapshot.Refusal as exc:
-        return {"result": False, "error": str(exc), "changes": {}}
+        return {**status, "result": False, "error": str(exc), "changes": {}}
     except Exception:
-        return {"result": False, "changes": {},
+        return {**status, "result": False, "changes": {},
                 "error": "Snapshot operation failed; check rights and catalog before retrying"}

@@ -58,8 +58,6 @@ def managed(name, properties, instance_name="MSSQLSERVER", confirm=False):
         if not ok:
             if not test:
                 failed["changes"] = changes
-            if isinstance(result.get("error"), str) and result["error"]:
-                failed["comment"] = result["error"]
             return failed
     except Exception:
         return failed

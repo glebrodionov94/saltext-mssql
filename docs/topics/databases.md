@@ -33,6 +33,32 @@ The following sections are omitted by default:
   guarantee. Reading history requires permissions and may scan a large table;
   query failures return `result: false`, never a partial list.
 
+## Reusable settings and operation results
+
+For the same instance and exact name, pass the nonempty `database.settings`
+(or `databases[i].settings`) as keyword arguments to `alter(test=True)` or
+`present`. It excludes SQL IDs, paths and unavailable values. `collation`
+is a creation value and an assertion on existing databases, not an instruction
+to rebuild. Use an integer for `compatibility_level`, not a quoted number.
+Choose either lifecycle or database options as its sole owner in Pillar.
+
+For ALTER and DROP, both preview and apply require a visible `database_guid`.
+The DDL batch takes the exclusive session application lock
+`saltext.mssql.lifecycle` in master (public principal, no wait), then checks
+exact name, database ID, creation time and GUID. Other administrators must
+honor that same lock or use an exclusive maintenance window. This does not
+lock out unrelated DDL, protect an entire multi-step plan or make it atomic.
+
+Database, options, storage, snapshot, database-state and TempDB mutations
+report `mode` (`preview`, `apply`, or `invalid` for an invalid test flag),
+`phase` and `uncertain`. A matching request returns `noop`; a change plan
+returns `preview`; a verified apply returns `complete`. A failure at `write`
+or `verify` may leave effects. When `uncertain` is true, inspect the target
+before any retry, even if `changes` is empty. Earlier verified steps can remain
+in `changes`. The one-shot copy retains detailed phases, including `recheck`
+for the second source check before reserving temporary media. Restrict Salt
+job-cache access: a failed copy can report the path of retained media.
+
 ## Managing a database
 
 ```yaml

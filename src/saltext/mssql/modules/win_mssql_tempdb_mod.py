@@ -4,6 +4,7 @@ from contextlib import closing
 
 from saltext.mssql.utils import _tempdb_manage as _manage
 from saltext.mssql.utils._connection import connect
+from saltext.mssql.utils._database import progress as _progress
 from saltext.mssql.utils._platform import is_windows
 from saltext.mssql.utils._sql import execute_query
 
@@ -67,6 +68,7 @@ def _inventory(rows):
 def info(instance_name="MSSQLSERVER"):
     """Return result, tempdb files and totals in MB (128 SQL pages per MB).
 
+    Settings include only positive whole MiB fields; see omitted for exclusions.
     Configured size is the startup size in sys.master_files. Current size
     includes growth since startup. Data and log size totals are current.
     Growth is in MB or percent; zero growth or maximum means no growth.
@@ -84,7 +86,7 @@ def info(instance_name="MSSQLSERVER"):
     """
     try:
         with closing(connect(instance_name, __pillar__, 15, "tempdb")) as conn:
-            return _read(conn, managing=False)
+            return _read(conn, managing=False, instance_name=instance_name)
     except Exception:
         return {
             "result": False,
@@ -92,11 +94,18 @@ def info(instance_name="MSSQLSERVER"):
         }
 
 
-def _read(conn, managing=True):
+def _read(conn, managing=True, instance_name=None):
     rows = execute_query(conn, _FILES)["rows"]
-    if managing:
+    current = _inventory(rows)
+    try:
         _manage.check_rows(rows)
-    return _inventory(rows)
+    except _manage.Refusal:
+        if managing:
+            raise
+        return {**current, "settings": {}, "omitted": {"files": "invalid_metadata"}}
+    if managing:
+        return current
+    return {**current, **_manage.projection(current["files"], instance_name)}
 
 
 def manage(files, instance_name="MSSQLSERVER", confirm=False, test=False):
@@ -114,7 +123,7 @@ def manage(files, instance_name="MSSQLSERVER", confirm=False, test=False):
         salt-call --local win_mssql_tempdb.manage files='{"tempdev": {"growth_mb": 64}}' test=True
     """
     changes = {}
-    attempted = False
+    status = _progress(test)
     try:
         _manage.validate(files, instance_name, confirm, test)
         with closing(connect(instance_name, __pillar__, 15, "tempdb")) as conn:
@@ -122,16 +131,15 @@ def manage(files, instance_name="MSSQLSERVER", confirm=False, test=False):
             before = _manage.snapshot(conn, instance_name, _read)
             delta = _manage.plan(before, files)
             if not delta:
-                return {"result": True, "changes": {}, "comment": "Tempdb already matches"}
+                return {**_progress(test, "noop"), "result": True, "changes": {}, "comment": "Tempdb already matches"}
             if test:
-                return {"result": None, "changes": delta, "comment": "Would modify tempdb files"}
-            attempted = True
-            _manage.apply(conn, instance_name, _read, before, delta, changes)
-        return {"result": True, "changes": changes, "comment": "Verified tempdb files"}
+                return {**_progress(test, "preview"), "result": None, "changes": delta, "comment": "Would modify tempdb files"}
+            _manage.apply(conn, instance_name, _read, before, delta, changes, status)
+        return {**_progress(test, "complete"), "result": True, "changes": changes, "comment": "Verified tempdb files"}
     except _manage.Refusal as exc:
         message = str(exc)
     except Exception:
         message = "Cannot inspect tempdb files"
-    if attempted:
+    if status["uncertain"] or changes:
         message = "Tempdb update failed or uncertain; inspect files before retrying"
-    return {"result": False, "changes": changes, "comment": message}
+    return {**status, "result": False, "changes": changes, "comment": message}

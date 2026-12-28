@@ -8,6 +8,7 @@ import stat
 from collections.abc import Mapping
 from pathlib import Path
 
+from saltext.mssql.utils._database import valid_default_group
 from saltext.mssql.utils._sql import execute_query
 from saltext.mssql.utils._sql import quote_identifier
 
@@ -49,14 +50,17 @@ def snapshot(conn, name):
         """)["rows"]
     files = execute_query(conn, """
         SELECT f.file_id, CONVERT(nvarchar(36), f.file_guid) AS file_guid,
-               f.name, f.physical_name, f.type_desc, f.state_desc, f.is_read_only,
+               f.name, f.physical_name, f.type_desc, f.state_desc, f.is_read_only, f.is_media_read_only,
                g.name AS filegroup_name, f.size, f.max_size, f.growth, f.is_percent_growth,
                FILEPROPERTY(f.name, 'SpaceUsed') AS used_pages
           FROM sys.database_files f
           LEFT JOIN sys.filegroups g ON g.data_space_id = f.data_space_id
          ORDER BY f.file_id
         """)["rows"]
-    default = [item["name"] for item in groups if item["is_default"]]
+    if (any(g["is_default"] not in (0, 1) for g in groups)
+            or sum(g["type"] == "FD" and g["is_default"] == 1 for g in groups) > 1):
+        raise Refusal("Ambiguous filegroup defaults")
+    default = [g["name"] for g in groups if g["type"] == "FG" and g["is_default"] == 1]
     if len(default) != 1 or not any(f["file_id"] == 1 for f in files):
         raise Refusal("Incomplete file or filegroup catalog")
     if (len({g["name"] for g in groups}) != len(groups)
@@ -76,7 +80,7 @@ def snapshot(conn, name):
             "max_size_kb": "unlimited" if row["max_size"] == -1 else row["max_size"] * 8,
             "growth": f"{growth}%" if row["is_percent_growth"] and growth else f"{growth * 8}KB",
             "state": row["state_desc"], "read_only": row["is_read_only"],
-            "used_pages": row["used_pages"],
+            "media_read_only": row["is_media_read_only"], "used_pages": row["used_pages"],
         }
     return {"database": db, "filegroups": {g["name"]: g for g in groups},
             "default_filegroup": default[0], "files": normalized}
@@ -114,7 +118,7 @@ def check_step(before, after, step, diff):
     elif action in ("add_file", "modify"):
         row = after["files"][name]
         expected = diff if action == "add_file" else {k: v["new"] for k, v in diff.items()}
-        if row["state"] != "ONLINE" or row["read_only"] != 0:
+        if not writable_file(row):
             raise Refusal(f"Readback file not writable after {step}; inspect storage")
         for key, value in expected.items():
             if key == "physical_name" and ntpath.normcase(row[key]) == ntpath.normcase(value):
@@ -364,7 +368,7 @@ def check_limits(kind, old, settings):
 
 def writable_file(row):
     # Planned additions have no ID until readback, which must verify ONLINE.
-    return "file_id" not in row or (row["state"] == "ONLINE" and row["read_only"] == 0)
+    return "file_id" not in row or (row["state"] == "ONLINE" and row["read_only"] == 0 and row["media_read_only"] == 0)
 
 
 def file_plan(conn, prefix, current, groups, specs, allow_remove):
@@ -395,6 +399,12 @@ def file_plan(conn, prefix, current, groups, specs, allow_remove):
                              f"{prefix} REMOVE FILE {ident(name)}"))
             continue
         settings = file_settings(spec)
+        if "min_size" in spec:
+            if "size" in spec:
+                raise Refusal("Choose either size or min_size")
+            minimum = amount(spec["min_size"], "min_size")
+            if minimum > old.get("size_kb", 0):
+                settings["size_kb"] = minimum
         check_limits(kind, old, settings)
         if old:
             if "physical_name" in spec:
@@ -441,26 +451,41 @@ def plan(conn, current, files, filegroups, default_filegroup, allow_remove):
     prefix = "ALTER DATABASE " + ident(current["database"]["name"])
     group_specs = validated(filegroups, current["filegroups"], set())
     file_specs = validated(files, current["files"],
-                           {"type", "filegroup", "physical_name", "size", "max_size", "growth"})
+                           {"type", "filegroup", "physical_name", "size", "min_size", "max_size", "growth"})
     groups, add, drop = group_plan(prefix, current, group_specs, allow_remove)
     planned, updates, removals = file_plan(conn, prefix, current, groups, file_specs, allow_remove)
     actions = add + updates
     target = current["default_filegroup"] if default_filegroup is None else default_filegroup
     writable_group(groups, target)
-    if not any(f["type"] == "data" and f["filegroup"] == target and writable_file(f)
-               for f in planned.values()):
-        raise Refusal("Default group must retain a writable ONLINE data file")
+    members = [f for f in planned.values() if f["filegroup"] == target]
+    online = bool(members) and all(f["type"] == "data" and writable_file(f) for f in members)
+    # Planned groups only gain an ID after ADD. The next plan validates that ID.
+    if not online or (target in current["filegroups"] and not valid_default_group(groups[target], "FG", online)):
+        raise Refusal("Default group must have a valid ID and only writable ONLINE data files")
     if target != current["default_filegroup"]:
         actions.append(("default_filegroup", {"old": current["default_filegroup"], "new": target},
                         f"{prefix} MODIFY FILEGROUP {ident(target)} DEFAULT"))
     return actions + removals + drop
 
 
-def write_guard(before, step):
+def write_guard(before, step, target=None):
     """Recheck existing objects in the mutation batch; this is not a DDL lock."""
     action, _, name = step.partition(":")
     db_id = before["database"]["database_id"]
     groups = before["filegroups"]
+    if action == "default_filegroup":
+        name = target
+        # The target is pinned by the fresh plan, not just its name.
+        return """
+            IF NOT EXISTS (
+                SELECT 1 FROM sys.filegroups g
+                WHERE DB_ID() = ? AND g.data_space_id = ? AND g.name COLLATE Latin1_General_100_BIN2 = ?
+                  AND g.type = 'FG' AND g.is_read_only = 0
+                  AND EXISTS (SELECT 1 FROM sys.database_files WHERE data_space_id = g.data_space_id)
+                  AND NOT EXISTS (SELECT 1 FROM sys.database_files WHERE data_space_id = g.data_space_id
+                                  AND (state <> 0 OR is_read_only = 1 OR is_media_read_only = 1))
+            ) THROW 50000, 'Default group identity changed', 1;
+        """, (db_id, groups[name]["data_space_id"], name)
     if action == "drop_group":
         return """
             IF NOT EXISTS (
@@ -480,6 +505,72 @@ def write_guard(before, step):
             WHERE DB_ID() = ? AND file_id = ? AND name COLLATE Latin1_General_100_BIN2 = ?
               AND physical_name COLLATE Latin1_General_100_BIN2 = ?
               AND ISNULL(CONVERT(nvarchar(36), file_guid), N'') = ? AND data_space_id = ?
-              AND state = 0 AND is_read_only = 0
+              AND state = 0 AND is_read_only = 0 AND is_media_read_only = 0
         ) THROW 50000, 'File identity changed', 1;
     """, (db_id, row["file_id"], name, row["physical_name"], row["file_guid"] or "", space)
+
+
+def settings(conn, current):
+    """Export existing writable files as patches, never as removal or path intent."""
+    files = {}
+    for name, row in current["files"].items():
+        if not writable_file(row) or row["type"] not in ("data", "log"):
+            continue
+        spec = {}
+        for field, value in (("min_size", row["size_kb"]), ("max_size", row["max_size_kb"]),
+                             ("growth", row["growth"])):
+            literal = f"{value}KB" if type(value) is int else value
+            try:
+                amount(literal, field)
+            except Refusal:
+                continue
+            spec[field] = literal
+        if spec:
+            files[name] = spec
+    args = {"default_filegroup": current["default_filegroup"]}
+    if files:
+        args["files"] = files
+    try:
+        return {} if plan(conn, current, files, None, args["default_filegroup"], False) else args
+    except Refusal:
+        return {}
+
+
+def valid_change(key, diff, files, groups, default):
+    """Accept only typed changes tied to the requested storage resources."""
+    if not isinstance(diff, dict) or not diff:
+        return False
+    if key == "default_filegroup":
+        return (set(diff) == {"old", "new"} and isinstance(diff["old"], str)
+                and default is not None and diff["new"] == default != diff["old"])
+    action, _, item = key.partition(":")
+    if action in ("add_group", "drop_group"):
+        spec = (groups or {})[item]
+        if action == "drop_group":
+            return spec.get("ensure") == "absent" and diff == {"removed": item}
+        return spec.get("ensure") != "absent" and diff == {"created": item}
+    spec = (files or {})[item]
+    if action == "drop_file":
+        return (spec.get("ensure") == "absent" and set(diff) == {"removed"}
+                and isinstance(diff["removed"], str))
+    expected = file_settings(spec)
+    if "min_size" in spec:
+        expected["size_kb"] = amount(spec["min_size"], "min_size")
+    if action == "add_file":
+        kind = spec.get("type", "data")
+        group = spec.get("filegroup", diff.get("filegroup")) if kind == "data" else None
+        return diff == {**expected, "type": kind, "filegroup": group,
+                        "physical_name": path_for(spec["physical_name"], kind)}
+    if action != "modify" or not diff.keys() <= expected.keys():
+        return False
+    for field, change in diff.items():
+        if (not isinstance(change, dict) or set(change) != {"old", "new"}
+                or change["new"] != expected[field] or change["old"] == change["new"]):
+            return False
+        old = change["old"]
+        if field == "growth":
+            if not isinstance(old, str) or not re.fullmatch(r"[0-9]+(?:KB|%)", old):
+                return False
+        elif type(old) is not int and not (field == "max_size_kb" and old == "unlimited"):
+            return False
+    return True

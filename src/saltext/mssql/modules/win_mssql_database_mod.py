@@ -2,7 +2,7 @@
 
 Create, alter and drop return name, result, changes and comment. Result is
 True for success (including preview) or a no-op, and False on failure.
-Use test=True to preview without writes. Applying requires confirm=True.
+Inspect mode, phase and uncertain before retrying. Use test=True to preview without writes. Applying requires confirm=True.
 """
 
 from builtins import list as _list
@@ -25,8 +25,8 @@ def _lookup(provider, *args, **kwargs):
     except Exception:
         return {"result": False, "error": "Database lookup failed"}
     if isinstance(reply, dict):
-        if reply.get("result") is False:
-            return {"result": False, "error": reply.get("error") or "Database lookup failed"}
+        if reply.get("result") is False or "error" in reply:
+            return {"result": False, "error": "Database lookup failed"}
         if reply.get("result") is True:
             if provider == "win_mssql.database_list":
                 if isinstance(reply.get("databases"), _list):
@@ -58,6 +58,7 @@ def info(name, instance_name="MSSQLSERVER", include_files=True,
         include_options=False, include_size=False, include_backup=False):
     """Return result, existence and available properties, or result=False on failure.
 
+    Reuse database.settings for present; collation is create-only.
     Set include_files=False to omit file details. Options, allocated size and
     backup history are opt-in. Files are also exposed at the legacy top level.
 
@@ -107,7 +108,7 @@ def _manage(mode, name, instance_name, confirm, test, **options):
             # salt-call treats a top-level null result as a failed execution.
             return {**reply, "test": True, "result": reply["result"] is None or reply["result"] is True}
         return reply
-    return {"name": name, "result": False, "changes": {}, "comment": message}
+    return {**_database.progress(test), "name": name, "result": False, "changes": {}, "comment": message}
 
 
 def create(

@@ -475,3 +475,32 @@ def test_inventory_refreshes_activity_without_treating_it_as_identity(lab, monke
     assert result["database"]["active_transactions"] == 2
     assert result["snapshots"][0]["active_transactions"] == 1
     lab.cursor.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("value", [None, {"result": True}, {"result": 1, "changes": {}},
+                                   {"result": True, "changes": {}, "error": "credential-secret"},
+                                   {"result": False, "error": "credential-secret", "changes": {}},
+                                   RuntimeError("credential-secret")])
+def test_provider_contract(lab, value):
+    for key in lab.state.__salt__:
+        lab.state.__salt__[key] = Mock(side_effect=[value])
+    for result in (lab.state.isolation("Lab", True), lab.state.present("Point", "Lab", {})):
+        assert result["result"] is False and not result["changes"] and "credential-secret" not in str(result)
+
+
+def test_reusable_isolation(lab):
+    args = lab.api.info("Lab")["settings"]
+    assert args == {"enabled": False}
+    assert lab.api.isolation("Lab", **args, test=True)["changes"] == {}
+    for value in (2, 3, 5, None):
+        lab.source["snapshot_isolation_state"] = value
+        assert not lab.api.info("Lab")["settings"]
+    lab.cursor.execute.assert_not_called()
+
+
+def test_snapshot_outcomes(lab):
+    assert lab.api.isolation("Lab", True)["mode"] == "preview"
+    result = lab.api.isolation("Lab", True, test=False, confirm=True)
+    assert result["result"] is False and result["uncertain"] is True and result["phase"] == "verify"
+    assert not result["changes"]
+    lab.cursor.execute.assert_called_once()

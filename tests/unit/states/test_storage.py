@@ -73,7 +73,7 @@ def file_row(name="data", file_id=1, group="PRIMARY"):
     return {"name": name, "file_id": file_id, "filegroup_name": group,
             "type_desc": "ROWS" if group else "LOG", "physical_name": "D:\\SQL\\" + name + suffix,
             "state_desc": "ONLINE", "size": 1024, "max_size": -1, "growth": 128,
-            "is_percent_growth": False, "used_pages": 0, "is_read_only": False}
+            "is_percent_growth": False, "is_media_read_only": False, "used_pages": 0, "is_read_only": False}
 
 
 def test_inventory_and_growth(catalog):
@@ -676,3 +676,73 @@ def test_storage_guard_log_engine_ceiling_repeats_without_write(catalog):
     assert repeat["result"] is True and not repeat["changes"]
     assert len(catalog["writes"]) == 1 and "MAXSIZE = UNLIMITED" in catalog["writes"][0]
     assert catalog["write_params"] == [(9, 2, "log", r"D:\SQL\log.ldf", "", 0)]
+
+
+def test_independent_defaults_and_strict_members(catalog):
+    api = catalog["module"]
+    add_group(catalog)
+    catalog["groups"][1].update(type="FD", is_default=True)
+    result = api.info("Lab")
+    assert result["default_filegroup"] == "PRIMARY" and result["filegroups"]["Reports"]["is_default"]
+    assert not api.manage("Lab", default_filegroup="Reports")["result"]
+    catalog["groups"][1].update(type="FG")
+    assert not api.info("Lab")["result"]
+    catalog["groups"][1].update(is_default=False)
+    catalog["files"].extend([file_row("x", 3, "Reports"), file_row("y", 4, "Reports")])
+    catalog["files"][-1]["is_media_read_only"] = True
+    assert not api.manage("Lab", default_filegroup="Reports")["result"]
+    assert not catalog["writes"]
+
+
+def test_size_floor_and_reusable_storage(catalog):
+    api = catalog["module"]
+    args = api.info("Lab")["settings"]
+    assert args["files"]["data"]["min_size"] == "8192KB"
+    catalog["files"][0].update(size=2048)
+    assert api.manage("Lab", **args, test=False, confirm=True)["result"] is True
+    assert not catalog["writes"]
+    args["files"]["data"]["growth"] = "2MB"
+    assert set(api.manage("Lab", **args)["changes"]["modify:data"]) == {"growth"}
+    args["files"]["data"]["size"] = "16MB"
+    assert api.manage("Lab", **args)["result"] is False
+    assert api.manage("Lab", confirm=1)["result"] is False
+    assert not catalog["writes"]
+
+
+def test_storage_bad_provider(catalog):
+    state = catalog["state"]
+    for value in (None, {"result": True}, {"result": 1, "changes": {}},
+                  {"result": True, "changes": {}, "error": "credential-secret"},
+                  {"result": False, "changes": {}, "error": "credential-secret"},
+                  RuntimeError("credential-secret")):
+        state.__salt__["win_mssql_storage.manage"] = MagicMock(side_effect=[value])
+        ret = state.managed("Lab")
+        assert ret["result"] is False and ret["changes"] == {} and "credential-secret" not in str(ret)
+
+
+def test_storage_unconfirmed_readback(catalog):
+    api = catalog["module"]
+    files = {"data": {"growth": "2MB"}}
+    assert api.manage("Lab", files)["phase"] == "preview"
+    ret = api.manage("Lab", files, test=False, confirm=True)
+    assert ret["result"] is False and ret["phase"] == "verify" and ret["uncertain"]
+    assert len(catalog["writes"]) == 1 and not ret["changes"]
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_invalid_step_payload_is_not_a_confirmed_diff(catalog, ok):
+    catalog["opts"]["test"] = False
+    state = catalog["state"]
+    state.__salt__["win_mssql_storage.manage"] = MagicMock(return_value={
+        "result": ok, "changes": {"modify:data": {"error": "credential-secret"}},
+    })
+    result = state.managed("Lab", files={"data": {"growth": "2MB"}})
+    assert result["result"] is False and not result["changes"] and "credential-secret" not in str(result)
+
+
+def test_storage_rejects_recycled_default_id(catalog):
+    add_group(catalog)
+    catalog["groups"][1]["data_space_id"] = 0
+    catalog["files"].append(file_row("secondary", 3, "Reports"))
+    assert not catalog["module"].manage("Lab", default_filegroup="Reports")["result"]
+    assert not catalog["writes"]

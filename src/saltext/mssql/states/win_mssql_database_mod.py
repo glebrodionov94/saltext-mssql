@@ -11,6 +11,11 @@ def __virtual__():
     return __virtualname__
 
 
+def _state(*args, **kwargs):
+    report = _reconcile(*args, **kwargs)
+    return {key: report[key] for key in ("name", "result", "changes", "comment")}
+
+
 def present(name, instance_name="MSSQLSERVER", recovery_model=None,
             compatibility_level=None, collation=None, owner=None):
     """Preview requested properties, then apply and verify only differences.
@@ -25,7 +30,7 @@ def present(name, instance_name="MSSQLSERVER", recovery_model=None,
             - compatibility_level: 150
             - recovery_model: SIMPLE
     """
-    return _reconcile(
+    return _state(
         __salt__, name, mode="present", instance_name=instance_name,
         recovery_model=recovery_model, compatibility_level=compatibility_level,
         collation=collation, owner=owner, test=__opts__.get("test", False),
@@ -44,7 +49,7 @@ def absent(name, instance_name="MSSQLSERVER", allow_drop=False):
           win_mssql_database.absent:
             - allow_drop: false
     """
-    return _reconcile(
+    return _state(
         __salt__, name, mode="drop", instance_name=instance_name,
         allow_drop=allow_drop, test=__opts__.get("test", False),
     )

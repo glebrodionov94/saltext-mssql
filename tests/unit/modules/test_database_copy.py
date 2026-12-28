@@ -27,3 +27,23 @@ def test_changed_media_is_not_deleted(tmp_path):
     assert path.read_bytes() == b"new"
     copying._cleanup(path, path.stat())
     assert not path.exists()
+
+
+def test_copy_recheck_failure_is_not_preview(monkeypatch):
+    from unittest.mock import Mock
+    from saltext.mssql.utils import _database_copy as copying
+
+    monkeypatch.setattr(db, "__pillar__", {}, raising=False)
+    monkeypatch.setattr(copying._connection, "connect", Mock())
+    defaults = dict(is_clustered=0, backup_dir="D:/Backup", data_dir="D:/Data", log_dir="D:/Log")
+    monkeypatch.setattr(copying, "_query", Mock(return_value=[defaults]))
+    monkeypatch.setattr(copying, "_files", Mock(return_value={}))
+    monkeypatch.setattr(copying._media, "inputs", Mock())
+    monkeypatch.setattr(copying._media, "preflight", Mock(side_effect=[1, 2]))
+    monkeypatch.setattr(copying._media, "apply", Mock())
+    monkeypatch.setattr(copying._restore, "inputs", Mock(return_value=([], {})))
+    monkeypatch.setattr(copying._restore, "_vacant", Mock())
+    result = db.copy("Sales", "SalesCopy", confirm=True)
+    assert result["result"] is False and result["phase"] == "recheck"
+    assert result["mode"] == "apply" and not result["uncertain"]
+    copying._media.apply.assert_not_called()

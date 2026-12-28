@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from saltext.mssql.utils import _connection, _media, _restore, _storage
+from saltext.mssql.utils._database import progress
 from saltext.mssql.utils._restore import Refusal, _name, _path, _query, require
 
 
@@ -61,7 +62,7 @@ def _cleanup(path, stamp):
 
 
 def run(pillar, source, destination, instance, data, log, overwrite, timeout, confirm, test):
-    result = dict(result=False, changes={}, phase="input")
+    result = dict(result=False, changes={}, **progress(test, "input"))
     work = dict(plan=[], verified_media=[], completed_steps=[])
     try:
         require(
@@ -123,7 +124,9 @@ def run(pillar, source, destination, instance, data, log, overwrite, timeout, co
                 return dict(
                     result, result=True, comment="Copy planned; no files or database created"
                 )
+            result["phase"] = "recheck"
             require(_media.preflight(conn, plan) == identity, "Source changed")
+            result.update(phase="backup", uncertain=True)
             stamp = _media.apply(conn, plan, work)
             headers = _restore.preflight(conn, work, destination, source, media, move, None)
             require(
@@ -152,7 +155,7 @@ def run(pillar, source, destination, instance, data, log, overwrite, timeout, co
             _cleanup(path, stamp)
             work["changed"] = False
             work["phase"] = "close"
-        result.update(result=True, phase="complete", comment="Independent database copy created")
+        result.update(result=True, uncertain=False, phase="complete", comment="Independent database copy created")
     except (Refusal, _storage.Refusal) as exc:
         result["comment"] = str(exc)
     except Exception:

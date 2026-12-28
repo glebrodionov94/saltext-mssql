@@ -172,5 +172,38 @@ def test_error_after_possible_commit_is_not_success(catalog):
     cursor.execute.side_effect = fail
     result = mod.manage({"tempdev": {"growth_mb": 2}}, confirm=True)
     assert result["result"] is False and "secret" not in str(result)
+    assert result["uncertain"] and result["observed"]["tempdev"]["growth_mb"]["new"] == 2
     assert result["changes"]["tempdev"]["growth_mb"]["new"] == 2
     assert len(writes) == 1
+
+
+def test_reusable_tempdb(catalog):
+    rows, _, writes, _ = catalog
+    rows[0].update(growth=0)
+    rows[1].update(configured=1023)
+    inventory = mod.info()
+    assert inventory["settings"] == {"files": {"tempdev": {"size_mb": 8}}}
+    assert type(inventory["settings"]["files"]["tempdev"]["size_mb"]) is int
+    assert inventory["omitted"]["templog"]["growth_mb"] == "percent"
+    preview = mod.manage(**inventory["settings"], test=True)
+    assert preview["result"] and not preview["changes"] and not writes
+    assert preview["phase"] == "noop" and preview["mode"] == "preview"
+
+
+def test_state_reports_only_confirmed_prefix(monkeypatch):
+    from saltext.mssql.states import win_mssql_tempdb_mod as state
+
+    confirmed = {"size_mb": {"old": 8, "new": 32}}
+    observed = {"growth_mb": {"old": 1, "new": 2}}
+    report = {"result": False, "uncertain": True, "comment": "credential-secret",
+              "observed": {"tempdev": observed}, "changes": {"tempdev": {**confirmed, **observed}}}
+    monkeypatch.setattr(state, "__opts__", {"test": False}, raising=False)
+    monkeypatch.setattr(state, "__salt__", {"win_mssql_tempdb.manage": lambda **kw: report}, raising=False)
+    ret = state.managed("label", {"tempdev": {"size_mb": 32, "growth_mb": 2}})
+    assert ret["result"] is False and ret["changes"] == {"tempdev": confirmed}
+    assert "credential-secret" not in str(ret) and "growth_mb" in report["changes"]["tempdev"]
+
+
+def test_unknown_growth_mode_not_exported(catalog):
+    catalog[0][0]["is_percent_growth"] = None
+    assert mod.info()["settings"] == {}

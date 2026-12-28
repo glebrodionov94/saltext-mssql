@@ -121,6 +121,7 @@ def test_guarded_transition_and_repeat(catalog, old, new):
     cursor.execute.assert_not_called()
     result = api.manage(**options, confirm=True)
     assert result["result"] is True and result["changes"] == plan["changes"]
+    assert result["phase"] == "complete" and not result["uncertain"]
     assert query.call_count == 3
     assert connect.return_value.timeout == 30
     repeat = api.manage(**options, confirm=True)
@@ -147,6 +148,7 @@ def test_failure_on_unverified_recovery(catalog, drift):
     query.side_effect = [{"rows": [before]}, {"rows": rows}]
     result = api.manage(current["name"], "ONLINE", confirm=True)
     assert result["result"] is False and result["changes"] == {}
+    assert result["phase"] == "verify" and result["uncertain"]
     assert "verify" in result["comment"].lower()
     cursor.execute.assert_called_once()
     assert query.call_count == 2

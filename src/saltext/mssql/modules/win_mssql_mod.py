@@ -180,7 +180,7 @@ def _server_info(instance_name, pillar, drivers=None):
 _DATABASE_COLUMNS = """
     d.name, d.state_desc AS state, d.recovery_model_desc AS recovery_model,
     d.compatibility_level, d.collation_name, d.user_access_desc AS user_access,
-    d.is_read_only, d.create_date, d.database_id,
+    d.is_read_only, d.create_date, d.database_id, CAST(r.database_guid AS varchar(36)) AS database_guid,
     CASE WHEN d.owner_sid IS NOT NULL THEN SUSER_SNAME(d.owner_sid) END AS owner
 """
 _FILE_FIELDS = ("logical_name", "file_type", "physical_name", "size_mb", "growth", "is_percent_growth")
@@ -188,7 +188,7 @@ _FILE_FIELDS = ("logical_name", "file_type", "physical_name", "size_mb", "growth
 
 _DATABASE_FIELDS = {
     "name", "state", "recovery_model", "compatibility_level", "collation_name", "user_access",
-    "is_read_only", "create_date", "database_id", "owner",
+    "is_read_only", "create_date", "database_id", "database_guid", "owner",
 }
 
 
@@ -220,6 +220,7 @@ def _database_rows(instance_name, name, files, system, options, size, backup):
                          OR HAS_PERMS_BY_NAME('master', 'DATABASE', 'CREATE DATABASE') = 1
                          THEN 1 ELSE 0 END AS can_confirm_absence"""
         expected.add("can_confirm_absence")
+    source += " LEFT JOIN sys.database_recovery_status AS r ON r.database_id = d.database_id"
     if options:
         columns += "".join(f", d.{field} AS {key}" for key, field in _INVENTORY_OPTIONS.items())
         expected.update(_INVENTORY_OPTIONS)
@@ -228,7 +229,7 @@ def _database_rows(instance_name, name, files, system, options, size, backup):
         columns += """, r.database_guid AS inventory_guid,
                       h.full_finish, h.differential_finish, h.log_finish"""
         expected.update(("inventory_guid", *_BACKUP_FIELDS))
-        source += """ LEFT JOIN sys.database_recovery_status AS r ON r.database_id = d.database_id
+        source += """
             LEFT JOIN (
                 SELECT database_guid,
                        MAX(CASE WHEN type = 'D' THEN backup_finish_date END) AS full_finish,
@@ -325,7 +326,10 @@ def _database_details(instance_name, files, name=None, *, system=True, options=F
                         raise ValueError
                     databases[-1]["files"].append(file_data)
                 last_file = file_id
+    from saltext.mssql.utils._database import settings
+
     for item in databases:
+        item["settings"] = settings(item)
         if options:
             item["options"] = {key: item.pop(key) for key in _INVENTORY_OPTIONS}
         if backup:

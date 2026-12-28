@@ -42,3 +42,12 @@ Concurrent growth or administration can invalidate verification. On failure,
 An error remains a failure even after matching readback. Inspect all files
 before retrying; an unverified write may have committed. There is no automatic
 retry or rollback. Offline tests do not establish native SQL qualification.
+
+`info.settings.files` maps exact logical names to positive whole MiB values
+accepted by `manage`. The size comes from configured pages, not current usage.
+`omitted` explains excluded values such as percentages, zero and fractional MiB.
+Never round them or submit empty settings. Preview with the same instance and
+`**settings`; inventory alone does not establish write eligibility. On failure,
+`observed` marks the subset of `changes` seen after an exception, not a confirmed
+write. The state excludes these unconfirmed fields from its changes.
+Check `phase` and `uncertain` and inspect the files before retrying.

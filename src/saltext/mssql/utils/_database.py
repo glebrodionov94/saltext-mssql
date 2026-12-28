@@ -1,6 +1,7 @@
 """Shared, loader-independent database lifecycle planning and verification."""
 
 import re
+from uuid import UUID
 
 from saltext.mssql.utils._connection import _local_server
 from saltext.mssql.utils._sql import quote_identifier
@@ -20,11 +21,45 @@ def _identifier(value):
     return quote_identifier(value)
 
 
+def progress(test, phase="preflight", uncertain=False):
+    """Execution metadata; never put diagnostics into a State changes map."""
+    mode = "preview" if test is True else "apply" if test is False else "invalid"
+    return {"mode": mode, "phase": phase, "uncertain": uncertain}
+
+
+def valid_default_group(group, kind, online):
+    """Both storage and database options require the same writable physical target."""
+    return (group["type"] == kind and type(group.get("data_space_id")) is int
+            and group["data_space_id"] > 0 and group["is_read_only"] == 0 and online == 1)
+
+
+def valid_level(value):
+    return type(value) is int and value in range(100, 171, 10)
+
+
+def settings(row):
+    """Lifecycle kwargs only; collation is a create-only assertion on repeat."""
+    result = {}
+    if row["recovery_model"] in ("SIMPLE", "FULL", "BULK_LOGGED"):
+        result["recovery_model"] = row["recovery_model"]
+    if valid_level(row["compatibility_level"]):
+        result["compatibility_level"] = row["compatibility_level"]
+    if re.fullmatch(r"[A-Za-z0-9_]{1,128}", row["collation_name"] or ""):
+        result["collation"] = row["collation_name"]
+    try:
+        _identifier(row["owner"])
+    except _Refusal:
+        pass
+    else:
+        result["owner"] = row["owner"]
+    return result
+
+
 def _level(salt, value, instance):
-    if not re.fullmatch(r"1[0-7]0", str(value)):
+    if not valid_level(value):
         raise _Refusal("compatibility_level must be a discrete level from 100 to 170")
     info = salt["win_mssql.server_info"](instance_name=instance)
-    if info.get("result") is not True:
+    if info.get("result") is not True or "error" in info:
         raise _Refusal("Cannot detect SQL Server version")
     major = int(info["server"]["product_version"].split(".")[0])
     if major not in range(10, 18) or int(value) > major * 10:
@@ -34,7 +69,7 @@ def _level(salt, value, instance):
 
 def _read(salt, name, instance):
     info = salt["win_mssql.database_info"](name, instance_name=instance, include_files=False)
-    if info.get("result") is not True:
+    if info.get("result") is not True or "error" in info:
         raise _Refusal("Unable to inspect database")
     db = info.get("database")
     if info.get("exists") is False and not db:
@@ -49,7 +84,7 @@ def _read(salt, name, instance):
 
 
 def _same(before, after):
-    if after is None or any(before[k] != after[k] for k in ("database_id", "create_date")):
+    if after is None or any(before[k] != after[k] for k in ("database_id", "create_date", "database_guid")):
         raise _Refusal("Database identity changed; inspect before retrying")
 
 
@@ -67,16 +102,46 @@ def _plan(name, db, desired):
     return changes
 
 
-def _execute(salt, statement, instance):
-    result = salt["win_mssql.execute"](statement, instance_name=instance, confirm=True)
-    if result.get("result") is not True:
+def _identity(db):
+    guid = db.get("database_guid")
+    try:
+        parsed = UUID(guid) if isinstance(guid, str) else None
+    except ValueError:
+        parsed = None
+    if not parsed or not parsed.int or str(parsed) != guid.lower():
+        raise _Refusal("Cannot verify database GUID")
+    return [db["name"], db["database_id"], db["create_date"], guid]
+
+
+def _execute(salt, statement, instance, db=None):
+    # Session-owned in master: independent autocommit batches, never retry.
+    # Administrators outside this protocol still require an exclusive window.
+    parameters = None
+    if db is not None:
+        parameters = _identity(db)
+        statement = """
+DECLARE @rc int;
+EXEC @rc = sys.sp_getapplock @Resource=N'saltext.mssql.lifecycle',
+    @LockMode='Exclusive', @LockOwner='Session', @LockTimeout=0;
+IF @rc IS NULL OR @rc < 0 THROW 51000, 'Database lifecycle busy', 1;
+IF NOT EXISTS (
+    SELECT 1 FROM sys.databases d
+    JOIN sys.database_recovery_status r ON r.database_id = d.database_id
+    WHERE d.name COLLATE Latin1_General_100_BIN2 = ? AND d.database_id = ?
+      AND d.create_date = CONVERT(datetime, CONVERT(datetime2(6), ?, 126))
+      AND r.database_guid = CONVERT(uniqueidentifier, ?)
+) THROW 51000, 'Database identity changed', 1;
+-- verified target
+""" + statement + ";\nEXEC sys.sp_releaseapplock @Resource=N'saltext.mssql.lifecycle', @LockOwner='Session';"
+    result = salt["win_mssql.execute"](statement, parameters=parameters, instance_name=instance, confirm=True)
+    if result.get("result") is not True or "error" in result:
         raise _Refusal("Database modification failed; inspect before retrying")
 
 
 def reconcile(salt, name, *, mode, instance_name="MSSQLSERVER", recovery_model=None,
               compatibility_level=None, collation=None, owner=None, allow_drop=False, test=False):
     """Plan or apply one lifecycle request, reporting verified progress only on apply."""
-    ret = {"name": name, "result": True, "changes": {}, "comment": ""}
+    ret = {**progress(test), "name": name, "result": True, "changes": {}, "comment": ""}
     try:
         if type(test) is not bool or type(allow_drop) is not bool:
             raise _Refusal("test and allow_drop must be literal booleans")
@@ -113,6 +178,7 @@ def reconcile(salt, name, *, mode, instance_name="MSSQLSERVER", recovery_model=N
         if mode == "drop":
             if db is None and name.casefold() not in _SYSTEM:
                 ret["comment"] = "Database is already absent"
+                ret["phase"] = "noop"
                 return ret
             if not allow_drop:
                 raise _Refusal("Dropping a database is destructive. Set allow_drop=True explicitly.")
@@ -122,14 +188,17 @@ def reconcile(salt, name, *, mode, instance_name="MSSQLSERVER", recovery_model=N
             plan = _plan(name, db, desired)
             if not plan:
                 ret["comment"] = "Database is already in the desired state"
+                ret["phase"] = "noop"
                 return ret
             if mode == "create" and db is not None:
                 raise _Refusal("Existing database differs; create cannot alter it")
             action = "created" if db is None else "updated"
         if name.casefold() in _SYSTEM or (db and db["database_id"] in _SYSTEM_IDS):
             raise _Refusal("System databases are protected")
+        if db is not None:
+            _identity(db)
         if test:
-            ret.update(result=None, changes=plan, comment=f"Database would be {action}")
+            ret.update(phase="preview", result=None, changes=plan, comment=f"Database would be {action}")
             return ret
 
         # Recheck at the write boundary. Separate provider calls are not atomic.
@@ -139,17 +208,22 @@ def reconcile(salt, name, *, mode, instance_name="MSSQLSERVER", recovery_model=N
         elif current is not None:
             raise _Refusal("Database appeared before creation; inspect before retrying")
         if mode == "drop":
-            _execute(salt, f"DROP DATABASE {identifier}", instance_name)
+            ret.update(phase="write", uncertain=True)
+            _execute(salt, f"DROP DATABASE {identifier}", instance_name, current)
+            ret["phase"] = "verify"
             if _read(salt, name, instance_name) is not None:
                 raise _Refusal("Cannot verify database removal")
-            ret.update(changes=plan, comment="Dropped database")
+            ret.update(phase="complete", uncertain=False, changes=plan, comment="Dropped database")
             return ret
         if current is None:
             suffix = f" COLLATE {collation}" if collation else ""
+            ret.update(phase="write", uncertain=True)
             _execute(salt, f"CREATE DATABASE {identifier}{suffix}", instance_name)
+            ret["phase"] = "verify"
             current = _read(salt, name, instance_name)
             if current is None or current["database_id"] in _SYSTEM_IDS:
                 raise _Refusal("Cannot verify database creation")
+            ret.update(phase="recheck", uncertain=False)
             ret["changes"]["created"] = name
             if collation and current.get("collation_name") == collation:
                 ret["changes"]["collation"] = plan["collation"]
@@ -159,16 +233,19 @@ def reconcile(salt, name, *, mode, instance_name="MSSQLSERVER", recovery_model=N
             change = _plan(name, current, desired).get(key)
             if not change:
                 continue
-            _execute(salt, statement, instance_name)
+            ret.update(phase="write", uncertain=True)
+            _execute(salt, statement, instance_name, current)
+            ret["phase"] = "verify"
             after = _read(salt, name, instance_name)
             _same(current, after)
             if after.get(key) != change["new"]:
                 raise _Refusal(f"Cannot verify {key}")
+            ret.update(phase="recheck", uncertain=False)
             ret["changes"][key] = change
             current = after
         if _plan(name, current, desired):
             raise _Refusal("Database properties still differ")
-        ret["comment"] = "Verified database"
+        ret.update(phase="complete", comment="Verified database")
     except _Refusal as exc:
         ret.update(result=False, comment=str(exc))
     except Exception:

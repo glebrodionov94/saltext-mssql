@@ -105,3 +105,19 @@ def test_delegate_and_preserve_result(salt, reconcile, mode, preview, outcome):
     else:
         assert result is expected
     reconcile.assert_called_once_with(salt, "Sales", mode=mode, instance_name="ERP", test=preview, **options)
+
+
+def test_lookup_never_relays_provider_diagnostics(salt):
+    for result in (True, False):
+        salt["win_mssql.database_info"].return_value = dict(result=result, error="credential-secret", exists=False)
+        reply = api.info("Lab")
+        assert reply["result"] is False and "credential-secret" not in str(reply)
+
+
+def test_database_phase_and_uncertainty(salt):
+    salt["win_mssql.database_info"].return_value = {"result": True, "exists": False}
+    salt["win_mssql.execute"] = Mock(return_value={"result": True})
+    assert api.create("Lab", test=True)["phase"] == "preview"
+    ret = api.create("Lab", confirm=True)
+    assert ret["result"] is False and ret["phase"] == "verify" and ret["uncertain"]
+    salt["win_mssql.execute"].assert_called_once()

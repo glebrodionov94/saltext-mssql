@@ -4,6 +4,7 @@ from contextlib import closing
 
 from saltext.mssql.utils import _database_options as _options
 from saltext.mssql.utils._connection import connect
+from saltext.mssql.utils._database import progress as _progress
 from saltext.mssql.utils._platform import is_windows
 
 __virtualname__ = "win_mssql_database_options"
@@ -17,6 +18,7 @@ def __virtual__():
 
 def info(name, instance_name="MSSQLSERVER"):
     """Return database metadata, compatibility_levels and properties on a supported build.
+    Pass nonempty settings to manage; omitted explains excluded properties.
 
     CLI Example:
 
@@ -28,7 +30,8 @@ def info(name, instance_name="MSSQLSERVER"):
         _options.ident(name)
         with closing(connect(instance_name, __pillar__, 15, name)) as conn:
             conn.timeout = 30
-            return {"result": True, **_options.snapshot(conn, name, instance_name)}
+            current = _options.snapshot(conn, name, instance_name)
+            return {"result": True, **current, **_options.projection(current)}
     except _options.Refusal as exc:
         return {"result": False, "error": str(exc)}
     except Exception:
@@ -59,10 +62,11 @@ def manage(name, properties, instance_name="MSSQLSERVER", test=True, confirm=Fal
 
         salt '*' win_mssql_database_options.manage name=Lab properties='{"maxdop":2}' instance_name=MSSQLSERVER test=True
     """
+    status = _progress(test)
     changes = {}
     if type(test) is not bool or type(confirm) is not bool or (not test and not confirm):
         return {
-            "result": False,
+            **status, "result": False,
             "changes": {},
             "error": "Apply requires test=False and confirm=True",
         }
@@ -77,7 +81,8 @@ def manage(name, properties, instance_name="MSSQLSERVER", test=True, confirm=Fal
             if test:
                 if todo:
                     _options.require_idle(conn, before["database"])
-                return {"result": True, "changes": {key: diff for key, diff, _ in todo}}
+                return {**_progress(test, "preview" if todo else "noop"),
+                        "result": True, "changes": {key: diff for key, diff, _ in todo}}
             for index, (step, diff, sql) in enumerate(todo):
                 params = _options.require_idle(conn, before["database"])
                 current = _options.snapshot(conn, name, instance_name)
@@ -87,7 +92,9 @@ def manage(name, properties, instance_name="MSSQLSERVER", test=True, confirm=Fal
                     or _options.plan(current, properties) != todo[index:]
                 ):
                     raise _options.Refusal(f"Plan changed before {step}; inspect database options")
+                status.update(phase="write", uncertain=True)
                 _options.alter(conn, params, sql)
+                status["phase"] = "verify"
                 after = _options.snapshot(conn, name, instance_name)
                 if not _same_target(before, after) or after["properties"][step] != diff["new"]:
                     raise _options.Refusal(
@@ -98,17 +105,18 @@ def manage(name, properties, instance_name="MSSQLSERVER", test=True, confirm=Fal
                     if observed[step] != targets[step]:
                         raise _options.Refusal(f"Default target changed during {step}")
                 changes[step] = diff
+                status.update(phase="recheck", uncertain=False)
                 if (
                     _options.default_ids(after, properties) != targets
                     or _options.plan(after, properties) != todo[index + 1 :]
                 ):
                     raise _options.Refusal(f"Plan changed after {step}; inspect database options")
-        return {"result": True, "changes": changes}
+        return {**_progress(test, "complete" if changes else "noop"), "result": True, "changes": changes}
     except _options.Refusal as exc:
-        return {"result": False, "changes": changes, "error": str(exc)}
+        return {**status, "result": False, "changes": changes, "error": str(exc)}
     except Exception:
         return {
-            "result": False,
+            **status, "result": False,
             "changes": changes,
             "error": f"Database options failed at {step}; check permissions and verify current values",
         }

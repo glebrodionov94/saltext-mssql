@@ -5,7 +5,7 @@ import pytest
 from saltext.mssql.states import win_mssql_database_mod as state
 
 
-IDENTITY = {"name": "Lab", "database_id": 5, "create_date": "2025-01-01T00:00:00"}
+IDENTITY = {"name": "Lab", "database_id": 5, "database_guid": "11111111-2222-3333-4444-555555555555", "create_date": "2025-01-01T00:00:00"}
 
 
 @pytest.fixture
@@ -16,7 +16,7 @@ def lab(monkeypatch):
         return {"result": True, "exists": bool(db), "database": db.copy()}
 
     def write(sql, **kwargs):
-        calls.append(sql)
+        calls.append(sql.split("-- verified target\n")[-1].split(";\nEXEC sys.sp_releaseapplock")[0])
         if sql.startswith("CREATE"):
             db.update(IDENTITY, owner="old", recovery_model="FULL", compatibility_level=150, collation_name="CI")
         elif "SET RECOVERY" in sql:
@@ -33,7 +33,7 @@ def lab(monkeypatch):
     return db, calls
 
 
-@pytest.mark.parametrize("level", [105, 149, 160, 170, 150.1, True])
+@pytest.mark.parametrize("level", ["150", 105, 149, 160, 170, 150.1, True])
 @pytest.mark.parametrize("exists", [True, False])
 def test_invalid_level(lab, level, exists):
     db, calls = lab
