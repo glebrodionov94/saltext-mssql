@@ -1,7 +1,6 @@
 """Local SQL client aliases, default directories and persistent service trace flags."""
 
 import ntpath
-import re
 from contextlib import closing
 
 from saltext.mssql.utils import _instance_registry as _registry
@@ -75,30 +74,6 @@ def _failure(exc):
     else:
         message = "Cannot verify local SQL configuration; inspect before retrying or restarting"
     return {"result": False, "changes": {}, "error": message}
-
-
-def _alias_settings(values):
-    if not values or not all(values.values()) or len({v.casefold() for v in values.values()}) != 1:
-        return None
-    value = next(iter(values.values()))
-    tcp = re.fullmatch(r"DBMSSOCN,([^,]+)(?:,([1-9][0-9]{0,4}))?", value, re.I)
-    pipe = re.fullmatch(r"DBNMPNTW,\\\\([^\\]+)\\PIPE\\(?:MSSQL\$([^\\]+)\\)?sql\\query", value, re.I)
-    if tcp:
-        server, port = tcp.groups()
-        settings = dict(server_name=server, protocol="TCP", tcp_port=int(port) if port else None,
-                        use_dynamic_tcp_port=port is None)
-    elif pipe:
-        host, instance = pipe.groups()
-        server = host + "\\" + instance if instance else host
-        settings = dict(server_name=server, protocol="NP", tcp_port=None, use_dynamic_tcp_port=False)
-    else:
-        return None
-    try:
-        if _registry.alias_target(**settings).casefold() == value.casefold():
-            return {k: v for k, v in settings.items() if v is not None}
-    except ValueError:
-        pass
-    return None
 
 
 def alias_info(name, include_settings=False):

@@ -163,7 +163,7 @@ def _details(item):
     server = {"product_version": version, "edition": edition}
     status = _probe(_service, item.get("service_name")) or "unavailable"
     return {**item, **server, "build": version, "components": components, "endpoints": endpoints,
-            "ip_all": {"tcp_port": endpoints["TcpPort"], "dynamic_ports": endpoints["TcpDynamicPorts"]},
+            "ip_all": {"tcp_port": endpoints["tcp_port"], "dynamic_ports": endpoints["tcp_dynamic_ports"]},
             "state": {"starting": "start_pending", "stopping": "stop_pending"}.get(status, status),
             "service_state": status,
             **s3_capability(server)}
