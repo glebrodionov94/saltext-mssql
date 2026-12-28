@@ -17,7 +17,11 @@ def catalog(monkeypatch):
     read.__iter__.side_effect = lambda: iter([tuple(row.values())])
     read.nextset.return_value = write.nextset.return_value = False
     write.rowcount = -1
-    conn.cursor.side_effect = [read, write]
+    header = MagicMock()
+    header.description = [("Position",)]
+    header.__iter__.side_effect = lambda: iter([(1,)])
+    header.nextset.return_value = False
+    conn.cursor.side_effect = [read, header, write]
     monkeypatch.setattr(backup, "__pillar__", {}, raising=False)
     monkeypatch.setattr(backup, "connect", lambda *_: conn)
     return row, conn, read, write
@@ -111,3 +115,43 @@ def test_deferred_catalog_error_is_private(catalog, caplog):
     assert "Sentinel" not in repr(result) + caplog.text
     write.execute.assert_not_called()
     conn.close.assert_called_once()
+
+@pytest.mark.parametrize("verify", [True, False])
+@pytest.mark.parametrize("position", [None, 2, 3])
+def test_select_set(catalog, monkeypatch, verify, position):
+    row, conn, read, write = catalog
+    conn.cursor.side_effect = [write] if verify else [read, write]
+    query = backup._restore._query
+
+    def headers(conn, sql, *args):
+        if sql.startswith("RESTORE HEADERONLY"):
+            return [{"Position": n, "BackupSetGUID": f"00000000-0000-0000-0000-{n:012d}"}
+                    for n in (1, 2)]
+        return query(conn, sql, *args)
+
+    monkeypatch.setattr(backup._restore, "_query", headers)
+    opts = {} if position is None else {"position": position}
+    result = (backup.verify_backup("C:/lab.bak", **opts) if verify else
+              backup.restore_database("Lab", "C:/lab.bak", confirm=True, replace=True, **opts))
+    if position == 2:
+        assert result["result"] is True
+        assert "FILE = 2" in write.execute.call_args.args[0]
+    else:
+        assert result["result"] is False
+        write.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("options", [{"timeout": True}, {"timeout": -1}, {"timeout": "1"},
+                                     {"stats": 101}, {"stats": False}, {"position": 0},
+                                     {"restore_type": "log", "stop_at": ""}])
+def test_invalid_options(catalog, options):
+    _, conn, _, _ = catalog
+    assert not backup.restore_database("Lab", "C:/lab.bak", confirm=True, **options)["result"]
+    if not {"stats", "restore_type"}.intersection(options):
+        assert not backup.verify_backup("C:/lab.bak", **options)["result"]
+    conn.cursor.assert_not_called()
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+def test_invalid_database_not_reflected(confirm):
+    assert backup.restore_database({"secret": "marker"}, "C:/lab.bak", confirm=confirm)["database"] is None

@@ -2,10 +2,10 @@
 
 import re
 from contextlib import closing
-from urllib.parse import urlsplit
 
 from saltext.mssql.modules import win_mssql_agent_mod as _agent
 from saltext.mssql.utils import _agent_plans as _plans
+from saltext.mssql.utils import _restore
 from saltext.mssql.utils._connection import connect
 from saltext.mssql.utils._platform import is_windows
 from saltext.mssql.utils._sql import quote_identifier
@@ -34,15 +34,17 @@ def _command(database, destination, backup_type, copy_only, recovery, instance):
     if backup_type == "differential" and copy_only:
         raise ValueError("Differential backups cannot be copy-only")
     if destination.startswith("s3://"):
-        url = urlsplit(destination)
-        if (not re.fullmatch(r"s3://[A-Za-z0-9.-]+(?::[0-9]+)?/[a-z0-9.-]{3,63}/[\w./-]+",
-                             destination, re.ASCII) or url.port == 0):
-            raise ValueError("Require a credential-free SQL-native S3 prefix")
+        try:
+            _restore._url(destination)
+            _restore._url(destination + "-" + "0" * 36 + ".bak")
+            _restore.s3_root("/".join(destination.split("/", 4)[:4]))
+        except _restore.Refusal:
+            raise ValueError("Require a credential-free SQL-native S3 prefix") from None
         caps = __salt__["win_mssql_backup.capabilities"](instance)
         if caps.get("result") is not True or caps.get("s3_backup_supported") is not True:
             raise ValueError("Native S3 unsupported")
         device = "URL"
-        parts = url.path[1:].split("/")
+        parts = destination.split("/")[3:]
     else:
         if not re.fullmatch(r"[A-Za-z]:\\[\w. \\-]+", destination):
             raise ValueError("Require a local drive and backup prefix")
@@ -97,6 +99,8 @@ def _check_command(conn, step, instance):
     )
     if command != expected:
         raise ValueError("Modified backup command")
+    return dict(database=database.replace("]]", "]"), destination=prefix, backup_type=kind,
+                copy_only=options.endswith(", COPY_ONLY;"))
 
 
 def _owned(conn, name):
@@ -143,6 +147,75 @@ def _owned(conn, name):
     return job, marker, current, step
 
 
+def _calendar_settings(row):
+    """Decode only reproducible Agent values; reject unknown codes or mask bits."""
+    def clock(value):
+        raw = f"{value:06d}"
+        return f"{raw[:2]}:{raw[2:4]}:{raw[4:]}"
+
+    kind = {1: "once", 4: "daily", 8: "weekly", 16: "monthly", 32: "monthly_relative"}[row["freq_type"]]
+    fields = dict(frequency=kind, start_time=clock(row["active_start_time"]),
+                  every=None, weekdays=None, start_date=None, day=None, occurrence=None,
+                  subday=None, subday_interval=None, end_time=None)
+    if "active_start_date" in row:
+        date = f"{row['active_start_date']:08d}"
+        fields["start_date"] = f"{date[:4]}-{date[4:6]}-{date[6:]}"
+    interval = row["freq_interval"]
+    if kind != "once":
+        fields["every"] = interval if kind == "daily" else row["freq_recurrence_factor"]
+        if "active_end_time" in row:
+            fields["end_time"] = clock(row["active_end_time"])
+    if kind == "weekly":
+        fields["weekdays"] = [day for day, bit in _plans._DAYS.items() if interval & bit]
+    elif kind == "monthly":
+        fields["day"] = interval
+    elif kind == "monthly_relative":
+        fields["day"] = {v: k for k, v in _plans._RELATIVE_DAYS.items()}[interval]
+        fields["occurrence"] = {v: k for k, v in _plans._OCCURRENCES.items()}[row["freq_relative_interval"]]
+    unit = row["freq_subday_type"]
+    if unit != 1:
+        fields["subday"] = {v[0]: k for k, v in _plans._SUBDAY.items()}[unit]
+        fields["subday_interval"] = row["freq_subday_interval"]
+    encoded = _plans._frequency(**fields)
+    if (type(row["enabled"]) is not bool
+            or any(type(row[k]) is not int or row[k] != value for k, value in encoded.items())):
+        raise ValueError("Unrepresentable schedule")
+    return dict(enabled=row["enabled"], **{k: v for k, v in fields.items() if v is not None})
+
+
+def info(name, instance_name="MSSQLSERVER"):
+    """Read an owned backup policy and its private calendar without exposing SQL.
+
+    Reuse settings with manage and non-null schedule_settings with manage_schedule.
+    Missing policy returns exists=False. Foreign or modified steps fail closed.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt-call --local win_mssql_backup_policy.info name=night
+    """
+    try:
+        with closing(connect(instance_name, __pillar__, 10, "msdb")) as conn:
+            _agent._capabilities(conn)
+            job, _, current, step = _owned(conn, name)
+            if not current:
+                return dict(result=True, exists=False, settings=None, schedule_settings=None)
+            if current["local_target"] != 1 or type(current["enabled"]) is not bool:
+                raise ValueError("Invalid local job")
+            settings = _check_command(conn, step, instance_name)
+            settings["enabled"] = current["enabled"]
+            calendar = None
+            link = _link(conn, job)
+            if link:
+                row = _plans._schedule(conn, job + " calendar")
+                _check_link(link, row, current)
+                calendar = _calendar_settings(row)
+            return dict(result=True, exists=True, settings=settings, schedule_settings=calendar)
+    except Exception:
+        return dict(result=False, error="Cannot verify owned backup policy and calendar")
+
+
 def _merge(plan, key, part):
     if part.changes:
         plan.changes[key] = part.changes
@@ -171,7 +244,7 @@ def _check_link(link, schedule, current, *, detaching=False):
 
 
 def _policy(conn, ensure, name, database, destination, backup_type, copy_only, enabled, instance_name):
-    job, marker, current, _ = _owned(conn, name)
+    job, marker, current, step = _owned(conn, name)
     plan = _plans.Plan(None)
     if ensure == "absent":
         if current and _link(conn, job):
@@ -188,6 +261,16 @@ def _policy(conn, ensure, name, database, destination, backup_type, copy_only, e
     _merge(plan, "job", _plans.job(conn, ensure, job, enabled=enabled, description=marker))
     _merge(plan, "step", _plans.step(conn, ensure, job, _STEP, command=command,
                                     **_STEP_FIELDS))
+    if "command" in plan.changes.get("step", {}):
+        try:
+            old = _check_command(conn, step, instance_name) if step else {}
+        except ValueError:
+            # Keep the opaque command change for modified or unrecognized SQL.
+            return plan
+        for key, value in dict(database=database, destination=destination,
+                               backup_type=backup_type, copy_only=copy_only).items():
+            if old.get(key) != value:
+                plan.changes["step"][key] = dict(old=old.get(key), new=value)
     return plan
 
 
@@ -223,14 +306,41 @@ def _calendar(conn, ensure, name, fields, instance_name, before_detach=None):
     return plan
 
 
+def _apply(conn, plan, planner, ensure, options):
+    phase = "statement"
+    try:
+        for proc, params in plan.calls:
+            _agent._execute(conn, proc, params)
+        phase = "verification"
+        after = planner(conn, ensure, **options)
+        if after.changes or after.pending or plan.attachment_schedule_id != after.attachment_schedule_id:
+            raise RuntimeError("Backup verification failed")
+        phase = "commit"
+        conn.commit()
+    except Exception:
+        failed = phase
+        try:
+            conn.rollback()
+        except Exception:
+            phase = "rollback"
+        unknown = phase in ("commit", "rollback")
+        return dict(result=False, changes={}, phase=phase, failed_phase=failed,
+                    committed=False, outcome_unknown=unknown,
+                    error=("Backup transaction uncertain; inspect catalog before retry" if unknown
+                           else "Backup transaction failed and rolled back"))
+    return dict(result=True, changes=plan.changes, phase="commit", committed=True,
+                outcome_unknown=False, comment="Backup configuration verified")
+
+
 def _run(planner, instance, ensure, confirm, test, **options):
-    if (ensure not in ("present", "absent") or not isinstance(test, bool)
+    if (ensure not in ("present", "absent") or type(test) is not bool or type(confirm) is not bool
             or (not test and confirm is not True)):
         return {"result": False, "error": "Use present/absent and test=True or confirm=True"}
     try:
         connection = connect(instance, __pillar__, 10, "msdb")
     except Exception:
         return {"result": False, "error": "Unsupported or unavailable SQL Server Agent connection"}
+    outcome = None
     try:
         with closing(connection) as conn:
             try:
@@ -252,16 +362,23 @@ def _run(planner, instance, ensure, confirm, test, **options):
                 _agent._check_write(conn, proc, caps)
             if test:
                 return {"result": None, "changes": plan.changes,
+                        "parent_missing": bool(plan.pending),
                         "comment": plan.pending or "Would change backup configuration"}
             if plan.pending:
-                return {"result": False, "error": plan.pending}
+                return {"result": False, "error": plan.pending, "parent_missing": True}
             # Verify private deletion or shared preservation, not just detachment.
             if planner is _calendar and ensure == "absent":
                 options["before_detach"] = plan.current
-            _agent._apply_plan(conn, plan, planner, ensure, options)
-            return {"result": True, "changes": plan.changes, "comment": "Backup configuration verified"}
+            outcome = _apply(conn, plan, planner, ensure, options)
+            return outcome
     except Exception:
-        return {"result": False, "error": "Backup configuration rejected; check ownership, database, target and permissions"}
+        if outcome is not None:
+            if outcome["committed"]:
+                return dict(outcome, result=False, phase="close",
+                            error="Backup configuration committed but connection cleanup failed")
+            return dict(outcome, cleanup_failed=True)
+        return dict(result=False, phase="plan", changes={}, committed=False, outcome_unknown=False,
+                    error="Backup configuration rejected; check ownership, database, target and permissions")
 
 
 def manage(name, database=None, destination=None, backup_type="full", copy_only=False,
@@ -269,6 +386,8 @@ def manage(name, database=None, destination=None, backup_type="full", copy_only=
     """
     Return a preview or verified job/step changes, never the command. No job is run.
     Specify a local or native S3 prefix. Changes require confirm=True.
+    Check outcome_unknown on commit or rollback failure before retrying.
+    A close failure with committed=True retains the verified changes.
 
     CLI Example:
 
@@ -287,7 +406,8 @@ def manage_schedule(name, frequency=None, start_time=None, enabled=True, every=N
                     ensure="present", confirm=False, test=False):
     """
     Return planned or verified calendar changes for an owned policy. Never update
-    a shared schedule. Changes require confirm=True.
+    a shared schedule. Changes require confirm=True. A missing policy is
+    signaled by parent_missing. Inspect outcome_unknown on transaction failure.
 
     CLI Example:
 

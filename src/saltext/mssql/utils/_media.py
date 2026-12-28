@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import re
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
@@ -15,16 +14,12 @@ from saltext.mssql.utils._restore import _literal
 from saltext.mssql.utils._restore import _name
 from saltext.mssql.utils._restore import _path
 from saltext.mssql.utils._restore import _query
-from saltext.mssql.utils._restore import require
+from saltext.mssql.utils._restore import require, vacant_probe, validate_connection
 from saltext.mssql.utils._sql import quote_identifier
 
 
 def inputs(name, destination, description, retention_days, instance, timeout):
-    require(
-        isinstance(instance, str) and re.fullmatch(r"[A-Za-z0-9_$#]{1,16}", instance),
-        "Invalid local instance",
-    )
-    require(type(timeout) is int and 1 <= timeout <= 86400, "Invalid statement timeout")
+    validate_connection(instance, timeout)
     require(
         _name(name) and name.casefold() not in {"master", "msdb", "model", "tempdb"},
         "Expected a user database",
@@ -104,14 +99,7 @@ def preflight(conn, plan):
     """,
         (path, path),
     )
-    flags = ("file_exists", "file_is_a_directory", "parent_directory_exists")
-    require(
-        type(probe["used"]) is int
-        and all(type(probe[key]) in (bool, int) for key in flags)
-        and probe["file_exists"] == probe["file_is_a_directory"] == probe["used"] == 0
-        and probe["parent_directory_exists"] == 1,
-        "Destination unavailable to SQL Server",
-    )
+    require(vacant_probe(probe), "Destination unavailable to SQL Server")
     return hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
 
 

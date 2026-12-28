@@ -1,11 +1,13 @@
 """Internal native restore planning; never round numeric(25,0) LSNs to floats."""
 
+import platform
 import re
 from contextlib import closing
 from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
+from saltext.mssql.utils import _connection, _storage
 from saltext.mssql.utils._discovery import s3_capability
 from saltext.mssql.utils._sql import quote_identifier
 
@@ -54,6 +56,12 @@ def _path(value):
     return path
 
 
+def s3_root(value):
+    require(isinstance(value, str) and len(value) <= 128 and value.count("/") == 3,
+            "Expected S3 endpoint and bucket")
+    _url(value + "/key")
+
+
 def _url(value):
     match = re.fullmatch(r"s3://([A-Za-z0-9.-]+)(?::([0-9]{1,5}))?/"
                          r"([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])/([A-Za-z0-9._/-]+)", value)
@@ -72,7 +80,10 @@ def _name(value):
 
 
 def validate_connection(instance, timeout):
-    require(_name(instance) and re.fullmatch(r"[\w$-]+", instance), "Invalid local instance")
+    try:
+        _connection._local_server(instance)
+    except ValueError:
+        raise Refusal("Invalid local instance") from None
     require(type(timeout) is int and 0 < timeout <= 86400, "Expected a bounded timeout")
 
 
@@ -107,18 +118,29 @@ def inputs(name, source, media, move, instance, timeout):
     return devices, paths
 
 
+def vacant_probe(probe):
+    flags = ("file_exists", "file_is_a_directory", "parent_directory_exists")
+    return (type(probe["used"]) is int
+            and all(type(probe[key]) in (bool, int) for key in flags)
+            and probe["file_exists"] == probe["file_is_a_directory"] == probe["used"] == 0
+            and probe["parent_directory_exists"] == 1)
+
+
 def _vacant(conn, name, move):
     target, = _query(conn, "SELECT DB_ID(?) AS target_id", (name,))
     require(target["target_id"] is None, "Target database already exists")
     for path in move.values():
+        try:
+            _storage.check_destination(path)
+        except _storage.Refusal as exc:
+            raise Refusal("Occupied or unsafe local MOVE path") from exc
         probe, = _query(conn, """
             SELECT file_exists, file_is_a_directory, parent_directory_exists,
                    (SELECT COUNT(*) FROM sys.master_files
                     WHERE UPPER(REPLACE(physical_name, '/', '\\')) = UPPER(?)) AS used
             FROM sys.dm_os_file_exists(?)
         """, (path, path))
-        require(probe["file_exists"] == probe["file_is_a_directory"] == probe["used"] == 0
-                and probe["parent_directory_exists"] == 1, "Unavailable MOVE path")
+        require(vacant_probe(probe), "Unavailable MOVE path")
 
 
 def _layout(files, move, full):
@@ -184,9 +206,10 @@ def file_inventory(conn, item):
     return files
 
 
-def _header(conn, item):
+def _header(conn, item, *, single=False):
     rows = _query(conn, "RESTORE HEADERONLY " + _from(item))
     require(not item["url"] or len(rows) == 1, "Ambiguous S3 media")
+    require(not single or len(rows) == 1, "Expected one backup set; specify position on disk")
     selected = [row for row in rows if type(row["Position"]) is int
                 and row["Position"] == item["position"]]
     require(len(selected) == 1, "Missing or ambiguous media position")
@@ -325,15 +348,19 @@ def _server(conn):
     info, = _query(conn, """
         SELECT CONVERT(nvarchar(128), SERVERPROPERTY('ProductVersion')) AS product_version,
                CONVERT(nvarchar(128), SERVERPROPERTY('Edition')) AS edition,
+               CONVERT(nvarchar(128), SERVERPROPERTY('ComputerNamePhysicalNetBIOS')) AS physical_host,
                IS_SRVROLEMEMBER('sysadmin') AS admin
     """)
-    require(info["admin"] == 1, "Complete visibility requires a trusted lab sysadmin")
+    require(type(info["admin"]) is int and info["admin"] == 1, "Complete visibility requires a trusted lab sysadmin")
     return info
 
 
 def preflight(conn, report, name, source_database, media, move, stop):
     report.update(phase="metadata", database=name, source_database=source_database)
     info = _server(conn)
+    host = info["physical_host"]
+    require(isinstance(host, str) and host and host.casefold() == platform.node().split(".")[0].casefold(),
+            "MOVE requires SQL Server and Minion on the same host")
     major = int(info["product_version"].partition(".")[0])
     stop_at = stop.isoformat() if stop else None
     evidence = report.get("stop_at_report")

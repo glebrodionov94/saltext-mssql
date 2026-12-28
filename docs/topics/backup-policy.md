@@ -104,3 +104,28 @@ run `win_mssql_backup.verify_backup` on the generated file and test restores.
 проверьте восстановление нужной цепочки, включая базовую полную копию и
 необходимые журналы. Успешный повтор состояния не подтверждает свежесть
 последней копии или возможность восстановления.
+
+## Readback and failure handling
+
+`win_mssql_backup_policy.info name=app-full` returns `exists`, `settings` and
+`schedule_settings`. Pass `settings` unchanged alongside the same `name` and
+`instance_name` to `manage(test=True)`. For a private attached calendar, pass
+`schedule_settings` to `manage_schedule(test=True)`; otherwise it is null.
+Times and dates are SQL Agent local strings, weekdays are named, and the
+reported calendar includes reproducible catalog defaults, not the original
+omissions. No SQL text is exported. A modified step that cannot be reproduced
+exactly fails inspection; reconciliation can still repair an owned step.
+For recognizable commands, `changes.step` includes changed backup parameters
+alongside the opaque command flag. `parent_missing: true` means create the
+policy before applying its calendar.
+
+Native S3 prefixes use the same endpoint, port and bucket rules as credential
+creation. The endpoint/bucket URI must fit 128 characters; the generated URL,
+including the GUID and extension, must fit 259. Copy-only logs are not valid
+inputs for `win_mssql_restore.restore_chain`.
+
+Execution reports `phase` and `outcome_unknown` on transaction errors. A failed
+commit or rollback is not evidence that the catalog was unchanged. Inspect the
+policy before retrying. `committed: true` with `phase: close` means the verified
+transaction committed but cleanup failed. Only confirmed changes are reported
+on failure. No transaction spans the separate policy and calendar operations.

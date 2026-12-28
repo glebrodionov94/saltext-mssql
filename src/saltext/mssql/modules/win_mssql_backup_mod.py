@@ -18,12 +18,40 @@ def __virtual__():
         return False, "win_mssql_backup is supported only on Windows Minions"
     return __virtualname__
 
-def _run(statement, instance_name="MSSQLSERVER", timeout=0, restore_target=None):
+def _limits(timeout, stats=0, position=None):
+    if type(stats) is not int or not 0 <= stats <= 100:
+        raise _MediaRefusal("stats must be an integer from 0 to 100")
+    if type(timeout) is not int or not 0 <= timeout <= 86400:
+        raise _MediaRefusal("timeout must be an integer from 0 to 86400")
+    if position is not None and (type(position) is not int or not 1 <= position <= 32767):
+        raise _MediaRefusal("position must be an integer from 1 to 32767")
+
+
+def _selection(source, instance, position, options):
+    url = isinstance(source, str) and source.lower().startswith("s3://")
+    if url and position not in (None, 1):
+        raise _MediaRefusal("URL media supports only position 1")
+    device, path = _device(source, instance)
+    if not url:
+        _check_backup_disk(path)
+        if position is not None:
+            options.append(f"FILE = {position}")
+    item = dict(source=path, url=url, position=position or 1)
+    return device, path, (item, position is None)
+
+
+def _run(statement, instance_name="MSSQLSERVER", timeout=0, restore_target=None, selection=None):
     conn = connect(instance_name, __pillar__, 30, "master")
     try:
-        conn.timeout = max(0, int(timeout))
+        conn.timeout = timeout
         if restore_target is not None:
             _restore_target(conn, *restore_target)
+        if selection is not None:
+            item, single = selection
+            try:
+                _restore._header(conn, item, single=single)
+            except _restore.Refusal as exc:
+                raise _MediaRefusal(str(exc)) from None
         cursor = conn.cursor()
         try:
             cursor.execute(statement)
@@ -134,10 +162,7 @@ def backup_database(name, destination, backup_type="full", instance_name="MSSQLS
         ):
             if not isinstance(value, bool):
                 raise _MediaRefusal(f"{flag} must be a boolean")
-        if type(stats) is not int or not 0 <= stats <= 100:
-            raise _MediaRefusal("stats must be an integer from 0 to 100")
-        if type(timeout) is not int or not 0 <= timeout <= 86400:
-            raise _MediaRefusal("timeout must be an integer from 0 to 86400")
+        _limits(timeout, stats)
         backup_type = str(backup_type).lower()
         if backup_type not in {"full", "differential", "log"}:
             raise _MediaRefusal("backup_type must be full, differential, or log")
@@ -195,10 +220,12 @@ def _restore_target(conn, name, restore_type, replace):
 
 def restore_database(name, source, instance_name="MSSQLSERVER", restore_type="full",
                      replace=False, no_recovery=False, checksum=True, stop_at=None,
-                     stats=10, timeout=0, *, confirm=False):
+                     stats=10, timeout=0, *, confirm=False, position=None):
     """Restore immediately with confirm=True; there is no preview.
 
-    Requires sysadmin. Use a new target for a full restore, or explicitly
+    Specify position (1-32767) for multi-set disks. URL accepts only set 1.
+    Integer stats 0-100 (0 disables), timeout 0-86400 seconds (0 unlimited).
+    Log stop_at is local YYYY-MM-DDTHH:MM:SS. Requires sysadmin. Use a new target for a full restore, or explicitly
     set replace=True to overwrite an existing user database. Snapshots and
     their sources are refused. Differential and log steps need a RESTORING
     target. Keep the catalog stable and verify media and file paths separately.
@@ -210,6 +237,7 @@ def restore_database(name, source, instance_name="MSSQLSERVER", restore_type="fu
 
         salt 'sql-lab' win_mssql_backup.restore_database name=LabCopy source=C:/Lab/copy.bak confirm=True replace=False
     """
+    database = None
     try:
         if confirm is not True:
             raise _MediaRefusal("Restoring a database requires confirm=True")
@@ -217,11 +245,12 @@ def restore_database(name, source, instance_name="MSSQLSERVER", restore_type="fu
             "master", "tempdb", "model", "msdb", "mssqlsystemresource"
         ):
             raise _MediaRefusal("Expected a valid user database name")
+        database = name
+        _limits(timeout, stats, position)
         for flag, value in (("replace", replace), ("no_recovery", no_recovery), ("checksum", checksum)):
             if not isinstance(value, bool):
                 raise _MediaRefusal(f"{flag} must be a boolean")
-        device_type, path = _device(source, instance_name)
-        restore_type = str(restore_type).lower()
+        restore_type = restore_type.lower()
         if restore_type not in {"full", "differential", "log"}:
             raise _MediaRefusal("restore_type must be full, differential, or log")
         if stop_at is not None and restore_type != "log":
@@ -236,47 +265,86 @@ def restore_database(name, source, instance_name="MSSQLSERVER", restore_type="fu
         if checksum:
             options.append("CHECKSUM")
         if stop_at is not None:
-            options.append("STOPAT = " + _sql_literal(str(stop_at)))
+            try:
+                _restore.stop_time(stop_at)
+            except _restore.Refusal as exc:
+                raise _MediaRefusal(str(exc)) from None
+            options.append("STOPAT = " + _sql_literal(stop_at))
         if stats:
-            options.append(f"STATS = {max(1, min(int(stats), 100))}")
+            options.append(f"STATS = {stats}")
+        device_type, path, selection = _selection(source, instance_name, position, options)
         action = "RESTORE LOG" if restore_type == "log" else "RESTORE DATABASE"
         sql = f"{action} {quote_identifier(name)} FROM {device_type} = {_sql_literal(path)}"
         if options:
             sql += " WITH " + ", ".join(options)
-        result = _run(sql, instance_name, timeout, (name, restore_type, replace))
+        result = _run(sql, instance_name, timeout, (name, restore_type, replace), selection)
         return {"result": True, "database": name, "source": source, **result}
     except Exception as exc:
-        return _media_failure("restore", exc, database=name)
+        return _media_failure("restore", exc, database=database)
 
-def verify_backup(source, instance_name="MSSQLSERVER", checksum=True, timeout=0):
-    """Run RESTORE VERIFYONLY using SQL Server's native backup engine."""
+def verify_backup(source, instance_name="MSSQLSERVER", checksum=True, timeout=0, *, position=None):
+    """Run VERIFYONLY immediately. Multi-set disks require position (1-32767).
+
+    URL accepts only set 1. Timeout is 0-86400 seconds (0 unlimited).
+    A verified set is not proof of successful recovery.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt 'sql-lab' win_mssql_backup.verify_backup source=C:/Lab/copy.bak position=1
+    """
     try:
         if not isinstance(checksum, bool):
             raise _MediaRefusal("checksum must be a boolean")
-        device_type, path = _device(source, instance_name)
+        _limits(timeout, position=position)
+        options = ["CHECKSUM"] if checksum else []
+        device_type, path, selection = _selection(source, instance_name, position, options)
         sql = f"RESTORE VERIFYONLY FROM {device_type} = {_sql_literal(path)}"
-        if checksum:
-            sql += " WITH CHECKSUM"
-        result = _run(sql, instance_name, timeout)
+        if options:
+            sql += " WITH " + ", ".join(options)
+        result = _run(sql, instance_name, timeout, None, selection)
         return {"result": True, "verified": True, "source": source, **result}
     except Exception as exc:
         return _media_failure("backup verification", exc, verified=False)
 
-def credential_info(name, instance_name="MSSQLSERVER"):
-    """Inspect SQL Server credential metadata without exposing its secret."""
+def _credential_name(name, s3_only):
+    if not _restore._name(name) or type(s3_only) is not bool:
+        raise ValueError("Invalid credential selector")
+    if s3_only:
+        _restore.s3_root(name)
+
+
+def _credential(conn, name, s3_only):
+    row, = execute_query(conn, """
+        SELECT a.admin, c.name, c.credential_identity
+        FROM (SELECT IS_SRVROLEMEMBER('sysadmin') AS admin) AS a
+        LEFT JOIN sys.credentials AS c ON c.name = ?
+    """, (name,))["rows"]
+    if type(row["admin"]) is not int or row["admin"] != 1:
+        raise ValueError("Cannot establish complete visibility")
+    identity = row["credential_identity"]
+    if row["name"] is None and identity is None:
+        return None
+    if (row["name"] != name or not isinstance(identity, str) or not identity
+            or (s3_only and identity != "S3 Access Key")):
+        raise ValueError("Unexpected credential")
+    return dict(name=name, credential_identity=identity)
+
+
+def credential_info(name, instance_name="MSSQLSERVER", *, s3_only=False):
+    """Inspect exact SQL credential metadata as sysadmin, optionally requiring S3 identity."""
     try:
+        _credential_name(name, s3_only)
         conn = connect(instance_name, __pillar__, 5, "master")
         try:
-            data = execute_query(
-                conn,
-                "SELECT name, credential_identity FROM sys.credentials WHERE name = ?",
-                (name,),
-            )["rows"]
+            row = _credential(conn, name, s3_only)
         finally:
             conn.close()
-        return {"result": True, "exists": bool(data), "credential": data[0] if data else None}
-    except Exception as exc:
-        return {"result": False, "error": str(exc)}
+        return {"result": True, "exists": row is not None, "credential": row}
+    except Exception:
+        return {"result": False, "error": "Check sysadmin visibility, exact credential name and identity"}
+
 
 def _target(profile, instance, expected):
     cfg = _connection.pillar_root(__pillar__).get("s3", {}).get("credentials", {}).get(profile)
@@ -287,13 +355,7 @@ def _target(profile, instance, expected):
     )
     if not all(isinstance(v, str) and v for v in (endpoint, bucket, access, secret)):
         raise ValueError("Incomplete S3 credential profile")
-    host, _, port = endpoint.partition(":")
-    if not all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", x) for x in host.split(".")):
-        raise ValueError("Invalid endpoint host")
-    if ":" in endpoint and (not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535):
-        raise ValueError("Invalid endpoint port")
-    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket) or ".." in bucket:
-        raise ValueError("Invalid bucket")
+    _restore.s3_root(f"s3://{endpoint}/{bucket}")
     if not all(re.fullmatch(r"[A-Za-z0-9]+", v) for v in (access, secret)):
         raise ValueError("Invalid credential material")
     name = f"s3://{endpoint}/{bucket}"
@@ -369,17 +431,31 @@ def rotate_s3_credential(profile, name, instance_name="MSSQLSERVER", confirm=Fal
     return _provision(profile, instance_name, name, True)
 
 
-def drop_credential(name, instance_name="MSSQLSERVER", confirm=False):
-    """Drop a SQL Server credential only with explicit confirmation."""
+def drop_credential(name, instance_name="MSSQLSERVER", confirm=False, *, s3_only=True):
+    """Drop an exact S3 credential as sysadmin; s3_only=False allows general SQL credentials."""
     if confirm is not True:
         return {"result": False, "error": "Dropping a credential requires confirm=True"}
+    attempted = False
     try:
-        existing = credential_info(name, instance_name)
-        if not existing.get("result"):
-            return existing
-        if not existing.get("exists"):
-            return {"result": True, "changed": False, "credential_name": name}
-        result = _run(f"DROP CREDENTIAL {quote_identifier(name)}", instance_name)
-        return {"result": True, "changed": True, "credential_name": name, **result}
-    except Exception as exc:
-        return {"result": False, "error": str(exc)}
+        _credential_name(name, s3_only)
+        conn = connect(instance_name, __pillar__, 5, "master")
+        try:
+            if _credential(conn, name, s3_only) is None:
+                return {"result": True, "changed": False, "credential_name": name}
+            cursor = conn.cursor()
+            try:
+                attempted = True
+                cursor.execute(f"DROP CREDENTIAL {quote_identifier(name)}")
+                while cursor.nextset():
+                    pass
+                count = cursor.rowcount
+            finally:
+                cursor.close()
+            if _credential(conn, name, s3_only) is not None:
+                raise RuntimeError("Not removed")
+        finally:
+            conn.close()
+        return dict(result=True, changed=True, credential_name=name, rowcount=count)
+    except Exception:
+        return dict(result=False, outcome_unknown=attempted,
+                    error="Credential removal failed or unverified; inspect SQL metadata")
