@@ -22,7 +22,7 @@ def apply_agent_state(state_name, function, opts, ensure, allow_drop=False, **kw
             raise ValueError
         ret["result"] = status
         ret["comment"] = response.get("error") or response.get("comment", "")
-        if ret["result"] is not False:
+        if status is not False or (not preview and response.get("committed") is True):
             ret["changes"] = response["changes"]
     except Exception:
         ret.update(result=False, comment="SQL Agent operation failed; inspect before retrying.")
