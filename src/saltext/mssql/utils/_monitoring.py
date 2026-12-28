@@ -236,7 +236,15 @@ def _submit(kind, opts, salt):
         return None
     try:
         name = opts["instance_name"]
-        root = _connection.read_root(salt["pillar.get"])
+        from functools import partial
+        from inspect import signature
+
+        get = salt["pillar.get"]
+        # Salt 3008 masks even the authentication mode in a beacon context.
+        # Only the internal connection resolver may see the resolved profile.
+        if "unmask" in signature(get).parameters:
+            get = partial(get, unmask=True)
+        root = _connection.read_root(get)
         pillar = _connection.profile_snapshot(root, name)
         future = _POOL.submit(_sample, kind, opts, pillar)
     except Exception:
